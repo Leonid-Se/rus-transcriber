@@ -75,6 +75,37 @@ def link_problems(root, files):
     return problems
 
 
+AGENTS_LIMIT = 32768  # 32 КиБ: больше Codex по умолчанию не читает
+
+
+def size_problem(path, limit=AGENTS_LIMIT):
+    """Сообщение, если файл на диске не меньше предела в байтах (байты, как читает Codex, не символы)."""
+    size = len(Path(path).read_bytes())
+    if size >= limit:
+        return (f"{Path(path).name}: {size} байт при пределе меньше {limit}; превышение {size - limit + 1} байт "
+                "(Codex по умолчанию не читает остальное) — сократи файл")
+    return None
+
+
+class AgentsFileSize(unittest.TestCase):
+    def test_agents_md_under_limit(self):
+        path = Path(check_repo.ROOT) / "AGENTS.md"
+        if not path.is_file():
+            self.skipTest("AGENTS.md есть только в копии репозитория")
+        self.assertIsNone(size_problem(path))
+
+    def test_size_problem_reports_bytes_and_margin(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "AGENTS.md"
+            p.write_bytes(b"a" * (AGENTS_LIMIT - 1))
+            self.assertIsNone(size_problem(p))
+            p.write_bytes(b"a" * AGENTS_LIMIT)
+            self.assertIn(f"{AGENTS_LIMIT} байт", size_problem(p))
+            # кириллица: 2 байта на букву — считаются байты, не символы
+            p.write_bytes("я".encode("utf-8") * (AGENTS_LIMIT // 2 + 1))
+            self.assertIn("превышение", size_problem(p))
+
+
 class RepositoryText(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

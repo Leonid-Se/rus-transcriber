@@ -448,8 +448,10 @@ def s17(ctx):
 SCENARIOS = {"S01": s01, "S04": s04, "S05": s05, "S06": s06, "S17": s17}
 
 import scenarios_files  # noqa: E402
+import scenarios_voices  # noqa: E402
 
-SCENARIOS.update({"S07": scenarios_files.s07, "S15": scenarios_files.s15})
+SCENARIOS.update({"S07": scenarios_files.s07, "S15": scenarios_files.s15, "S02": scenarios_voices.s02, "S08": scenarios_voices.s08,
+                    "S10": scenarios_voices.s10, "S14": scenarios_voices.s14})
 SCENARIOS = dict(sorted(SCENARIOS.items()))
 
 

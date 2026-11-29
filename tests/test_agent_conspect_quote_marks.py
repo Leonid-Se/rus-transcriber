@@ -122,8 +122,8 @@ class AgentConspectMarksTests(unittest.TestCase):
         kept = copy.deepcopy(old)
         md, rep = conspect.render(old, data, update_last=False)
         self.assertIn(f"Итог: Спикер 1: тета йота каппа ({MARK}, 00:00:05), потом нет такого слова ({UNCHECKED}), "
-                      "«да».", md)                          # «да» короче 4 знаков: link его цитатой не считал
-        self.assertEqual((rep["review_unchecked"], rep["unlinked_unchecked"]), (["1"], 1))
+                      f"да ({UNCHECKED}).", md)
+        self.assertEqual((rep["review_unchecked"], rep["unlinked_unchecked"]), (["1"], 2))
         self.assertEqual(old, kept)                         # данные не переписываются: шаблон и цитаты как были
         _, sections = core_screen._conspect_screen_text(old, lambda: data)
         shown = "\n\n".join(item["text"] for item in sections)

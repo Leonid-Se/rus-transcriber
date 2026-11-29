@@ -15,7 +15,11 @@ import re
 from collections import Counter
 
 WORD = re.compile(r"[А-Яа-яЁёA-Za-z0-9]+")
-QUOTE = re.compile(r"(?:([А-ЯЁ][а-яё]{1,15})\s*(?:\([^)]*\))?\s*[:—-]\s*)?«((?:[^«»]|«[^«»]*»){4,500})»")
+_SPEAKER_PREFIX = r"(?:([А-ЯЁ][а-яё]{1,15})\s*(?:\([^)]*\))?\s*[:—-]\s*)?"
+_QUOTE_TEXT = r"(?:[^«»]|«[^«»]*»)"
+QUOTE = re.compile(_SPEAKER_PREFIX + r"«(" + _QUOTE_TEXT + r"{4,500})»")
+CONSPECT_QUOTE = re.compile(_SPEAKER_PREFIX + r"«(" + _QUOTE_TEXT + r"+)»")
+CONSPECT_MATCH_MAX = 500
 
 
 def _n(w):

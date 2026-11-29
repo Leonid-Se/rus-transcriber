@@ -9,6 +9,9 @@ from unittest.mock import patch
 import conspect
 import core
 import quotes
+import recordings
+import transcript
+import db_record as DB  # У-2б: стенограмма — запись в базе, не файл без базы
 
 
 def segment(speaker, words, start):
@@ -21,6 +24,25 @@ def segment(speaker, words, start):
 def recording(*segments):
     return {"recording_id": "synthetic-recording", "source_revision": 1,
             "segments": list(segments), "review": []}
+
+
+def stored(test, directory, data):
+    """Запись `data` в базе теста (У-2б): (стенограмма, её данные с ID записи и ревизией базы)."""
+    source = {k: v for k, v in data.items() if k not in ("recording_id", "source_revision")}
+    jp, _, _ = DB.new_record(test, source, directory, "demo")
+    return jp, transcript.load(jp)
+
+
+def change_source(jp):
+    """Новая ревизия стенограммы (правка агентом одного слова) — то, чем в файловом режиме было
+    «source_revision += 1» с перезаписью файла."""
+    transcript.edit_span(jp, Path(jp).with_suffix(".md"), 0.0, 0.05, "омега", by="claude")
+
+
+def selections_of(report, data, option=1):
+    return {str(entry["quote_index"]): {"recording_id": data["recording_id"],
+            "source_revision": data["source_revision"], "word_ids": entry["candidates"][option]["word_ids"]}
+            for entry in report["candidates"]}
 
 
 class Stage6IdentityContract(unittest.TestCase):
@@ -152,20 +174,23 @@ class Stage6IdentityContract(unittest.TestCase):
             self.assertEqual(set(Path(directory).iterdir()), set(before))
 
     def test_rerender_other_recording_does_not_substitute_foreign_words(self):
-        data = recording(segment("Анна", "альфа бета", 0.0))
-        other = recording(segment("Анна", "гамма дельта", 0.0))
-        other["recording_id"] = "other"
+        """В базе конспект привязан к своей записи: ревизию с чужим recording_id не сохранить (в файловом режиме
+        её ловил source_conflict при пересборке — тот же отказ в render проверяет
+        test_another_recording_never_substitutes_words). Подменить стенограмму записи «другой записью», как файлом
+        в файловом режиме, в базе нельзя: ID записи у документа постоянный."""
+        import storage
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            jp.write_text(json.dumps(data), encoding="utf-8")
+            jp, data = stored(self, directory, recording(segment("Анна", "альфа бета", 0.0)))
             created = conspect.save_linked(jp, "demo", "Анна: «альфа бета»")
-            jp.write_text(json.dumps(other), encoding="utf-8")
-            report = conspect.rerender(jp, "demo")["demo"]
-            rendered = Path(created["conspect_md"]).read_text(encoding="utf-8")
-            self.assertIn("source_conflict", report)
-            self.assertTrue(report["analysis_needs_review"])
-            self.assertNotIn("гамма", rendered)
-            self.assertIn("место в стенограмме не найдено", rendered)
+            before = recordings.conspect_for_document(jp, "demo")
+            foreign = copy.deepcopy(before["payload"])
+            foreign["recording_id"] = "other"
+            with self.assertRaises(storage.Conflict):
+                conspect.write_files(jp, [(created["conspect_json"],
+                                           json.dumps(foreign, ensure_ascii=False).encode("utf-8"))])
+            after = recordings.conspect_for_document(jp, "demo")
+            self.assertEqual((after["revision"], after["payload"]["recording_id"]),
+                             (before["revision"], data["recording_id"]))
 
     def test_rebuild_after_source_change_requires_analysis_review(self):
         data = recording(segment("Анна", "альфа бета", 0.0))
@@ -267,47 +292,38 @@ class Stage6IdentityContract(unittest.TestCase):
             conspect.link(text, changed, selections=selection)
 
     def test_confirmation_rejects_concurrent_change(self):
-        data = recording(segment("Анна", "альфа бета", 0.0))
-        obj, _ = conspect.link("Анна: «альфа бета»", data)
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            cj, _ = conspect.path_for(jp, "demo")
-            jp.write_text(json.dumps(data), encoding="utf-8")
-            cj.write_text(json.dumps(obj), encoding="utf-8")
+            jp, _ = stored(self, directory, recording(segment("Анна", "альфа бета", 0.0)))
+            conspect.save_linked(jp, "demo", "Анна: «альфа бета»")
             with patch.object(core, "_done_json", return_value={"json": str(jp)}):
                 snapshot = core.describe_conspect_confirmation("demo", "demo")
-                data["source_revision"] += 1
-                jp.write_text(json.dumps(data), encoding="utf-8")
+                change_source(jp)
                 with self.assertRaises(core.CoreError):
                     core.confirm_conspect_analysis(snapshot)
-                self.assertIsNone(json.loads(cj.read_text(encoding="utf-8"))["analysis_revision"])
+                self.assertIsNone(recordings.conspect_for_document(jp, "demo")["payload"]["analysis_revision"])
 
     def test_selection_stale_source_does_not_create_files(self):
         data = recording(segment("Анна", "альфа бета", 0.0), segment("Борис", "альфа бета", 5.0))
         text = "«альфа бета»"
-        _, report = conspect.link(text, data)
-        selection = {"1": {"recording_id": data["recording_id"], "source_revision": data["source_revision"],
-                            "word_ids": report["candidates"][0]["candidates"][1]["word_ids"]}}
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            jp.write_text(json.dumps(data), encoding="utf-8")
+            jp, data = stored(self, directory, data)
+            _, report = conspect.link(text, data)
+            selection = selections_of(report, data)
             with patch.object(core, "_done_json", return_value={"json": str(jp)}):
                 snapshot, _ = core.prepare_selected_conspect("demo", "selected", text, selection)
-                data["source_revision"] += 1
-                jp.write_text(json.dumps(data), encoding="utf-8")
+                change_source(jp)
                 with self.assertRaises(core.CoreError):
                     core.save_selected_conspect(snapshot, text, selection)
                 self.assertFalse(conspect.path_for(jp, "selected")[0].exists())
+                self.assertIsNone(recordings.conspect_for_document(jp, "selected"))
 
     def test_selected_conspect_can_be_reviewed_without_overwriting(self):
         data = recording(segment("Анна", "альфа бета", 0.0), segment("Борис", "альфа бета", 5.0))
         text = "«альфа бета»"
-        _, report = conspect.link(text, data)
-        selection = {"1": {"recording_id": data["recording_id"], "source_revision": data["source_revision"],
-                            "word_ids": report["candidates"][0]["candidates"][1]["word_ids"]}}
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            jp.write_text(json.dumps(data), encoding="utf-8")
+            jp, data = stored(self, directory, data)
+            _, report = conspect.link(text, data)
+            selection = selections_of(report, data)
             with patch.object(core, "_done_json", return_value={"json": str(jp)}):
                 snapshot, _ = core.prepare_selected_conspect("demo", "selected", text, selection)
                 result = core.save_selected_conspect(snapshot, text, selection)
@@ -316,7 +332,7 @@ class Stage6IdentityContract(unittest.TestCase):
                     core.save_selected_conspect(snapshot, text, selection)
                 verified = core.describe_conspect_confirmation("demo", "selected")
                 core.confirm_conspect_analysis(verified)
-                obj = json.loads(Path(result["conspect_json"]).read_text(encoding="utf-8"))
+                obj = recordings.conspect_for_document(jp, "selected")["payload"]
                 self.assertEqual(obj["analysis_revision"], data["source_revision"])
 
     def test_two_ambiguous_quotes_can_be_selected_for_one_conspect(self):
@@ -324,14 +340,11 @@ class Stage6IdentityContract(unittest.TestCase):
         data = recording(segment("Анна", "альфа бета", 0.0), segment("Борис", "альфа бета", 5.0),
                          segment("Анна", "гамма дельта", 10.0), segment("Борис", "гамма дельта", 15.0))
         text = "«альфа бета» и «гамма дельта»"
-        _, report = conspect.link(text, data)
-        selections = {str(entry["quote_index"]): {"recording_id": data["recording_id"],
-                      "source_revision": data["source_revision"], "word_ids": entry["candidates"][1]["word_ids"]}
-                      for entry in report["candidates"]}
-        self.assertEqual(len(selections), 2)
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            jp.write_text(json.dumps(data), encoding="utf-8")
+            jp, data = stored(self, directory, data)
+            _, report = conspect.link(text, data)
+            selections = selections_of(report, data)
+            self.assertEqual(len(selections), 2)
             with patch.object(core, "_done_json", return_value={"json": str(jp)}):
                 snapshot, preview = core.prepare_selected_conspect("demo", "selected", text, selections)
                 self.assertEqual(preview["linked"], 2)
@@ -341,8 +354,8 @@ class Stage6IdentityContract(unittest.TestCase):
                 import confirm
                 body = "Выбор мест цитат\n\n" + "\n".join(lines)
                 self.assertEqual(confirm.clean(body), body)
-                result = core.save_selected_conspect(snapshot, text, selections)
-                obj = json.loads(Path(result["conspect_json"]).read_text(encoding="utf-8"))
+                core.save_selected_conspect(snapshot, text, selections)
+                obj = recordings.conspect_for_document(jp, "selected")["payload"]
                 self.assertEqual(len(obj["quotes"]), 2)
 
     def test_confirmation_lines_reject_truncation_and_indistinguishable_options(self):
@@ -373,25 +386,25 @@ class Stage6IdentityContract(unittest.TestCase):
 
     def test_selection_limit_rejects_four_before_reading_or_writing(self):
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
+            jp, _ = stored(self, directory, recording(segment("Анна", "альфа бета", 0.0)))
+            before = sorted(Path(directory).rglob("*"))
             with patch.object(core, "_done_json", return_value={"json": str(jp)}):
                 with self.assertRaises(core.CoreError):
                     core.prepare_selected_conspect("demo", "selected", "текст", {str(n): {} for n in range(4)})
-            self.assertEqual(list(Path(directory).iterdir()), [])
+            self.assertEqual(sorted(Path(directory).rglob("*")), before)
+            self.assertIsNone(recordings.conspect_for_document(jp, "selected"))
 
     def test_one_stale_choice_blocks_entire_multi_selection(self):
         data = recording(segment("Анна", "альфа бета", 0.0), segment("Борис", "альфа бета", 5.0),
                          segment("Анна", "гамма дельта", 10.0), segment("Борис", "гамма дельта", 15.0))
         text = "«альфа бета» и «гамма дельта»"
-        _, report = conspect.link(text, data)
-        selections = {str(entry["quote_index"]): {"recording_id": data["recording_id"],
-                      "source_revision": data["source_revision"], "word_ids": entry["candidates"][1]["word_ids"]}
-                      for entry in report["candidates"]}
-        selections["2"]["source_revision"] += 1
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            jp.write_text(json.dumps(data), encoding="utf-8")
+            jp, data = stored(self, directory, data)
+            _, report = conspect.link(text, data)
+            selections = selections_of(report, data)
+            selections["2"]["source_revision"] += 1
             with patch.object(core, "_done_json", return_value={"json": str(jp)}):
                 with self.assertRaises(core.CoreError):
                     core.prepare_selected_conspect("demo", "selected", text, selections)
             self.assertFalse(conspect.path_for(jp, "selected")[0].exists())
+            self.assertIsNone(recordings.conspect_for_document(jp, "selected"))

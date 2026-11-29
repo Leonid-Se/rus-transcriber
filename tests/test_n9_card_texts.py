@@ -187,15 +187,6 @@ class RefreshAfterApplyTests(unittest.TestCase):
             self.assertEqual(rep.get("refreshed_cards"), [])
             self.assertIn("r1", review_pack.answers_state(jp)["answers"])
 
-    def test_files_mode_unchanged(self):
-        import test_answer_outcomes as ao
-        case = ao.AnswerOutcomeCase()
-        with ao.answer_files("legacy_files") as (jp, md, version):
-            transcript.edit_span(jp, md, 0.2, 0.5, "ручной текст", by="claude")
-            case.save(jp, version, option=0)
-            rep = core.refresh_unapplicable_cards(jp, core.apply_answers_files(jp, md))
-            self.assertNotIn("refreshed_cards", rep)
-
 
 class ApplyPlanTests(unittest.TestCase):
     """PR В, эскиз 7: список перед «Применить» (review_page.apply_plan) — группы, «в тексте будет», без записи."""
@@ -409,13 +400,11 @@ class T257bReplacePlanTests(unittest.TestCase):
     def test_replacement_is_planned_on_the_restored_place(self):
         """T257b-1: свой ответ поверх внесённого «Применить» вносит после снятия прежнего — список считает так же:
         «другое» снимается до «тест», «Глеб: тест» там ничего не меняет (в базе черновик возвращается, прежний
-        остаётся; в файловом режиме прежний снят), «третье» правит восстановленное «тест»."""
+        остаётся), «третье» правит восстановленное «тест». Файлового режима больше нет (У-2б)."""
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()
         cases = {("sqlite", "Глеб: тест"): ("blocked", None, "not_applied", ["другое", "слово"]),
-                 ("legacy_files", "Глеб: тест"): ("change", "другое → тест", "not_applied", ["тест", "слово"]),
-                 ("sqlite", "третье"): ("change", "Глеб: тест → Глеб: третье", "applied", ["третье", "слово"]),
-                 ("legacy_files", "третье"): ("change", "Глеб: тест → Глеб: третье", "applied", ["третье", "слово"])}
+                 ("sqlite", "третье"): ("change", "Глеб: тест → Глеб: третье", "applied", ["третье", "слово"])}
         for (backend, text), (group, was_now, outcome, words) in cases.items():
             with self.subTest(backend=backend, text=text), ao.answer_files(backend) as (jp, md, version):
                 case.save(jp, version, option=0)

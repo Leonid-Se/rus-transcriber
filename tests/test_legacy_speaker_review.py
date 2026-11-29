@@ -11,6 +11,11 @@ import review_pack
 import transcript
 import voices
 
+# У-2б: legacy_speaker_review работает только со стенограммой файлового режима (запись без базы); после выключателя
+# хранения такие записи как записи не открываются. Тесты, которые ведут её по такой записи, пропускаются; функция и
+# они уходят в У-3б. Чистые проверки мест (PlacesTests), отказ записи в базе и текст подтверждения идут как раньше.
+FILE_MODE_ONLY = "У-2б: функция файлового режима (legacy_speaker_review), снимается в У-3б"
+
 
 def w(text, s, e, **extra):
     return {"w": text, "s": s, "e": e, "c": 0.9, **extra}
@@ -124,6 +129,7 @@ class CommandTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    @unittest.skip(FILE_MODE_ONLY)
     def test_listing_does_not_change_files(self):
         before = self.jp.read_bytes()
         result = core.legacy_speaker_review("demo")
@@ -131,6 +137,7 @@ class CommandTests(unittest.TestCase):
         self.assertIsNone(result["pack"])
         self.assertEqual(self.jp.read_bytes(), before)
 
+    @unittest.skip(FILE_MODE_ONLY)
     def test_pack_then_human_yes_sets_speaker_provenance_for_voice_learning(self):
         result = core.legacy_speaker_review("demo", build_pack=True)
         self.assertEqual(result["word_ids_added"], 13)          # все слова получили постоянные ID
@@ -155,6 +162,7 @@ class CommandTests(unittest.TestCase):
         again = core.legacy_speaker_review("demo")
         self.assertEqual([p["id"] for p in again["places"]], ["r3"])     # на r3 ещё не ответили
 
+    @unittest.skip(FILE_MODE_ONLY)
     def test_page_answers_applied_through_apply_answers(self):
         core.legacy_speaker_review("demo", build_pack=True)
         man = review_pack.manifest(self.jp)
@@ -178,6 +186,7 @@ class CommandTests(unittest.TestCase):
             core.apply_answers("demo")
         return transcript.load(self.jp)
 
+    @unittest.skip(FILE_MODE_ONLY)
     def test_nested_places_answer_applies_without_conflict(self):
         data = json.loads(self.jp.read_text(encoding="utf-8"))
         data["review"].append({"id": "r8", "t": 0.0, "t1": 0.0, "t2": 0.8, "speaker": "Анна",
@@ -195,6 +204,7 @@ class CommandTests(unittest.TestCase):
         self.assertTrue(all(x["provenance"]["speaker"]["by"] == "human" for x in first))
         self.assertEqual(core.legacy_speaker_review("demo")["places"], [])
 
+    @unittest.skip(FILE_MODE_ONLY)
     def test_free_explanation_on_speaker_card_goes_to_human_not_into_text(self):
         result = core.legacy_speaker_review("demo", build_pack=True)
         self.assertTrue(result["pack"])
@@ -209,6 +219,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(r1["status"], "human")
         self.assertIn("подтверждения говорящего", r1.get("note") or "")
 
+    @unittest.skip(FILE_MODE_ONLY)
     def test_name_answer_on_speaker_card_changes_only_speaker(self):
         core.legacy_speaker_review("demo", build_pack=True)
         data = self.apply_typed("r1", "это Борис")
@@ -216,6 +227,7 @@ class CommandTests(unittest.TestCase):
         self.assertEqual([w for _, w in words][:4], ["принято", "как", "есть", "тут"])
         self.assertEqual([spk for spk, _ in words][:4], ["Борис", "Борис", "Борис", "Анна"])
 
+    @unittest.skip(FILE_MODE_ONLY)
     def test_explicit_label_answer_on_speaker_card_is_not_sent_to_human(self):
         core.legacy_speaker_review("demo", build_pack=True)
         data = self.apply_typed("r1", "Анна: принято как есть")
@@ -232,6 +244,7 @@ class CommandTests(unittest.TestCase):
             with self.assertRaises(core.CoreError):
                 core.legacy_speaker_review("demo")
 
+    @unittest.skip(FILE_MODE_ONLY)
     def test_rebuild_keeps_previous_manifest_and_its_clips(self):
         review_pack.build(self.jp, [{"id": "r6", "options": [{"label": "да", "decision": {}}]}])
         old = review_pack.manifest(self.jp)
@@ -246,6 +259,7 @@ class CommandTests(unittest.TestCase):
 
 
 class PreviewTests(unittest.TestCase):
+    @unittest.skip(FILE_MODE_ONLY)
     def test_preview_shows_human_seconds_change_and_warns_on_loss(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -291,6 +291,16 @@ class Base(unittest.TestCase):
 
 
 class FrozenFileMode(Base):
+    def test_file_apply_after_switch_is_refused_by_storage_error(self):
+        """У-2б: после выключателя файловое «Применить» без базы отказывает именно StorageError (Ф238-8), а не
+        другой ошибкой: file_code_absent() называет причину, а не роняет тест."""
+        import storage
+        with tempfile.TemporaryDirectory(prefix="rt-legacy-read-probe-") as tmp:
+            with self.assertRaises(storage.StorageError) as caught:
+                file_apply("built", Path(tmp) / "probe")
+        self.assertIn("legacy-read", str(caught.exception))     # S281-2: отказ подсказывает чтение старых файлов
+        self.assertIn("отказывает без базы", file_code_absent())
+
     def test_frozen_result_is_recorded_and_matches_file_code(self):
         expected = self.expected()
         self.assertEqual(sorted(expected), sorted(CASES), "случай добавлен или убран без пересборки итога")

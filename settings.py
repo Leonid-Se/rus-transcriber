@@ -28,7 +28,7 @@ DEFAULTS = {"asr_backend": "auto", "asr_device": "CPU", "asr_model": "v3_e2e_rnn
             "diar_embeddings": "auto", "diar_ov_device": "CPU", "diar_chunks_per_batch": 16,
             "diar_segmentation_batch": 0, "torch_threads": 0,
              "pipeline": "words", "max_heavy_jobs": 2, "default_group": "", "voice_auto_learn_default": True,
-             "recording_backend": "legacy_files",
+             "recording_backend": "sqlite",   # хранение записей — только в базе (У-2б); legacy_files читается как sqlite
             "voice_quality_policy_default": "warn",
             # порог совпадения текста с эталоном при выборе устройства в тесте скорости.
             # 0.97 — обычный компромисс; для работы, где важнее точность, поднимите до 0.99.
@@ -175,26 +175,40 @@ def set_user_display_name(store, display_name):
     return store.current_identity()["display_name"]
 
 
+LEGACY_BACKEND_WARNING = ("Хранение записей в файлах больше не поддерживается: в config.json указано "
+                          "recording_backend = legacy_files, записи хранятся в базе. Старые файлы записей можно "
+                          "только прочитать: rt.py legacy-read.")
+
+
 def recording_backend():
-    value = load_config().get("recording_backend", "legacy_files")
+    """Где хранятся записи: всегда `sqlite`. Прежнее `legacy_files` в config.json читается как `sqlite` (У-2б,
+    В-1 а); о нём говорит recording_backend_warning(). Другое значение — ValueError."""
+    value = load_config().get("recording_backend", "sqlite")
     if value not in ("legacy_files", "sqlite"):
-        raise ValueError("recording_backend must be legacy_files or sqlite")
-    return value
+        raise ValueError("recording_backend must be sqlite")
+    return "sqlite"
+
+
+def recording_backend_warning():
+    """Строка предупреждения для самопроверки и get_settings, если в config.json осталось `legacy_files`; иначе None."""
+    return LEGACY_BACKEND_WARNING if load_overrides().get("recording_backend") == "legacy_files" else None
 
 
 def set_recording_backend(value):
-    if value not in ("legacy_files", "sqlite"):
-        raise ValueError("recording_backend must be legacy_files or sqlite")
+    if value == "legacy_files":     # У-2б, В-2 а: честный отказ, config.json не меняется
+        raise ValueError("Хранение записей в файлах больше не поддерживается: записи хранятся только в базе "
+                         "(recording_backend = sqlite). Старые файлы записей можно только прочитать: rt.py legacy-read.")
+    if value != "sqlite":
+        raise ValueError("recording_backend must be sqlite")
     import recordings
-    if value == "sqlite" and not recordings.SQLITE_RUNTIME_READY:
+    if not recordings.SQLITE_RUNTIME_READY:
         raise RuntimeError("SQLite backend is unavailable until all recording writers are routed")
-    if value == "sqlite":
-        store = recordings.open_store()
-        try:
-            store.current_identity()
-        finally:
-            store.close()
-    return update(recording_backend=value)
+    store = recordings.open_store()
+    try:
+        store.current_identity()
+    finally:
+        store.close()
+    return update(explicit=("recording_backend",), recording_backend=value)
 
 
 def group_voice_settings(group, initialize=False):

@@ -1,9 +1,10 @@
 """Самопроверка программы на этом компьютере: тесты, проверка файлов на личные данные, морфология,
-версия SQLite и место папки данных (облако, сетевой диск — предупреждение, не отказ).
+версия SQLite и место папки данных (облако, сетевой диск — предупреждение, не отказ), целостность базы
+записей (quick_check, БД-4(а)).
 
 Только проверки, произвольных команд нет. Тесты идут в отдельном процессе с отдельной временной папкой данных
-(настоящие данные не трогаются), проверка файлов только читает. В ответе нет запрещённых слов: только где
-нарушение и какого оно вида.
+(настоящие данные не трогаются), проверка файлов только читает, базу записей — только чтение. В ответе нет
+запрещённых слов: только где нарушение и какого оно вида.
 
     python selfcheck.py            # то же из командной строки
 """
@@ -293,7 +294,25 @@ def run_storage():
     return out
 
 
-def run(version=None, tests=True, repo=True, morph=True, storage=True):
+def run_database():
+    """БД-4(а): quick_check базы записей этой установки — только чтение: основной файл и -wal не меняются, -shm
+    может появиться или измениться (живой читатель, БД-2).
+
+    Как и папка данных в run_storage: только если модуль paths уже загружен (сервер, rt.py). Сам selfcheck его не
+    импортирует: установщик запускает selfcheck.py без RUS_TRANSCRIBER_DATA, и импорт paths создал бы каталоги
+    в папке данных по умолчанию, а проверялась бы не та база."""
+    paths_mod = sys.modules.get("paths")
+    if paths_mod is None or not hasattr(paths_mod, "STATE_DB"):
+        return {"ok": True, "state": "not_checked",
+                "note": "база записей не проверялась: самопроверка запущена вне сервера и rt.py"}
+    try:
+        import dbguard
+        return dbguard.self_check_report()
+    except Exception as ex:
+        return {"ok": False, "error": f"{type(ex).__name__}: {ex}"[:300]}
+
+
+def run(version=None, tests=True, repo=True, morph=True, storage=True, database=True):
     out = {"version": version, "python": platform.python_version(), "program": HERE.name}
     try:
         import buildinfo
@@ -307,7 +326,9 @@ def run(version=None, tests=True, repo=True, morph=True, storage=True):
         out["check_repo"] = run_check_repo()
     if morph:
         out["morphology"] = run_morph()
-    parts = [k for k in ("tests", "check_repo", "morphology") if k in out]
+    if database:
+        out["database"] = run_database()
+    parts = [k for k in ("tests", "check_repo", "morphology", "database") if k in out]
     out["ok"] = all(out[k].get("ok") for k in parts)
     bad = [k for k in parts if not out[k].get("ok")]
     out["summary"] = "всё в порядке" if out["ok"] else "не в порядке: " + ", ".join(bad)

@@ -143,6 +143,38 @@ jobs:
       # tests/test_selfcheck.py и при установке (шаг 11 install.ps1).
       - name: Run self-check checks without repeating the unit tests
         run: python -B rt.py self-check --no-tests
+      # Эталоны поведения (tests/behavior/golden/*.txt, план правил кодом Б.5): тест test_behavior_golden требует, чтобы
+      # код PR воспроизводил эталоны PR, поэтому дифф эталонов базы (HEAD^1) и головы PR - изменение того, что видит
+      # человек. Шаг печатает его в журнал и сводку задания и в PR падает, если изменённый эталон не назван в
+      # разделе «Изменение поведения» описания PR; удалённый эталон - ошибка всегда (слияние только по слову
+      # владельца). Слово владельца и перепроверку шаг не удостоверяет. Описание - только через env: текст недоверенный. В PR
+      # скрипт берётся из базового коммита, если он там есть: правка самого скрипта в PR проверку не ослабит.
+      # !cancelled(): дифф виден и после упавших тестов.
+      - name: Behavior changes
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          $script = "tests/behavior/changes.py"
+          if ($env:GITHUB_EVENT_NAME -eq "pull_request") {
+            $inBase = git ls-tree --name-only "HEAD^1" -- $script
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::error::Could not list the base commit (HEAD^1): behavior changes NOT checked."
+              exit 1
+            }
+            if ($inBase) {
+              $base = Join-Path $env:RUNNER_TEMP "base-behavior-changes.py"
+              python -B -c "import subprocess, sys; open(sys.argv[2], 'wb').write(subprocess.run(['git', 'show', sys.argv[1]], check=True, capture_output=True).stdout)" "HEAD^1:$script" $base
+              if ($LASTEXITCODE -ne 0) {
+                Write-Output "::error::Could not read $script from the base commit (HEAD^1): behavior changes NOT checked."
+                exit 1
+              }
+              $script = $base
+            }
+          }
+          python -B $script
+          exit $LASTEXITCODE
       # Личные слова (имена, названия групп) хранятся в секрете репозитория RUS_FORBIDDEN_WORDS,
       # по одному в строке. Журнал публичный: --hide-words выводит только файл и строку, без слова.
       # PR из форков секрет не получают — там проверка пропускается с пометкой.

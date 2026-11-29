@@ -18,7 +18,9 @@ class CloudConsentTests(unittest.TestCase):
 
     def test_mcp_start_workflow_default_forbids_cloud(self):
         tree = ast.parse((ROOT / "server.py").read_text(encoding="utf-8"))
-        fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "start_workflow")
+        # инструмент async с БД-8б (а): окно подтверждения ответа об облачной папке идёт в потоке
+        fn = next(n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  and n.name == "start_workflow")
         names = [a.arg for a in fn.args.args]
         defaults = dict(zip(names[len(names) - len(fn.args.defaults):], fn.args.defaults))
         self.assertIs(defaults["allow_cloud_model"].value, False)

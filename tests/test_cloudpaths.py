@@ -78,6 +78,45 @@ class TestSigns(unittest.TestCase):
         self.assertEqual(r, {"kind": "local", "client": None, "basis": None})
         self.assertEqual(fake.cf_calls, [r"C:\Home\u\data"])
 
+    def test_o276_1_account_only_from_sync_root(self):
+        # О276-1: учётную запись знает только корень SyncRootManager; папка клиента из среды или реестра — без неё
+        fake = FakeWindows(dirs(r"C:\P", r"C:\P\a", r"C:\W", r"C:\W\b", r"C:\E", r"C:\E\c"),
+                           sync_roots=[("OneDrive", r"C:\P", "Personal"), ("OneDrive", r"C:\W", "Business1")],
+                           client_folders=[("OneDrive", r"C:\E")])
+        self.assertEqual(fake.classify(r"C:\P\a"),
+                         {"kind": "cloud", "client": "OneDrive", "basis": "sync_root", "account": "Personal"})
+        self.assertEqual(fake.classify(r"C:\W\b")["account"], "Business1")
+        self.assertEqual(fake.classify(r"C:\E\c"), {"kind": "cloud", "client": "OneDrive", "basis": "client_folder"})
+
+    @unittest.skipUnless(os.name == "nt", "реестр Windows")
+    def test_o276_1_sync_roots_carry_account_from_key_name(self):
+        # О276-1: имя ключа «провайдер!SID!учётная запись» — учётная запись после второго «!»; без неё — None
+        import winreg
+        names = ["OneDrive!S-1-5-21-1!Personal|" + "a" * 32, "OneDrive!S-1-5-21-1!Business1", "Odd!S-1-5-21-1"]
+        values = {name: [("S-1-5-21-1", f"C:\\R\\{i}", 1)] for i, name in enumerate(names)}
+
+        class Key:
+            def __init__(self, name):
+                self.name = name
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def enum_value(key, j):
+            if j >= len(values[key.name]):
+                raise OSError("нет")
+            return values[key.name][j]
+
+        with mock.patch.object(cloudpaths, "_reg_subkeys", lambda hive, key: list(names)), \
+                mock.patch.object(winreg, "OpenKey", lambda hive, path: Key(path.split("\\")[-2])), \
+                mock.patch.object(winreg, "EnumValue", enum_value):
+            got = cloudpaths._sync_roots()
+        self.assertEqual(got, [("OneDrive", "C:\\R\\0", "Personal|" + "a" * 32), ("OneDrive", "C:\\R\\1", "Business1"),
+                               ("облако", "C:\\R\\2", None)])
+
     def test_cloud_files_tag_on_a_parent(self):
         entries = dirs(r"C:\Home", r"C:\Home\u", r"C:\Home\u\Sync\data")
         entries[r"C:\Home\u\Sync"] = (DIR | 0x400, CLOUD_TAG)

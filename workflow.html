@@ -73,6 +73,7 @@ details>summary{cursor:pointer;font-weight:bold;margin:6px 0}
     <p class="muted">Если снять отметку, голоса только сопоставляются с профилями, профиль не меняется.</p>
   </fieldset>
   <button id="start">Запустить обработку</button>
+  <div id="cloud-question"></div>
 </section>
 
 <section id="recordings">
@@ -166,7 +167,9 @@ async function api(path, body, method) {
   const data = await res.json().catch(() => ({error: "нечитаемый ответ программы"}));
   if (!res.ok || data.error) {
     if (body !== undefined) loadHealth();     // T264-2: отказ записи — сразу перечитать состояние базы
-    throw new Error(data.error || ("программа ответила с ошибкой, код " + res.status));
+    const err = new Error(data.error || ("программа ответила с ошибкой, код " + res.status));
+    err.data = data;                          // ответ целиком: вопрос об облачной папке при 409 (БД-8б)
+    throw err;
   }
   return data;
 }
@@ -978,7 +981,7 @@ function openRequest(id) {
 $("pick").onclick = async () => {
   try {
     const d = await call("api/pick");
-    if (d.path) { $("audio").value = d.path; say(""); }
+    if (d.path) { $("audio").value = d.path; audioChanged(); say(""); }
   } catch (ex) { say(ex.message, true); }
 };
 function addPerson() {
@@ -1001,16 +1004,68 @@ function speakerHints() {
   return {count_mode: mode, count: mode === "unknown" ? 0 : Number($("who-count").value), participants: people,
     stray_voices: $("who-stray").checked, group: $("who-group").value.trim(), enroll_profile: $("who-enroll").checked};
 }
+// Поколение поля записи: смена поля делает устаревшими поздние ответы проверки и запуска (T276b-3)
+let audioGen = 0;
+function audioChanged() { audioGen++; $("cloud-question").innerHTML = ""; }
+const stale = gen => gen !== audioGen;
+const STALE_NOTE = "Поле записи изменилось, пока шла проверка: ничего не запущено. Нажмите «Запустить обработку» ещё раз.";
+// audio — запись, для которой показан вопрос (не текущее поле): ответ кнопкой относится только к ней (T276-2)
+async function startRequest(audio, cloudAnswer, ticket, gen) {
+  const body = {audio: audio, require_conspect: $("conspect").checked,
+    allow_cloud_model: $("conspect").checked, goal: $("goal").value, question_budget: Number($("budget").value),
+    speaker_hints: speakerHints()};
+  if (cloudAnswer) { body.cloud_answer = cloudAnswer; body.cloud_ticket = ticket; }
+  let d;
+  try { d = await post("api/start", body); } catch (ex) {
+    if (ex.data && ex.data.cloud_question) {
+      if (stale(gen)) { say(STALE_NOTE, true); return; }
+      showCloudQuestion(ex.data.cloud_question, audio, gen); say(ex.message, true); return;
+    }
+    throw ex;
+  }
+  $("cloud-question").innerHTML = "";
+  say(`Запрос сохранён: ${d.request_id}. Обработка идёт в фоне; обновляйте состояние.` +
+    (d.warnings && d.warnings.length ? " Внимание: " + d.warnings.join(" ") : ""));
+  openRequest(d.request_id); loadRequests();
+}
+// БД-8б (а): запись в облачной папке — вопрос своими кнопками страницы (окна браузера не используются); ответ
+// проверяет и записывает сервер, без него запуска нет
+function showCloudQuestion(q, audio, gen) {
+  const box = $("cloud-question");
+  box.innerHTML = "";
+  box.append(node("p", "Обработка ещё не запущена. " + q.text, "warn"));
+  box.append(node("p", "Запись: " + audio + ". Папка с аудио: " + (q.folder_path || q.folder), "muted"));
+  const bar = node("div", "", "bar");
+  const choice = (label, answer) => {
+    const b = node("button", label);
+    b.type = "button";
+    b.onclick = async () => {
+      box.innerHTML = "";                       // билет одноразовый: повторное нажатие — новый вопрос
+      if (stale(gen)) { say(STALE_NOTE, true); return; }
+      try { await startRequest(audio, answer, q.ticket, gen); } catch (ex) { say(ex.message, true); }
+    };
+    bar.append(b);
+  };
+  choice("Класть документы рядом — для этой папки", "folder");
+  if ((q.scopes || []).includes("client")) choice(`Класть документы рядом — для всех папок ${q.client}`, "client");
+  const no = node("button", "Не запускать");
+  no.type = "button";
+  no.onclick = () => { box.innerHTML = ""; say("Обработка не запущена."); };
+  bar.append(no);
+  box.append(bar);
+}
 $("start").onclick = async () => {
   try {
-    const d = await post("api/start", {audio: $("audio").value, require_conspect: $("conspect").checked,
-      allow_cloud_model: $("conspect").checked, goal: $("goal").value, question_budget: Number($("budget").value),
-      speaker_hints: speakerHints()});
-    say(`Запрос сохранён: ${d.request_id}. Обработка идёт в фоне; обновляйте состояние.` +
-      (d.warnings && d.warnings.length ? " Внимание: " + d.warnings.join(" ") : ""));
-    openRequest(d.request_id); loadRequests();
+    $("cloud-question").innerHTML = "";
+    const audio = $("audio").value;             // одна запись на весь запуск: поле может измениться во время проверки
+    const gen = audioGen;
+    const c = await post("api/start/check", {audio: audio});
+    if (stale(gen)) { say(STALE_NOTE, true); return; }     // поздний ответ о прежней записи не показываем
+    if (c.cloud_question) { showCloudQuestion(c.cloud_question, audio, gen); return; }
+    await startRequest(audio, null, null, gen);
   } catch (ex) { say(ex.message, true); }
 };
+$("audio").addEventListener("input", audioChanged);   // вопрос был о прежней записи
 $("refresh").onclick = loadRequests;
 $("recordings-refresh").onclick = loadRecordings;
 ["rec-filter", "rec-unresolved", "rec-main", "rec-order"].forEach(id => $(id).oninput = renderRecordings);

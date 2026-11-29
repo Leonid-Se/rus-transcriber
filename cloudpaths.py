@@ -6,6 +6,9 @@
 открывают дескриптор каталога без чтения данных; содержимое файлов в проверяемой папке не читается, заглушки данных
 не скачиваются. Путь UNC и сетевой диск определяются до resolve(), без обращения к серверу (O268-1). Ответ — вид
 (`cloud` / `network` / `local` / `unknown`), имя клиента и признак; самого пути в ответе нет, в журнал он не пишется.
+Если облако найдено по корню SyncRootManager, в ответе есть и `account` — учётная запись из имени ключа (часть после
+SID: `Personal`, `Business1`, номер учётной записи Яндекс Диска): по ней cloud_decisions различает личное и рабочее
+облако одного клиента (О276-1). Другие признаки учётную запись не определяют — `account` в ответе нет.
 
 Признаки облака, от дешёвого к дорогому (любой из них — облако):
   1. тег ссылки Cloud Files (0x9000_x01A) или флаги RECALL_ON_DATA_ACCESS / RECALL_ON_OPEN / PINNED / UNPINNED
@@ -188,12 +191,15 @@ def _reg_subkeys(hive, key):
 
 
 def _sync_roots():
-    """[(клиент, путь)] корней синхронизации из SyncRootManager; клиент — по имени ключа до первого «!»."""
+    """[(клиент, путь, учётная запись)] корней синхронизации из SyncRootManager. Имя ключа — «провайдер!SID!учётная
+    запись»: клиент — по части до первого «!», учётная запись — всё после второго (нет — None)."""
     import winreg
     base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"
     out, failed = [], False
     for name in _reg_subkeys(winreg.HKEY_LOCAL_MACHINE, base):
-        provider = name.split("!")[0]
+        parts = name.split("!")
+        provider = parts[0]
+        account = "!".join(parts[2:]).strip() or None
         try:
             with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base + "\\" + name + r"\UserSyncRoots") as k:
                 j = 0
@@ -204,7 +210,7 @@ def _sync_roots():
                         break
                     j += 1
                     if isinstance(val, str) and val:
-                        out.append((_client_name(provider, "облако"), val))
+                        out.append((_client_name(provider, "облако"), val, account))
         except FileNotFoundError:
             continue
         except OSError:
@@ -266,8 +272,11 @@ def _client_folders():
 
 
 # ---------- классификация ----------
-def _result(kind, client=None, basis=None):
-    return {"kind": kind, "client": client, "basis": basis}
+def _result(kind, client=None, basis=None, account=None):
+    out = {"kind": kind, "client": client, "basis": basis}
+    if account:                          # только корень SyncRootManager знает учётную запись (О276-1)
+        out["account"] = account
+    return out
 
 
 def _absolute(path):
@@ -327,9 +336,9 @@ def _classify_windows(path):
         except OSError as ex:
             roots = list(getattr(ex, "found", []))          # _Partial: найденное до сбоя проверяется
             incomplete = True
-        for client, root in roots:
+        for client, root, *rest in roots:
             if _under(path, root):
-                return _result(CLOUD, client, "tag" if tagged else basis)
+                return _result(CLOUD, client, "tag" if tagged else basis, rest[0] if rest else None)
     if tagged:
         return _result(CLOUD, _name_client(path), "tag")
     if existing_dir is not None:

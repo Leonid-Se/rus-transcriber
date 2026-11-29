@@ -55,6 +55,20 @@ HYPOTHESES_DDL = """CREATE TABLE hypotheses (
 HYPOTHESES_INDEX_DDL = "CREATE INDEX hypotheses_by_recording ON hypotheses(recording_id)"
 HYPOTHESES_COLUMNS = frozenset(("run_id", "recording_id", "sound_id", "job_id", "format", "record_json",
                                 "size_bytes", "created_at"))
+# Ответы человека «класть документы рядом с аудио в облачной папке» (БД-8б): за папкой с аудио (scope folder,
+# key — папка) или за всем облаком клиента (scope client, key — имя клиента). Хранится только «да»: ответ «нет»
+# не записывается, при следующем запуске вопрос повторится. Таблицы нет в базе, созданной до БД-8б, — её создаёт
+# cloud_decisions.ensure_table (резерв, потом пустая таблица); номер схемы тот же (4), старая версия её не читает.
+CLOUD_DECISIONS_DDL = """CREATE TABLE cloud_decisions (
+            scope TEXT NOT NULL CHECK(scope IN ('folder', 'client')),
+            key TEXT NOT NULL CHECK(length(key) > 0),
+            client TEXT NOT NULL,
+            decision TEXT NOT NULL CHECK(decision = 'files'),
+            basis TEXT NOT NULL,
+            how TEXT NOT NULL CHECK(how IN ('dialog', 'terminal', 'screen')),
+            decided_at TEXT NOT NULL,
+            PRIMARY KEY(scope, key))"""
+CLOUD_DECISIONS_COLUMNS = frozenset(("scope", "key", "client", "decision", "basis", "how", "decided_at"))
 HYPOTHESIS_RUN_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 HYPOTHESIS_SOUND_RE = re.compile(r"^[0-9a-f]{12}$")
 
@@ -653,7 +667,8 @@ def _initialize_at(path, initial_display_name=None):
             kind TEXT NOT NULL, state TEXT NOT NULL, result_json TEXT,
             created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
             UNIQUE(run_id, kind));
-        """ + REVIEW_EVENTS_DDL + ";\n" + HYPOTHESES_DDL + ";\n" + HYPOTHESES_INDEX_DDL + ";")
+        """ + REVIEW_EVENTS_DDL + ";\n" + HYPOTHESES_DDL + ";\n" + HYPOTHESES_INDEX_DDL + ";\n"
+            + CLOUD_DECISIONS_DDL + ";")
         db.execute("INSERT INTO store_meta VALUES (?, ?)", (str(uuid.uuid4()), SCHEMA_VERSION))
         if initial_display_name is not None:
             user_id, installation_id = str(uuid.uuid4()), str(uuid.uuid4())
@@ -798,6 +813,9 @@ def _check_schema(db):
         # таблица гипотез необязательна: базы до Г-1 её не имеют (номер схемы тот же, 4)
         if "hypotheses" in names:
             columns["hypotheses"] = HYPOTHESES_COLUMNS
+        # таблица ответов об облачных папках необязательна: базы до БД-8б её не имеют (номер схемы тот же, 4)
+        if "cloud_decisions" in names:
+            columns["cloud_decisions"] = CLOUD_DECISIONS_COLUMNS
         for table, expected in columns.items():
             if not expected <= {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
                 raise UnsupportedSchema("required columns missing")
@@ -1816,6 +1834,40 @@ class Store:
             return []
         return [_loads(row["event_json"]) for row in self.db.execute(
             "SELECT event_json FROM review_events WHERE recording_id=? ORDER BY seq", (recording_id,))]
+
+    def has_cloud_decisions(self):
+        """Есть ли в базе таблица ответов об облачных папках (БД-8б)."""
+        return _has_table(self.db, "cloud_decisions")
+
+    def create_cloud_decisions_table(self):
+        """Создать пустую таблицу ответов в базе до БД-8б. Ничего не переносит и не переписывает; резерв перед этим
+        делает вызывающий (cloud_decisions.ensure_table). Повторный вызов ничего не меняет."""
+        with self._transaction():
+            if not self.has_cloud_decisions():
+                self.db.execute(CLOUD_DECISIONS_DDL)
+
+    def cloud_decision(self, scope, key):
+        """Сохранённый ответ {scope, key, client, decision, basis, how, decided_at} или None. Только чтение: в базе
+        без таблицы — None (так же у читателя без записи)."""
+        if scope not in ("folder", "client") or not isinstance(key, str) or not key:
+            raise ValueError("invalid cloud decision key")
+        if not self.has_cloud_decisions():
+            return None
+        row = self.db.execute("SELECT scope, key, client, decision, basis, how, decided_at FROM cloud_decisions "
+                              "WHERE scope=? AND key=?", (scope, key)).fetchone()
+        return dict(row) if row is not None else None
+
+    def record_cloud_decision(self, scope, key, client, basis, how):
+        """Записать ответ человека «класть документы рядом» (повтор заменяет прежний). Таблица должна быть."""
+        if scope not in ("folder", "client") or not isinstance(key, str) or not key:
+            raise ValueError("invalid cloud decision key")
+        if how not in ("dialog", "terminal", "screen"):
+            raise ValueError("cloud decision must come from a human")
+        with self._transaction():
+            if not self.has_cloud_decisions():
+                raise StorageError("cloud decisions table missing")
+            self.db.execute("INSERT OR REPLACE INTO cloud_decisions VALUES (?, ?, ?, 'files', ?, ?, ?)",
+                            (scope, key, str(client or ""), str(basis or ""), how, _now()))
 
     def has_hypotheses(self):
         """Есть ли в базе таблица гипотез моделей (Г-1)."""

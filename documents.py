@@ -77,9 +77,30 @@ class NotSynced(storage.StorageError, RuntimeError):
         self.status = status
 
 
+# Точные значения тегов Cloud Files (IO_REPARSE_TAG_CLOUD и IO_REPARSE_TAG_CLOUD_1…_F, 0x9000x01A): такой тег ставит
+# клиент облака (OneDrive с «файлами по запросу», Dropbox и другие на Cloud Files) на папки и файлы своего корня
+# синхронизации; это не ссылка на другое место (бит «name surrogate» не установлен). Разрешены ТОЛЬКО эти 16 значений
+# (БД-8б, Д8-2; решение Архитектора 29.11): junction (MOUNT_POINT), symlink и любой иной тег по-прежнему запрещены.
+CLOUD_REPARSE_TAGS = frozenset(0x9000001A | (n << 12) for n in range(16))
+_REPARSE_ATTRIBUTE = 0x400
+
+
+def _reparse_tag(path):
+    """Тег ссылки записи на Windows — из записи каталога (FindFirstFileW), сам объект не открывается; None — нет
+    записи или тег прочитать не удалось."""
+    import cloudpaths
+    try:
+        entry = cloudpaths._find_entry(path)
+    except OSError:
+        return None
+    return None if entry is None else entry[1]
+
+
 def _not_reparse(path):
     info = path.lstat()
-    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+    if stat.S_ISLNK(info.st_mode):
+        raise ValueError("symlink or reparse point not allowed")
+    if getattr(info, "st_file_attributes", 0) & _REPARSE_ATTRIBUTE and _reparse_tag(path) not in CLOUD_REPARSE_TAGS:
         raise ValueError("symlink or reparse point not allowed")
 
 

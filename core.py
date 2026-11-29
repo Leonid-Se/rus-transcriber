@@ -41,6 +41,47 @@ class CoreError(Exception):
     """Ошибка, текст которой можно показать человеку как есть."""
 
 
+class CloudQuestion(CoreError):
+    """БД-8б (а): запуск не начат — запись в облачной папке, нужен ответ человека. question — что спросить
+    (text, client, scopes, folder, folder_path); слой управления получает ответ человека и повторяет запуск с
+    cloud_answer, где folder — ключ папки из вопроса."""
+
+    def __init__(self, question):
+        super().__init__(question["text"])
+        self.question = question
+
+
+def _cloud_require(store, audio_path, cloud_answer):
+    """Проверка облачной папки перед запуском: (предупреждения, разрешено без записанного ответа)."""
+    import cloud_decisions
+    import storage
+    try:
+        return cloud_decisions.require(store, audio_path, cloud_answer)
+    except cloud_decisions.CloudQuestion as ex:
+        raise CloudQuestion(ex.question) from None
+    except cloud_decisions.CloudRefusal as ex:
+        raise CoreError(str(ex)) from None
+    except (OSError, storage.StorageError) as ex:
+        raise CoreError("Ответ о документах в облачной папке не записан (резерв базы перед новой таблицей ответов "
+                        "или запись не удались): обработка не запущена.") from ex
+
+
+def cloud_question(audio_path):
+    """Только чтение: вопрос о документах в облачной папке для записи audio_path или None (экран, MCP)."""
+    import cloud_decisions
+    import recordings
+    store = recordings.open_store()
+    try:
+        state = cloud_decisions.check(store, audio_path)
+    except cloud_decisions.CloudRefusal as ex:
+        raise CoreError(str(ex)) from None
+    finally:
+        store.close()
+    if state["state"] != "ask":
+        return None
+    return {key: state[key] for key in ("text", "client", "scopes", "folder", "folder_path")}
+
+
 # ---------- процессы и статусы задач ----------
 def alive(pid):
     """Жив ли процесс (без psutil; os.kill на Windows процесс бы завершил)."""
@@ -320,7 +361,10 @@ def cancel_job(job_id):
 def start_transcription(audio_path, num_speakers=0, emotions=True, vocab_path="", tag="", voices=True,
                         names="", whisper="", whisper_max_repeat=-1, group="", *,
                         workflow_job_id=None, workflow_context=None, workflow_request_id=None,
-                        min_speakers=0, max_speakers=0, stray_voices=False, enroll=True, screen_hints=False):
+                        min_speakers=0, max_speakers=0, stray_voices=False, enroll=True, screen_hints=False,
+                        cloud_answer=None):
+    """cloud_answer — ответ человека о документах в облачной папке ({"scope", "how"}), полученный слоем
+    управления; без него для облачной папки — CloudQuestion, ничего не запущено (БД-8б (а))."""
     src = Path(audio_path).expanduser()
     if not src.exists():
         raise CoreError(f"Файл не найден: {src}")
@@ -373,6 +417,9 @@ def start_transcription(audio_path, num_speakers=0, emotions=True, vocab_path=""
             initial_state = {"recording_context": workflow_context or recordings.operation_context(store, "model")}
             if workflow_request_id is not None:
                 initial_state["workflow_request_id"] = workflow_request_id
+            cloud_warnings, cloud_allowed = _cloud_require(store, src, cloud_answer)
+            if cloud_allowed:
+                initial_state["cloud_allowed"] = cloud_allowed      # ключ папки: worker сверяет со своей
         finally:
             store.close()
     except (OSError, storage.StorageError) as ex:
@@ -382,7 +429,10 @@ def start_transcription(audio_path, num_speakers=0, emotions=True, vocab_path=""
     else:
         job_id = launch("worker.py", args, src, "transcribe", initial_state=initial_state,
                         job_id=workflow_job_id)
-    return {"job_id": job_id, "file": str(src)}
+    result = {"job_id": job_id, "file": str(src)}
+    if cloud_warnings:
+        result["warnings"] = cloud_warnings
+    return result
 
 
 def start_benchmark(audio_path, seconds=180, only="", chunk_max=20.0, min_similarity=None):
@@ -406,8 +456,9 @@ def _hint_launch_args(hints):
             "stray_voices": hints["stray_voices"], "enroll": hints["enroll_profile"], "screen_hints": True}
 
 
-def start_workflow(audio_path, policy=None):
-    """Создать сохранённый запрос и один раз запустить SQLite-worker.
+def start_workflow(audio_path, policy=None, cloud_answer=None):
+    """Создать сохранённый запрос и один раз запустить SQLite-worker. cloud_answer — как у start_transcription:
+    облачная папка без ответа — CloudQuestion до создания запроса (БД-8б (а)).
 
     Без подсказок «кто на записи» (policy["speaker_hints"]) — без голосов, как раньше. С подсказками (экран
     присылает их всегда) голоса включены, ищутся среди названных имён, а профиль группы пополняется, пока не снята
@@ -429,6 +480,9 @@ def start_workflow(audio_path, policy=None):
                             + (" и её профиль начнёт пополняться." if hints["enroll_profile"] else "."))
     store = recordings.open_store()
     try:
+        # до запроса: отказ внутри запуска ниже стал бы «interrupted» без вопроса человеку
+        cloud_warnings, _ = _cloud_require(store, audio_path, cloud_answer)
+        warnings.extend(cloud_warnings)
         request_id = workflow.create(store, audio_path, policy)
         job_id = workflow.claim_start(store, request_id)
         request = workflow.get(store, request_id)
@@ -436,7 +490,13 @@ def start_workflow(audio_path, policy=None):
             hints = request["policy"].get("speaker_hints")
             extra = _hint_launch_args(hints)
             start_transcription(request["source"], voices=bool(hints), workflow_job_id=job_id,
-                                workflow_context=request["context"], workflow_request_id=request_id, **extra)
+                                workflow_context=request["context"], workflow_request_id=request_id,
+                                cloud_answer=cloud_answer, **extra)
+        except CloudQuestion as ex:
+            # папка документов сменилась между проверкой выше и запуском (ссылка перенаправлена): не запущено точно;
+            # запрос закрыт, вопрос — человеку, а не молчаливый «interrupted» (T276b-2)
+            workflow.mark_launch_interrupted(store, request_id)
+            raise CloudQuestion({**ex.question, "closed_request_id": request_id}) from None
         except Exception:
             workflow.mark_launch_interrupted(store, request_id)
             return {"request_id": request_id, "job_id": job_id, "state": "interrupted",

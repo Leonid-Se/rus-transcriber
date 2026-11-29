@@ -41,6 +41,8 @@ SKELETON = ('<!doctype html><html lang="ru"><head><meta charset="utf-8">'
 mimetypes.add_type("audio/mpeg", ".mp3")
 MAX_BODY_BYTES = 64 * 1024
 MAX_DRAIN_BYTES = 1024 * 1024   # отказанное тело до этого размера дочитывается и отбрасывается перед ответом
+CLOUD_TICKET_TTL = 30 * 60      # секунд: билет вопроса об облачной папке (БД-8б (а))
+CLOUD_TICKETS_MAX = 64
 DRAIN_TIMEOUT = 2               # секунд на всё такое дочитывание вместе (общий срок, а не на одно чтение)
 # Тот же приём — в review_page.py (там свои копии констант и _refuse): правя один, смотри и другой.
 
@@ -224,6 +226,27 @@ def make_server(port):
     backups = BackupTasks()
     token = secrets.token_urlsafe(32)
     prefix = f"/{token}/"
+    cloud_tickets = {}      # БД-8б (а): билет вопроса об облачной папке → запись, папка, варианты, срок
+    tickets_lock = threading.Lock()
+
+    def _ticketed(audio, question):
+        """Вопрос страницы с одноразовым билетом: ответ кнопкой принимается только для этой записи и папки."""
+        if question is None:
+            return None
+        now = time.monotonic()
+        ticket = secrets.token_urlsafe(16)
+        with tickets_lock:
+            for key in [k for k, t in cloud_tickets.items() if t["expires"] < now]:
+                cloud_tickets.pop(key, None)
+            while len(cloud_tickets) >= CLOUD_TICKETS_MAX:
+                cloud_tickets.pop(next(iter(cloud_tickets)))
+            cloud_tickets[ticket] = {"audio": audio, "folder": question["folder"],
+                                     "scopes": list(question["scopes"]), "expires": now + CLOUD_TICKET_TTL}
+        return {**question, "ticket": ticket}
+
+    def _take_ticket(ticket):
+        with tickets_lock:
+            return cloud_tickets.pop(str(ticket or ""), None)
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -389,10 +412,31 @@ def make_server(port):
                 if not isinstance(body, dict):
                     raise ValueError("ожидается объект запроса")
                 last[0] = time.time()
+                if u == "api/start/check":
+                    # БД-8б (а): только чтение — нужен ли ответ человека о документах в облачной папке
+                    audio = str(body.get("audio", "")).strip()
+                    if not audio or len(audio) > 300:
+                        return self._send(400, {"error": "укажите путь к записи"})
+                    return self._send(200, {"cloud_question": _ticketed(audio, core.cloud_question(audio))})
                 if u == "api/start":
                     audio = str(body.get("audio", "")).strip()
                     if not audio or len(audio) > 300:
                         return self._send(400, {"error": "укажите путь к записи"})
+                    # ответ человека кнопкой экрана; проверка здесь, а не только на странице: без ответа запуска нет.
+                    # Ответ принимается только с билетом вопроса, показанного страницей для этой же записи
+                    # (T276-1, T276-2): билет одноразовый и несёт папку, о которой спрошено.
+                    answer = body.get("cloud_answer")
+                    if answer is not None and answer not in ("folder", "client"):
+                        raise ValueError("cloud_answer: folder или client")
+                    cloud_answer = None
+                    if answer:
+                        ticket = _take_ticket(body.get("cloud_ticket"))
+                        if ticket is None or ticket["expires"] < time.monotonic() or ticket["audio"] != audio \
+                                or answer not in ticket["scopes"]:
+                            return self._send(400, {"error": "Ответ не относится к показанному вопросу об этой "
+                                                             "записи: обработка не запущена, ответ не записан. "
+                                                             "Нажмите «Запустить обработку» ещё раз."})
+                        cloud_answer = {"scope": answer, "how": "screen", "folder": ticket["folder"]}
                     for key in ("require_conspect", "allow_cloud_model"):
                         if type(body.get(key)) is not bool:
                             raise ValueError(f"{key}: требуется логическое значение")
@@ -402,7 +446,12 @@ def make_server(port):
                             "require_conspect", "allow_cloud_model", "participation",
                             "goal", "question_budget", "speaker_hints") if key in body
                     })
-                    return self._send(200, core.start_workflow(audio, policy))
+                    try:
+                        return self._send(200, core.start_workflow(audio, policy, cloud_answer=cloud_answer))
+                    except core.CloudQuestion as ex:
+                        question = {key: ex.question.get(key) for key in (
+                            "text", "client", "scopes", "folder", "folder_path")}
+                        return self._send(409, {"error": str(ex), "cloud_question": _ticketed(audio, question)})
                 if u in ("api/backup", "api/backup/check"):
                     destination = str(body.get("destination", "")).strip()
                     if not destination or len(destination) > 300:

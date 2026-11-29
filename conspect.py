@@ -224,10 +224,6 @@ def _span_text(data, t1, t2):
     return text, max(spk, key=spk.get)
 
 
-def _clean(s):
-    return " ".join(Q._n(x) for x in Q.WORD.findall(s))
-
-
 def _id_text(data, ids, family=None, exact=None):
     """-> (текст, говорящий) слов ссылки ids; (None, None) — место не найдено или неоднозначно (см. _id_words)."""
     text, speaker, _ = _id_words(data, ids, family, exact)
@@ -426,6 +422,11 @@ def link(conspect_md, data, min_score=0.75, selections=None, *, within=None, unl
     for i, w in enumerate(seq):
         first.setdefault(w, []).append(i)
     names = {seg["speaker"] for seg in data["segments"]}
+    known_names = sorted((name for name in names if name), key=lambda name: (-len(name), name))
+    known_prefix = None
+    if known_names:
+        alternatives = "|".join(map(re.escape, known_names))
+        known_prefix = re.compile(r"(?<!\w)(" + alternatives + r")\s*[:—–-]\s*$")
     id_counts = Counter(w.get("word_id") for seg in data["segments"] for w in seg.get("words") or [])
     quotes, unlinked, candidates_report, slots = {}, [], [], []
     selections = selections or {}
@@ -447,20 +448,24 @@ def link(conspect_md, data, min_score=0.75, selections=None, *, within=None, unl
 
     def label_cut(m):
         """(откуда вырезать, написанная метка): имя перед цитатой или метка в конце текста перед ней."""
+        start = m.start(2) - 1
+        found = known_prefix.search(conspect_md, pos, start) if known_prefix else None
+        if found:
+            return found.start(), found.group(1)
         if not labels:
-            return (m.start(1) if m.group(1) else m.start(2) - 1), m.group(1)
+            return (m.start(1) if m.group(1) else start), m.group(1)
         if m.group(1) in names:                 # имя говорящего перед цитатой; «Итог:» и т. п. — обычный текст
             return m.start(1), m.group(1)
-        start = m.start(2) - 1
         found = _LABEL_BEFORE.search(conspect_md[pos:start])
         if found:
             return pos + found.start(), " ".join(found.group(1).split())
         return start, None
 
-    for quote_index, m in enumerate(Q.QUOTE.finditer(conspect_md), 1):
-        spk, q = m.group(1), m.group(2)
+    for quote_index, m in enumerate(Q.CONSPECT_QUOTE.finditer(conspect_md), 1):
+        start, spk = label_cut(m)
+        q = m.group(2)
         why = "none"
-        if spk and spk not in names and not labels:
+        if len(q) > Q.CONSPECT_MATCH_MAX or (spk and spk not in names and not labels):
             mark_unlinked(m, q, why)
             continue
         clean = re.sub(r"\[[^\]]*\]", "…", q)
@@ -527,9 +532,8 @@ def link(conspect_md, data, min_score=0.75, selections=None, *, within=None, unl
         quotes[key] = {"parts": parts, "author": q, "speaker": None if labels else spk, "base": joined,
                        "base_speaker": base_spk, "last": joined, "last_speaker": base_spk}
         # «Имя: «…»» — имя тоже часть ссылки, чтобы обновлялось вместе с говорящим
-        start, written = label_cut(m)
         if labels:
-            quotes[key]["written_label"] = written
+            quotes[key]["written_label"] = spk
         out.append(conspect_md[pos:start])
         out.append(f"{{{{q:{key}}}}}")
         pos = m.end()
@@ -794,10 +798,10 @@ def render(obj, data, update_last=True, _parts=None):
             return (f"{q['speaker']}: " if q.get("speaker") else "") + f"«{body}»"
         cur = " … ".join(t for t, _ in texts)
         cur_spk = max((s for _, s in texts), key=[s for _, s in texts].count)
-        changed = _clean(cur) != _clean(q["base"])
+        changed = cur != q["base"]
         if changed:
             rep["changed_since_link"] += 1
-        if _clean(cur) != _clean(q.get("last", q["base"])):
+        if cur != q.get("last", q["base"]):
             rep["changed_since_last"].append({"id": key, "was": q.get("last"), "now": cur})
         body = cur if changed else q["author"]
         last_spk = q.get("last_speaker", q.get("base_speaker"))
@@ -866,9 +870,9 @@ def render(obj, data, update_last=True, _parts=None):
 
     template = _strip_info(obj["template"])
     if not policy:
-        # «цитаты», оставшиеся в шаблоне, link не связал (тот же образец quotes.QUOTE, по которому он их искал);
+        # «Цитаты», оставшиеся в шаблоне, link не связал. Обе операции используют один шаблон обнаружения.
         # работает и для сохранённых раньше конспектов — при следующей сборке, без переноса данных
-        template = Q.QUOTE.sub(unchecked, template)
+        template = Q.CONSPECT_QUOTE.sub(unchecked, template)
     body_md = SLOT.sub(sub, template)         # один проход: вставленный текст не раскрывается повторно
     header = _labels_header(obj, data, rep["analysis_needs_review"])
     # Свёртка версии 1 (без меток): workflow.py пишет «# Конспект / Создан моделью…» только в первый файл, в шаблон

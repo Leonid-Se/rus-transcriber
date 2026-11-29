@@ -358,7 +358,7 @@ class DoubtsSectionTests(Base):
     """Т8: «Сомнения» — текущее слово, русский статус, округлённое время; пропуск — только у пропуска."""
 
     def test_renderer_version(self):
-        self.assertEqual(documents.RENDERER_VERSION, 3)
+        self.assertEqual(documents.RENDERER_VERSION, 4)     # 4 — Э292-2
 
     def test_sqlite_doubts(self):
         with files("sqlite", result(state="empty_unknown")) as (jp, md, version):

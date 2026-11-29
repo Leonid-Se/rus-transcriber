@@ -341,7 +341,9 @@ audio{width:100%;height:36px}
   // то, что знает программа, относится к прежнему ответу.
   function programNote(it, a) {
     const state = stateOf(it, a), cloud = ["cloud_saved", "cloud_keep", "cloud_revert"].includes(state);
-    if (cannotApply(it, a)) return "";      // 9.3: причину и шаг говорит плашка карточки
+    // 9.3: причину и шаг говорит плашка карточки; T295-5: кроме записанной причины прежнего отказа (ответ за словами
+    // карточки, слова изменились) — она не та, что на плашке, и иначе была бы скрыта
+    if (cannotApply(it, a) && !ownRefusal(it, a)) return "";
     // В-1: рецепт замены через отмену у ответа без снимка не годится — вместо него «Вернуть как было»
     if (!cloud && state === "pending_new" && undoOf(it) === false) {
       const n = ((man.answer_states || {})[it.id] || {}).card || ((man.items || []).indexOf(it) + 1) || "";
@@ -378,10 +380,20 @@ audio{width:100%;height:36px}
     stateOf(it, a) === "pending_new" && undoOf(it) === false ? PENDING_NO_UNDO_STATUS :              // В-1
     replaceRefused(it, a) ? REPLACE_REFUSED_STATUS :                                                 // К-В3
     stateOf(it, a) === "apply_conflict" && whyOf(it) === ANCHOR_WHY ? ANCHOR_STATUS :                // С265c-2
+    stateOf(it, a) === "apply_conflict" && whyOf(it) === SOURCE_WHY ? SOURCE_STATUS :                // Э292-1
+    stateOf(it, a) === "apply_conflict" && whyOf(it) === FREE_WHY ? FREE_STATUS :                    // T295-4
     STATUS[stateOf(it, a)] || "не применён";
   // S24: отказ по ошибочной привязке места из переноса старых файлов — слов никто не менял (review_pack.outcome_why)
   const ANCHOR_WHY = "не применён: карточка этого места указывает не на те слова";   // = review_pack.ANCHOR_CONFLICT_WHY
   const ANCHOR_STATUS = "не применён — карточка указывает не на те слова";
+  // Э292-1: отказ по карточке, которую не сверить с нынешними словами места, — слова не сверяли, «изменились» неверно
+  const SOURCE_WHY = "не применён: карточку не удалось сверить с нынешними словами места";   // = review_pack.SOURCE_CONFLICT_WHY
+  const SOURCE_STATUS = "не применён — карточку не сверить";
+  // T295-4: отказ по ответу, задевающему слова вне карточки, — слова не менялись, ответ шире карточки
+  const FREE_WHY = "не применён: ответ меняет слова за пределами места карточки";   // = review_pack.FREE_OUTSIDE_WHY
+  const FREE_STATUS = "не применён — ответ шире карточки";
+  // T295-5: у отказа своя записанная причина, не «карточку не сверить» (её говорит плашка 9.3)
+  const ownRefusal = (it, a) => stateOf(it, a) === "apply_conflict" && !!whyOf(it) && whyOf(it) !== SOURCE_WHY;
   const CONFLICT_TEXT = "ответы ноутбука и облака расходились — проверьте";
   const PENDING_NO_UNDO_STATUS = "новый ответ — не внесётся";
   // К-В3: отказ замены приходит исходом undo_conflict, но человек не отменял ответ, а менял его. К-В4: новый ответ
@@ -395,7 +407,7 @@ audio{width:100%;height:36px}
   const PENDING_NO_UNDO = "Новый ответ не внесётся: внесённый ответ со страницы не заменить. «Вернуть как было» снимет новый ответ";
   // 9.3: карточка, где ответ не внесётся
   const STALE_TITLE = "Ответ здесь уже не внести";
-  const STALE_WHY = "Карточку собрала прежняя версия программы, а слова места с тех пор изменились.";
+  const STALE_WHY = "Программа не может сверить эту карточку с нынешними словами места.";   // Э292-1
   const STALE_PLACE = {open: "Место в стенограмме ещё не решено.", closed: "Место в стенограмме уже решено."};
   const STALE_KEEP = "Стенограмма не изменится, карточка уйдёт из списка «без ответа».";
   const STALE_STEP = {open: "Ответить на это место — скажите Claude: «дособери карточки»: вопрос обновится.",

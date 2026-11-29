@@ -106,7 +106,9 @@ def answers_payload(json_path):
     store["applied_answers"] = store.get("applied_answers") or {}
     man = P.manifest(json_path) or {}
     # Состояние каждого ответа считает Python; страница его только показывает.
-    store["answer_states"] = P.answer_states_of(store, man)
+    # Э292-1: карточки без версии стенограммы в базе — у их отказа первая строка «не удалось сверить»
+    store["answer_states"] = P.answer_states_of(store, man,
+                                                stale=P.source_unavailable_ids(man, P.transcript_revisions(json_path)))
     # места, уже прослушанные целиком (раздел 10): их кнопки прослушивания доступны сразу
     store["heard_ids"] = P.heard_ids(store, man)
     # 9.3: место открыто; ответ на карточке не внесётся (версии стенограммы карточки нет в базе) — только чтение

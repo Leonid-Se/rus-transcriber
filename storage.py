@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -1219,11 +1220,12 @@ class Store:
         _stage(on_stage, "verify")
         return finish_snapshot(staged, allow_damaged_copies=allow_damaged_copies)
 
-    def snapshot_into(self, staged):
+    def snapshot_into(self, staged, *, timeout=None):
         """Только снимок SQLite backup API в новый файл staged (создаётся здесь, существующий — отказ).
 
         Для авторезерва (БД-4(б)): снимок — сразу при запуске, до первой записи процесса; доводка копии
-        (finish_snapshot) — потом, в фоне. Сбой — staged убран (свой файл этого вызова)."""
+        (finish_snapshot) — потом, в фоне. timeout ограничивает время работы backup API.
+        Сбой — staged убран (свой файл этого вызова)."""
         if self.db.in_transaction:
             raise Conflict("cannot back up an open transaction")
         staged = Path(staged)
@@ -1232,7 +1234,16 @@ class Store:
         try:
             target = _connect(staged, "rw")
             try:
-                self.db.backup(target)
+                if timeout is None:
+                    self.db.backup(target)
+                else:
+                    deadline = time.monotonic() + timeout
+
+                    def check_deadline(status, _remaining, _total):
+                        if status != sqlite3.SQLITE_DONE and time.monotonic() >= deadline:
+                            raise Conflict("SQLite backup deadline exceeded")
+
+                    self.db.backup(target, pages=256, progress=check_deadline, sleep=0.05)
             finally:
                 target.close()
         except BaseException:

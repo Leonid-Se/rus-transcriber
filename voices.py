@@ -473,11 +473,18 @@ def profile_sufficiency(prof, expected_names):
     return {"sufficient": bool(result) and all(v["sufficient"] for v in result.values()), "speakers": result}
 
 
-def auto_learn_group(prof, group, expected_names, learn_fn, save_fn):
-    """Обычное автопополнение; распознавание и ручное обновление вызываются отдельно."""
+def auto_learn_group(prof, group, expected_names, learn_fn, save_fn, write_guard=None):
+    """Обычное автопополнение; распознавание и ручное обновление вызываются отдельно.
+
+    `write_guard` — фабрика контекста для каждой записи настроек группы (первичная запись `initialize=True`
+    и «профиля достаточно»): та же проверка запроса процесса, что у записи профиля (T274c-1). Пересчёт
+    `learn_fn` идёт вне неё: он долгий, а охрана держит пишущую транзакцию базы."""
+    import contextlib
     import settings
+    guard = write_guard or contextlib.nullcontext
     try:
-        policy = settings.group_voice_settings(group, initialize=True)
+        with guard():
+            policy = settings.group_voice_settings(group, initialize=True)
     except (ValueError, OSError) as ex:
         return [], {"enabled": False, "reason": "settings_error", "error": str(ex)}
     if not policy["auto_learn"]:
@@ -494,7 +501,8 @@ def auto_learn_group(prof, group, expected_names, learn_fn, save_fn):
         data = {"auto_learn": False, "reason": "sufficient"}
         if policy.get("audio_quality_policy_source") == "group":
             data["audio_quality_policy"] = policy["audio_quality_policy"]
-        settings.save_group_voice_settings(group, data)
+        with guard():
+            settings.save_group_voice_settings(group, data)
         return learned, {"enabled": False, "reason": "sufficient"}
     return learned, {"enabled": True, "reason": policy.get("reason", "default")}
 

@@ -10,6 +10,9 @@
 -journal, .incomplete-*, .before-restore-*; любой другой файл *.sqlite* или с заголовком «SQLite format 3»),
 скрипт отказывает до любых изменений, в том числе с -DryRun. Базу и резервы переносят только целым набором при
 закрытой программе или командами rt.py db-backup / db-restore. Тот же отказ у tools/move_data.py.
+Так же, до любых изменений, скрипт отказывает при ссылках и junction внутри источника или назначения, при рабочей
+копии Git (.git) и когда источник и назначение вложены друг в друга. Работающую программу скрипт не определяет:
+запускать только при закрытой программе.
 #>
 param([string]$Dest = "", [string[]]$Src = @(), [switch]$DryRun, [switch]$KeepSource)
 $ErrorActionPreference = "Stop"
@@ -68,6 +71,82 @@ if ($sqliteProblems.Count -gt 0) {
     throw ("Отказ: найдена база SQLite (или её служебные файлы). Перенос по файлам может испортить базу.`n" +
         (($sqliteProblems | Select-Object -First 10) -join "`n") +
         "`nБазу и резервы переносят только целым набором при закрытой программе или командами rt.py db-backup / db-restore. Ничего не изменено.")
+}
+
+# Ссылки и junction (за ними может быть чужая папка), рабочие копии Git и вложенность источника и назначения (T262-3).
+function Find-UnsafeEntries($root, $label) {
+    $found = @()
+    if (-not (Test-Path -LiteralPath $root -PathType Container)) { return $found }
+    $link = [System.IO.FileAttributes]::ReparsePoint
+    if ((Get-Item -LiteralPath $root -Force).Attributes -band $link) { return @("  ${label}: $root — сама папка — ссылка или junction") }
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($root)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        $errs = @()
+        foreach ($e in Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue -ErrorVariable errs) {
+            if ($e.Attributes -band $link) { $found += "  ${label}: $($e.FullName) — ссылка или junction" }
+            elseif ($e.Name -ieq ".git") { $found += "  ${label}: $($e.FullName) — рабочая копия Git" }
+            elseif ($e.PSIsContainer) { $stack.Push($e.FullName) }
+            if ($found.Count -ge 5) { return $found }
+        }
+        if ($errs.Count -gt 0) { $found += "  ${label}: $dir — папку не удалось обойти: проверка не может ничего пропустить" }
+    }
+    return $found
+}
+# Настоящее расположение пути: junction и ссылки в родительских папках разрешаются (T274-4), иначе вложенность
+# источника и назначения через ссылку не видна по тексту пути.
+function Get-RealPath($path) {
+    $p = [System.IO.Path]::GetFullPath($path).TrimEnd('\')
+    for ($i = 0; $i -lt 32; $i++) {
+        $changed = $false
+        $cur = $p
+        while ($cur) {
+            # Атрибуты самой записи, без перехода по ссылке: так видна и ссылка с недоступной целью, которую
+            # Test-Path считает несуществующей (T274b-4).
+            $attrs = $null
+            try { $attrs = [System.IO.File]::GetAttributes($cur) }
+            catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { $attrs = $null }
+            catch { throw "Отказ: не удалось проверить путь $cur ($($_.Exception.Message)). Ничего не изменено." }
+            if (($null -ne $attrs) -and ($attrs -band [System.IO.FileAttributes]::ReparsePoint)) {
+                # Точка повторной обработки (junction, ссылка и др.) — только с читаемой и доступной целью;
+                # иначе настоящее расположение неизвестно, и вложенность проверить нельзя.
+                $item = Get-Item -LiteralPath $cur -Force -ErrorAction SilentlyContinue
+                $t = if ($item -and $item.Target) { ([string]@($item.Target)[0]) -replace '^\\\?\?\\', '' } else { "" }
+                if (-not $t) {
+                    throw "Отказ: $cur — ссылка, junction или иная точка повторной обработки, куда она ведёт, прочитать не удалось. Ничего не изменено."
+                }
+                if (-not [System.IO.Path]::IsPathRooted($t)) { $t = Join-Path (Split-Path $cur -Parent) $t }
+                if (-not (Test-Path -LiteralPath $t)) {
+                    throw "Отказ: $cur — ссылка или junction на недоступный путь $t. Ничего не изменено."
+                }
+                $p = ([System.IO.Path]::GetFullPath($t)).TrimEnd('\') + $p.Substring($cur.Length)
+                $changed = $true
+                break
+            }
+            $parent = Split-Path $cur -Parent
+            if (-not $parent -or $parent -eq $cur) { break }
+            $cur = $parent
+        }
+        if (-not $changed) { return $p }
+    }
+    throw "Отказ: слишком много уровней ссылок в пути $path. Ничего не изменено."
+}
+$unsafeProblems = @()
+$destPrefix = (Get-RealPath $Dest) + '\'
+foreach ($s in $srcs) {
+    $srcPrefix = (Get-RealPath $s) + '\'
+    if ($srcPrefix.StartsWith($destPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $destPrefix.StartsWith($srcPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $unsafeProblems += "  источник $s и назначение $Dest вложены друг в друга"
+    }
+    $unsafeProblems += Find-UnsafeEntries $s "источник"
+}
+$unsafeProblems += Find-UnsafeEntries $Dest "назначение"
+if ($unsafeProblems.Count -gt 0) {
+    throw ("Отказ: перенос небезопасен (ссылки/junction, рабочая копия Git или вложенные папки).`n" +
+        (($unsafeProblems | Select-Object -First 10) -join "`n") +
+        "`nПереносите обычные папки данных без ссылок и не помещайте источник в назначение (и наоборот). Ничего не изменено.")
 }
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $log = @()

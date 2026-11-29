@@ -215,8 +215,8 @@ function renderStatus(s) {
 }
 
 // БД-10: запуск, который не подтвердился (запрос «прервано», записи нет). Текст — от программы (`launch_note`),
-// кнопки ведут на уже существующие действия: «Запустить снова» — обычный запуск (api/start) с теми же
-// файлом и настройками, «Отменить» — отказ от запуска (api/abandon/*) после вашего подтверждения.
+// кнопки: «Запустить снова» — api/launch/again (прежний запрос отменяется, новый создаётся с теми же файлом и
+// настройками), «Отменить» — отказ от запуска (api/abandon/*) после вашего подтверждения.
 // Сама программа ничего не повторяет.
 function launchBox(s) {
   if (!s || !s.launch_note || s.recording_id) return "";
@@ -225,37 +225,85 @@ function launchBox(s) {
     <button id="launch-cancel">Отменить</button></div><div id="launch-confirm"></div></div>`;
 }
 
-const POLICY_KEYS = ["require_conspect", "allow_cloud_model", "participation", "goal", "question_budget",
-  "speaker_hints"];
-function launchAgainBody(s) {
-  const body = {audio: s.source};
-  POLICY_KEYS.forEach(key => { if (s.policy && s.policy[key] !== undefined && s.policy[key] !== null) body[key] = s.policy[key]; });
-  return body;
+// Пока идёт запрос, кнопки блока недоступны: двойное нажатие не создаёт два новых запроса.
+let launchBusy = false;
+async function launchLocked(action) {
+  if (launchBusy) return;
+  launchBusy = true;
+  const buttons = Array.from(document.querySelectorAll("#launch-box button"));
+  buttons.forEach(b => { b.disabled = true; });
+  try { await action(); }
+  catch (ex) { say(ex.message, true); }
+  finally { launchBusy = false; buttons.forEach(b => { b.disabled = false; }); }
+}
+
+// «Запустить снова» — одна операция на сервере (api/launch/again): прежний запрос отменяется, новый создаётся с
+// его настройками. Экран присылает только номер запроса и выбор про облако. Номер и «поколение» экрана берутся при
+// нажатии: ответ, пришедший после открытия другой записи, не показывается и ничего не запускает (как detailGen).
+async function startAgain(rid, cloud, gen) {
+  if (gen !== detailGen) return;
+  const d = await post("api/launch/again", {request_id: rid, allow_cloud_model: cloud});
+  loadRequests();
+  const o = launchOutcome(d);
+  if (gen !== detailGen) {                  // T274b-3: пока ждали ответ, человек открыл другую запись — не уводим его
+    say(`${o.text} Прежний запрос ${rid} отменён. Новый запрос есть в списке запросов, открытая запись не переключена.`, o.bad);
+    return;
+  }
+  openRequest(d.request_id);
+  say(`${o.text} Прежний запрос ${rid} отменён.`, o.bad);
+}
+
+// T274f: текст об исходе запуска — только по состоянию, которое вернул сервер (d.state), а не по тому, какой
+// веткой шёл код: обычный запуск, «Запустить снова», сбой запуска, отмена человеком в это время.
+function launchOutcome(d) {
+  const id = d.request_id, note = d.note ? " " + d.note : "";
+  if (d.state === "starting" || d.state === "running")
+    return {text: `Запрос ${id} запущен: обработка идёт в фоне; обновляйте состояние.${note}`, bad: !!d.note};
+  if (d.state === "interrupted")
+    return {text: `Запрос ${id} сохранён, но запуск не подтвердился.${note} Можно запустить снова или отменить.`, bad: true};
+  if (d.state === "failed")
+    return {text: `Запрос ${id} отменён, обработка по нему не идёт.${note}`, bad: true};
+  return {text: `Запрос ${id}: состояние «${d.state || "неизвестно"}».${note} Обновите экран.`, bad: true};
+}
+async function launchAgain() {
+  const rid = requestId, gen = detailGen;
+  const fresh = await call(`api/status?request_id=${encodeURIComponent(rid)}`);
+  if (gen !== detailGen) return;            // за время ответа открыта другая запись
+  if (!fresh.launch_note || fresh.recording_id) {
+    say("Состояние запроса изменилось, запускать снова не нужно. Экран обновлён.", true);
+    loadStatus();
+    return;
+  }
+  if (!(fresh.policy && fresh.policy.allow_cloud_model === true)) { await startAgain(rid, false, gen); return; }
+  // Отправка текста в облако не переносится молча: человек решает заново для нового запроса, зная, о каком файле речь.
+  $("launch-confirm").innerHTML = `<p>Файл: <code>${esc(fresh.source)}</code>. В прежнем запросе вы разрешили отправить
+    текст стенограммы в OpenAI. Разрешить отправку и для нового запроса?</p>
+    <button id="launch-again-cloud">Да, разрешить отправку в OpenAI</button>
+    <button id="launch-again-local">Нет, запустить без отправки в облако</button>`;
+  $("launch-again-cloud").onclick = () => launchLocked(() => startAgain(rid, true, gen));
+  $("launch-again-local").onclick = () => launchLocked(() => startAgain(rid, false, gen));
+}
+
+async function launchCancel() {
+  const box = $("launch-confirm"), gen = detailGen;
+  const snap = await post("api/abandon/prepare", {request_id: requestId});
+  if (gen !== detailGen) return;            // за время ответа открыта другая запись
+  box.innerHTML = `<p>Отказаться от запуска? Файл: <code>${esc(snap.source)}</code>. Если прежний запуск всё же
+    работает, он больше не сможет сохранить результат; программа его процесс не останавливает. Для новой
+    попытки понадобится новый запрос.</p><button id="launch-cancel-yes">Да, отменить запуск</button>`;
+  $("launch-cancel-yes").onclick = () => launchLocked(async () => {
+    if (gen !== detailGen) return;
+    await post("api/abandon/confirm", {snapshot: snap});
+    say("Запуск отменён.");
+    loadStatus(); loadRequests();
+  });
 }
 
 function bindLaunchBox(s) {
   const again = $("launch-again"), cancel = $("launch-cancel");
   if (!again || !cancel) return;
-  again.onclick = async () => {
-    try {
-      const d = await post("api/start", launchAgainBody(s));
-      say(`Запрос сохранён заново: ${d.request_id}. Прежний запрос остался как был; если он вам не нужен, отмените его.`);
-      openRequest(d.request_id); loadRequests();
-    } catch (ex) { say(ex.message, true); }
-  };
-  cancel.onclick = async () => {
-    const box = $("launch-confirm");
-    try {
-      const snap = await post("api/abandon/prepare", {request_id: requestId});
-      box.innerHTML = `<p>Отказаться от запуска? Файл: <code>${esc(snap.source)}</code>. Если прежний запуск всё же
-        работает, он больше не сможет сохранить результат; программа его процесс не останавливает. Для новой
-        попытки понадобится новый запрос.</p><button id="launch-cancel-yes">Да, отменить запуск</button>`;
-      $("launch-cancel-yes").onclick = async () => {
-        try { await post("api/abandon/confirm", {snapshot: snap}); say("Запуск отменён."); loadStatus(); loadRequests(); }
-        catch (ex) { say(ex.message, true); }
-      };
-    } catch (ex) { say(ex.message, true); }
-  };
+  again.onclick = () => launchLocked(launchAgain);
+  cancel.onclick = () => launchLocked(launchCancel);
 }
 
 async function showVerify() {
@@ -1027,21 +1075,30 @@ async function startRequest(audio, cloudAnswer, ticket, gen) {
   try { d = await post("api/start", body); } catch (ex) {
     if (ex.data && ex.data.cloud_question) {
       if (stale(gen)) { say(STALE_NOTE, true); return; }
-      showCloudQuestion(ex.data.cloud_question, audio, gen); say(ex.message, true); return;
+      const q = ex.data.cloud_question;
+      showCloudQuestion(q, audio, gen);
+      say(ex.message + (q.closed_request_id ? " " + closedNote(q) : ""), true);
+      if (q.closed_request_id) loadRequests();
+      return;
     }
     throw ex;
   }
   $("cloud-question").innerHTML = "";
-  say(`Запрос сохранён: ${d.request_id}. Обработка идёт в фоне; обновляйте состояние.` +
-    (d.warnings && d.warnings.length ? " Внимание: " + d.warnings.join(" ") : ""));
+  const o = launchOutcome(d);
+  say(o.text + (d.warnings && d.warnings.length ? " Внимание: " + d.warnings.join(" ") : ""), o.bad);
   openRequest(d.request_id); loadRequests();
 }
 // БД-8б (а): запись в облачной папке — вопрос своими кнопками страницы (окна браузера не используются); ответ
 // проверяет и записывает сервер, без него запуска нет
+// T274f-3: папка изменилась уже после создания запроса — тот запрос закрыт до запуска; человек видит его номер
+// и состояние рядом с новым вопросом, повторять его не предлагается (ответ на вопрос создаст новый запрос)
+const closedNote = q => `Прежний запрос ${q.closed_request_id} закрыт до запуска (состояние «${q.closed_state || "неизвестно"}»): ` +
+  "обработка по нему не идёт, повторять его не нужно.";
 function showCloudQuestion(q, audio, gen) {
   const box = $("cloud-question");
   box.innerHTML = "";
   box.append(node("p", "Обработка ещё не запущена. " + q.text, "warn"));
+  if (q.closed_request_id) box.append(node("p", closedNote(q), "warn"));
   box.append(node("p", "Запись: " + audio + ". Папка с аудио: " + (q.folder_path || q.folder), "muted"));
   const bar = node("div", "", "bar");
   const choice = (label, answer) => {

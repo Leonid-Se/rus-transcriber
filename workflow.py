@@ -183,8 +183,10 @@ def abandon_snapshot(store, request_id):
             "source": request["source"], "context": recordings.operation_context(store, "human")}
 
 
-def abandon(store, snapshot):
-    """Запретить прежнему worker сохранять результат; повторно запускать его нельзя."""
+def abandon(store, snapshot, reason=None):
+    """Запретить прежнему worker сохранять результат; повторно запускать его нельзя.
+
+    `reason` — понятный человеку текст для истории шага (например, «запуск заменён кнопкой "Запустить снова"»)."""
     if not isinstance(snapshot, dict) or "request_id" not in snapshot:
         raise ValueError("неверный снимок отказа")
     if abandon_snapshot(store, snapshot["request_id"]) != snapshot:
@@ -205,9 +207,22 @@ def abandon(store, snapshot):
                          "WHERE request_id=? AND kind='asr'", (now, snapshot["request_id"]))
         store.db.execute("UPDATE workflow_steps SET state='abandoned', result_json=?, updated_at=? WHERE run_id IN "
                          "(SELECT run_id FROM workflow_runs WHERE request_id=? AND kind='asr')",
-                         (storage._json({"context": snapshot["context"]}), now, snapshot["request_id"]))
+                         (storage._json({"context": snapshot["context"], **({"reason": reason} if reason else {})}),
+                          now, snapshot["request_id"]))
     return {"request_id": snapshot["request_id"], "state": "failed",
             "note": "Старый worker не сможет сохранить результат; процесс отдельно не останавливался."}
+
+
+def set_abandon_reason(store, request_id, reason):
+    """Исправить объяснение уже отменённого шага ASR (например: замена «Запустить снова» не создана)."""
+    with store._transaction():
+        for row in store.db.execute(
+                "SELECT s.step_id, s.result_json FROM workflow_steps s JOIN workflow_runs r USING(run_id) "
+                "WHERE r.request_id=? AND r.kind='asr' AND s.state='abandoned'", (request_id,)).fetchall():
+            data = storage._loads(row["result_json"]) or {}
+            data["reason"] = reason
+            store.db.execute("UPDATE workflow_steps SET result_json=?, updated_at=? WHERE step_id=?",
+                             (storage._json(data), storage._now(), row["step_id"]))
 
 
 def claim_start(store, request_id):
@@ -232,17 +247,43 @@ def claim_start(store, request_id):
 
 
 def mark_launch_interrupted(store, request_id):
-    """Исход запуска worker неизвестен: запрос и выполняемый ASR — interrupted, повтора нет."""
+    """Исход запуска worker неизвестен: запрос и его ASR (ещё не начатый или выполняемый) — interrupted, повтора нет.
+
+    Только из ожидаемых состояний запроса (`queued`, `starting`, без записи): отмену человека и итог worker не
+    перезаписывает (T274d-1). -> True, если пометка сделана."""
     with store._transaction():
         now = storage._now()
-        store.db.execute("UPDATE workflow_requests SET state='interrupted', updated_at=? WHERE request_id=?",
-                         (now, request_id))
+        changed = store.db.execute(
+            "UPDATE workflow_requests SET state='interrupted', updated_at=? WHERE request_id=? "
+            "AND state IN ('queued', 'starting') AND recording_id IS NULL", (now, request_id)).rowcount
+        if not changed:
+            return False
         store.db.execute("UPDATE workflow_runs SET state='interrupted', updated_at=? "
-                         "WHERE request_id=? AND kind='asr' AND state='running'",
+                         "WHERE request_id=? AND kind='asr' AND state IN ('queued', 'running')",
                          (now, request_id))
         store.db.execute("UPDATE workflow_steps SET state='interrupted', updated_at=? WHERE run_id IN "
                          "(SELECT run_id FROM workflow_runs WHERE request_id=? AND kind='asr') "
-                         "AND state='running'", (now, request_id))
+                         "AND state IN ('queued', 'running')", (now, request_id))
+    return True
+
+
+def close_unstarted(store, request_id, reason):
+    """Запрос создан, но worker точно не запускался (например, вопрос об облачной папке): закрыть — `failed`,
+    ASR `abandoned` с объяснением; «Запустить снова» у него нет (T274f-3). Только из `queued`/`starting` без записи.
+    -> True, если закрыт."""
+    with store._transaction():
+        now = storage._now()
+        changed = store.db.execute(
+            "UPDATE workflow_requests SET state='failed', updated_at=? WHERE request_id=? "
+            "AND state IN ('queued', 'starting') AND recording_id IS NULL", (now, request_id)).rowcount
+        if not changed:
+            return False
+        store.db.execute("UPDATE workflow_runs SET state='abandoned', updated_at=? WHERE request_id=? AND kind='asr'",
+                         (now, request_id))
+        store.db.execute("UPDATE workflow_steps SET state='abandoned', result_json=?, updated_at=? WHERE run_id IN "
+                         "(SELECT run_id FROM workflow_runs WHERE request_id=? AND kind='asr')",
+                         (storage._json({"reason": reason}), now, request_id))
+    return True
 
 
 def check_worker_result_allowed(store, request_id, context, source):

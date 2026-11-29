@@ -18,6 +18,9 @@ r"""Переносит данные rus-transcriber в обычную (не «п
 `*.sqlite3*` или заголовком `SQLite format 3`), инструмент отказывает до любых изменений — даже в пробном прогоне.
 Копирование по файлам может разлучить базу с её служебными файлами и испортить состояние. Базу и резервы
 переносят только целым набором при закрытой программе или командами `rt.py db-backup` / `rt.py db-restore`.
+Так же, до любых изменений, инструмент отказывает при ссылках и junction внутри источника или назначения (за
+ними может быть чужая папка), при рабочей копии Git (`.git`) и когда источник и назначение вложены друг в друга.
+Работающую программу инструмент не определяет: запускать только при закрытой программе.
 Инструмент остаётся для папок прежних версий без базы; сам файл не удаляется (удаление — слово владельца).
 Только стандартная библиотека Python.
 """
@@ -106,6 +109,66 @@ def refuse_if_sqlite(dirs):
                    "rt.py db-backup / db-restore. Ничего не изменено.")
 
 
+REPARSE_POINT = 0x400                           # FILE_ATTRIBUTE_REPARSE_POINT: junction и символические ссылки Windows
+
+
+def is_link(path):
+    """Символическая ссылка или junction (точка повторной обработки)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False                             # папки нет (назначение ещё не создано)
+    except OSError:
+        return True                              # проверить не удалось — считается ссылкой
+    return os.path.islink(path) or bool(getattr(st, "st_file_attributes", 0) & REPARSE_POINT)
+
+
+def find_unsafe_entries(root, limit=5):
+    """Ссылки/junction и рабочие копии Git в дереве `root` (T262-3): [(путь, причина)].
+
+    Ссылки не проходятся: за ними может лежать чужая папка, которую перенос бы скопировал и переименовал."""
+    root = Path(root)
+    found = []
+    if is_link(root):
+        return [(root, "сама папка — ссылка или junction")]
+    if not root.is_dir():
+        return found
+
+    def on_error(ex):
+        found.append((Path(getattr(ex, "filename", None) or root),
+                      f"папку не удалось обойти ({ex.__class__.__name__})"))
+
+    for base, dirs, names in os.walk(root, followlinks=False, onerror=on_error):
+        for name in list(dirs) + list(names):
+            path = Path(base) / name
+            if is_link(path):
+                found.append((path, "ссылка или junction"))
+            elif name.lower() == ".git":
+                found.append((path, "рабочая копия Git"))
+            if len(found) >= limit:
+                return found
+        dirs[:] = [d for d in dirs if not is_link(Path(base) / d)]
+    return found
+
+
+def refuse_if_unsafe(srcs, dest):
+    """Отказ до любых изменений: ссылки, рабочие копии Git, вложенность источника и назначения."""
+    problems = []
+    dest_real = Path(os.path.realpath(dest))
+    for src in srcs:
+        src_real = Path(os.path.realpath(src))
+        if src_real == dest_real or src_real in dest_real.parents or dest_real in src_real.parents:
+            problems.append(f"  источник {src} и назначение {dest} вложены друг в друга")
+    for label, d in [("источник", s) for s in srcs] + [("назначение", dest)]:
+        for path, reason in find_unsafe_entries(d):
+            problems.append(f"  {label}: {path} — {reason}")
+    if problems:
+        sys.exit("Отказ: перенос небезопасен (ссылки/junction, рабочая копия Git или вложенные папки).\n"
+                 + "\n".join(problems[:10])
+                 + "\nПереносите обычные папки данных без ссылок и не помещайте источник в назначение (и наоборот). "
+                   "Ничего не изменено.")
+
+
 def candidates(extra):
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     la = Path(os.environ.get("LOCALAPPDATA") or home / "AppData" / "Local")
@@ -143,6 +206,7 @@ def main():
         print("Источников не найдено: переносить нечего.")
         return
     refuse_if_sqlite([("источник", c) for c in srcs] + [("назначение", dest)])
+    refuse_if_unsafe(srcs, dest)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log_lines = []
 

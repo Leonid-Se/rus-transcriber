@@ -456,6 +456,22 @@ def _hint_launch_args(hints):
             "stray_voices": hints["stray_voices"], "enroll": hints["enroll_profile"], "screen_hints": True}
 
 
+class WorkflowNotStarted(CoreError):
+    """Запрос процесса сохранён (`request_id`), но worker не запускался: сбой сразу после создания."""
+
+    def __init__(self, request_id, error, marked, state=None):
+        self.request_id = request_id
+        self.marked = marked
+        if marked:
+            tail = " На экране он показан как «запуск не подтвердился»: его можно запустить снова или отменить."
+        elif state:        # T274d-2: говорим то состояние, что есть в базе (например, его уже отменили)
+            tail = f" Его состояние сейчас — «{state}»; обновите экран."
+        else:
+            tail = " Его состояние прочитать не удалось; обновите экран."
+        super().__init__(f"Запрос {request_id} сохранён, но обработка не запускалась "
+                         f"({type(error).__name__}: {str(error)[:200]}).{tail}")
+
+
 def start_workflow(audio_path, policy=None, cloud_answer=None):
     """Создать сохранённый запрос и один раз запустить SQLite-worker. cloud_answer — как у start_transcription:
     облачная папка без ответа — CloudQuestion до создания запроса (БД-8б (а)).
@@ -465,27 +481,30 @@ def start_workflow(audio_path, policy=None, cloud_answer=None):
     галочка (enroll_profile). Ответ может содержать "warnings": например, группы с таким именем ещё нет."""
     import recordings
     import workflow
-    if settings.recording_backend() != "sqlite":
-        raise CoreError("Для сохранённого процесса требуется явно выбранный SQLite backend")
-    import product_policy
-    import paths
-    warnings = []
-    hints = product_policy.resolve(policy).get("speaker_hints")
-    if hints and hints["group"]:
-        if paths.safe_group(hints["group"]) != hints["group"]:
-            raise CoreError("Имя группы может содержать только буквы, цифры, «-» и «_» (без пробелов): "
-                            "голоса не включены, ничего не запущено.")
-        if hints["group"] not in paths.list_groups():
-            warnings.append(f"Группы «{hints['group']}» ещё нет: при обработке она будет создана"
-                            + (" и её профиль начнёт пополняться." if hints["enroll_profile"] else "."))
+    warnings = _workflow_start_preflight(audio_path, policy)
     store = recordings.open_store()
     try:
         # до запроса: отказ внутри запуска ниже стал бы «interrupted» без вопроса человеку
         cloud_warnings, _ = _cloud_require(store, audio_path, cloud_answer)
         warnings.extend(cloud_warnings)
         request_id = workflow.create(store, audio_path, policy)
-        job_id = workflow.claim_start(store, request_id)
-        request = workflow.get(store, request_id)
+        try:
+            job_id = workflow.claim_start(store, request_id)
+            request = workflow.get(store, request_id)
+        except Exception as ex:
+            # T274c-2: запрос уже сохранён, worker не запускался. Пометить его «запуск не подтвердился» (тогда
+            # на экране есть «Запустить снова» и «Отменить») и сказать об этом прямо, с номером.
+            try:
+                marked = workflow.mark_launch_interrupted(store, request_id)   # отмену человека не перезаписывает
+            except Exception:
+                marked = False
+            state = None
+            if not marked:
+                try:
+                    state = workflow.get(store, request_id)["state"]
+                except Exception:
+                    state = None
+            raise WorkflowNotStarted(request_id, ex, marked, state) from ex
         try:
             hints = request["policy"].get("speaker_hints")
             extra = _hint_launch_args(hints)
@@ -493,20 +512,39 @@ def start_workflow(audio_path, policy=None, cloud_answer=None):
                                 workflow_context=request["context"], workflow_request_id=request_id,
                                 cloud_answer=cloud_answer, **extra)
         except CloudQuestion as ex:
-            # папка документов сменилась между проверкой выше и запуском (ссылка перенаправлена): не запущено точно;
-            # запрос закрыт, вопрос — человеку, а не молчаливый «interrupted» (T276b-2)
-            workflow.mark_launch_interrupted(store, request_id)
-            raise CloudQuestion({**ex.question, "closed_request_id": request_id}) from None
+            # папка документов сменилась между проверкой выше и запуском (ссылка перенаправлена): не запущено точно.
+            # Запрос закрывается (failed), а не «interrupted»: иначе у него была бы кнопка «Запустить снова», и ответ
+            # на новый вопрос дал бы второй запрос (T274f-3). Человек видит и вопрос, и номер с состоянием закрытого.
+            try:
+                workflow.close_unstarted(store, request_id, (
+                    "Папка документов записи изменилась между проверками: человеку задан новый вопрос о документах. "
+                    "Этот запрос закрыт, обработка по нему не запускалась."))
+            except Exception:
+                pass                                    # не закрыт — ниже честно сказано его состояние
+            raise CloudQuestion({**ex.question, "closed_request_id": request_id,
+                                 "closed_state": _workflow_state(store, request_id)}) from None
         except Exception:
-            workflow.mark_launch_interrupted(store, request_id)
-            return {"request_id": request_id, "job_id": job_id, "state": "interrupted",
-                    "note": "Исход запуска неизвестен; автоматический повтор отключён."}
-        out = {"request_id": request_id, "job_id": job_id}
+            marked = workflow.mark_launch_interrupted(store, request_id)
+            state = "interrupted" if marked else _workflow_state(store, request_id)
+            # T274e-1, T274f-1/2: ответ несёт состояние из базы; экран пишет текст по нему, а не по этой ветке
+            return {"request_id": request_id, "job_id": job_id, "state": state,
+                    "note": ("Исход запуска неизвестен; автоматический повтор отключён." if marked else
+                             f"Исход запуска неизвестен; состояние запроса сейчас — «{state}». Обновите экран.")}
+        out = {"request_id": request_id, "job_id": job_id, "state": _workflow_state(store, request_id, "starting")}
         if warnings:
             out["warnings"] = warnings
         return out
     finally:
         store.close()
+
+
+def _workflow_state(store, request_id, fallback="unknown"):
+    """Состояние запроса из базы для ответа экрану; прочитать не удалось — `fallback`."""
+    import workflow
+    try:
+        return workflow.get(store, request_id)["state"]
+    except Exception:
+        return fallback
 
 
 def workflow_status(request_id):
@@ -799,10 +837,124 @@ def workflow_abandon_snapshot(request_id):
 
 def workflow_abandon(snapshot):
     import recordings
+    import storage
     import workflow
     store = recordings.open_store()
     try:
-        return workflow.abandon(store, snapshot)
+        try:
+            return workflow.abandon(store, snapshot)
+        except storage.Busy as ex:
+            raise CoreError(_ABANDON_BUSY) from ex         # T274c-3
+    finally:
+        store.close()
+
+
+def _workflow_start_preflight(audio_path, policy):
+    """Проверки `start_workflow` до создания запроса, без записи (наличие файла проверяет `workflow.create`).
+    -> предупреждения для ответа.
+
+    Отдельно — чтобы «Запустить снова» прошло их до отмены прежнего запроса (T274b-2)."""
+    if settings.recording_backend() != "sqlite":
+        raise CoreError("Для сохранённого процесса требуется явно выбранный SQLite backend")
+    import product_policy
+    import paths
+    warnings = []
+    hints = product_policy.resolve(policy).get("speaker_hints")
+    if hints and hints["group"]:
+        if paths.safe_group(hints["group"]) != hints["group"]:
+            raise CoreError("Имя группы может содержать только буквы, цифры, «-» и «_» (без пробелов): "
+                            "голоса не включены, ничего не запущено.")
+        if hints["group"] not in paths.list_groups():
+            warnings.append(f"Группы «{hints['group']}» ещё нет: при обработке она будет создана"
+                            + (" и её профиль начнёт пополняться." if hints["enroll_profile"] else "."))
+    return warnings
+
+
+def workflow_launch_again(request_id, allow_cloud_model):
+    """«Запустить снова» для запроса, чей запуск не подтвердился (БД-10), одной серверной операцией.
+
+    Сначала прежний запрос отменяется (тот же отказ, что `workflow_abandon`: после него прежний worker не сохранит
+    результат и не пополнит профиль голосов), потом создаётся новый запрос с теми же настройками. Проверка и отказ
+    — в одной транзакции над прежним запросом: если он уже сдвинулся (поздний статус, запись), нового запроса нет.
+    Настройки берутся из прежнего запроса здесь, а не с экрана. Отправка в облако не может появиться сама:
+    её включает только явное согласие, и только если прежний запрос её разрешал."""
+    if type(allow_cloud_model) is not bool:
+        raise ValueError("allow_cloud_model: требуется логическое значение")
+    import recordings
+    import storage
+    import workflow
+    store = recordings.open_store()
+    try:
+        request = workflow.get(store, str(request_id))
+        if not request["launch_note"]:
+            raise CoreError("Запуск этого запроса уже не в состоянии «не подтвердился»: запускать снова не нужно. "
+                            "Обновите экран.")
+        policy = dict(request["policy"])
+        if allow_cloud_model and not policy.get("allow_cloud_model"):
+            raise CoreError("Прежний запрос не разрешал отправку в облако: разрешение само не появляется.")
+        policy["allow_cloud_model"] = allow_cloud_model
+        source = request["source"]
+        # T274b-2: всё, чем новый запуск может отказать до создания запроса, — до отмены прежнего
+        _workflow_start_preflight(source, policy)
+        try:
+            _cloud_require(store, source, None)         # облачная папка без ответа человека (БД-8б): вопрос — до отмены
+        except CloudQuestion as ex:
+            raise CoreError("Запись лежит в облачной папке, и о её документах человек ещё не решил: прежний запрос "
+                            "не отменён, новый не создан. Запустите обработку обычной формой запуска — она задаст "
+                            "этот вопрос.") from ex
+        if not Path(source).expanduser().is_file():     # тот же отказ, что у workflow.create, но до отмены
+            raise CoreError("Файл записи не найден: прежний запрос не отменён, новый не создан.")
+        snapshot = workflow.abandon_snapshot(store, request["request_id"])
+        if snapshot["state"] != "interrupted":
+            raise storage.Conflict("состояние запроса изменилось")
+        try:
+            workflow.abandon(store, snapshot, reason=(
+                "Запуск не подтвердился. Человек нажал «Запустить снова»: этот запрос отменён и заменён новым "
+                "запросом с теми же настройками."))
+        except storage.Busy as ex:
+            raise CoreError(_ABANDON_BUSY) from ex     # T274c-3: прежний запрос не отменён, новый не создан
+    finally:
+        store.close()
+    try:
+        result = start_workflow(source, policy)
+    except Exception as ex:
+        # Прежний запрос уже отменён, и вернуть его нельзя: его worker мог ожить. История говорит правду (T274c-2):
+        # новый запрос либо не создан, либо создан, но не запущен (его номер — в ошибке).
+        created = getattr(ex, "request_id", None)
+        detail = f"{type(ex).__name__}: {str(ex)[:200]}"
+        closed = ex.question.get("closed_request_id") if isinstance(ex, CloudQuestion) else None
+        if closed:                                     # T274f-3: новый создан и закрыт до запуска вопросом о папке
+            state = ex.question.get("closed_state") or "unknown"
+            note = (f"этот запрос отменён; новый запрос {closed} закрыт до запуска (состояние «{state}»): "
+                    f"папка документов изменилась, нужен ответ человека о документах")
+            message = (f"Прежний запрос отменён. Новый запрос {closed} закрыт до запуска (состояние «{state}»): "
+                       f"{ex} Запустите обработку обычной формой запуска — она задаст этот вопрос.")
+        elif created:
+            note = (f"этот запрос отменён; новый запрос {created} сохранён, но обработка не запускалась ({detail})")
+            message = f"Прежний запрос отменён. {ex}"
+        else:
+            note = f"этот запрос отменён, но новый запрос создать не удалось ({detail})"
+            message = f"Прежний запрос отменён, но новый не создан: {detail}. Запустите обработку записи заново."
+        try:
+            _workflow_note_replacement_failed(request["request_id"], note)
+        except Exception:
+            message += " Историю прежнего запроса исправить не удалось: в ней может стоять «заменён новым»."
+        raise CoreError(message) from ex
+    result["replaced_request_id"] = request["request_id"]
+    return result
+
+
+_ABANDON_BUSY = ("База занята другой записью (например, пополнением профиля голосов): отмена не выполнена, "
+                 "ничего не изменено. Повторите через несколько секунд.")
+
+
+def _workflow_note_replacement_failed(request_id, note):
+    import recordings
+    import workflow
+    store = recordings.open_store()
+    try:
+        workflow.set_abandon_reason(store, request_id,
+                                    "Запуск не подтвердился. Человек нажал «Запустить снова»: " + note + ".")
     finally:
         store.close()
 

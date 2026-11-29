@@ -707,8 +707,7 @@ class P5ScreenHTTPTests(unittest.TestCase):
         const out = {
           shown: renderStatus(base),
           running: renderStatus({...base, state: "running", launch_note: null}),
-          saved: renderStatus({...base, recording_id: "r1"}),
-          body: launchAgainBody(base)};
+          saved: renderStatus({...base, recording_id: "r1"})};
         console.log(JSON.stringify(out));
         """
         result = subprocess.run([shutil.which("node")], input=program, capture_output=True, text=True,
@@ -721,9 +720,279 @@ class P5ScreenHTTPTests(unittest.TestCase):
         for other in ("running", "saved"):                      # не прерван или результат уже есть — ни текста, ни кнопок
             self.assertNotIn("launch-again", out[other])
             self.assertNotIn("Запуск не подтвердился", out[other])
-        # «Запустить снова» вызывает обычный запуск с тем же файлом и настройками, без пустых полей
-        self.assertEqual(out["body"], {"audio": "C:/a.wav", "require_conspect": True,
-                                       "allow_cloud_model": False, "goal": "цель", "question_budget": 3})
+
+    @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
+    def test_launch_again_screen_flow(self):
+        """O262-2, O262-3, T274-2, T274-3: кнопки «Запустить снова» на экране (JavaScript в Node с подставным DOM)."""
+        html = (Path(workflow_page.__file__).parent / "workflow.html").read_text(encoding="utf-8")
+        esc = [line for line in html.splitlines() if line.startswith("const esc = ")][0]
+        code = html[html.index("function renderStatus(s)"):html.index("async function showVerify()")]
+        program = esc + chr(10) + """
+        let log = [], messages = [], fresh = null, reloaded = 0, onCall = null, nextReply = null, onPost = null, opened = [];
+        const els = {};
+        const $ = id => els[id] || (els[id] = {innerHTML: "", onclick: null, disabled: false});
+        const document = {querySelectorAll: () => [$("launch-again"), $("launch-cancel")]};
+        var requestId = "r1", detailGen = 1;
+        const call = async path => { if (onCall) onCall(); return fresh; };
+        const post = async (path, body) => {
+          log.push({path, body, again_disabled: $("launch-again").disabled});
+          if (onPost) onPost();
+          await new Promise(resolve => setTimeout(resolve, 5));
+          return nextReply || {request_id: "new", state: "starting"};
+        };
+        const say = (text, bad) => { messages.push({text, bad: !!bad}); };
+        const openRequest = id => { opened.push(id); }; const loadRequests = () => {}; const loadStatus = () => { reloaded++; };
+        """ + code + """
+        const policy = (cloud) => ({require_conspect: true, allow_cloud_model: cloud});
+        const status = (p, extra) => ({state: "interrupted", source: "C:/a.wav", recording_id: null,
+                                       launch_note: "заметка", policy: p, ...extra});
+        async function scenario(current, act, setup) {
+          log = []; messages = []; reloaded = 0; launchBusy = false; onCall = null; nextReply = null;
+          onPost = null; opened = [];
+          requestId = "r1"; detailGen = 1;
+          Object.keys(els).forEach(key => delete els[key]);
+          fresh = current;
+          if (setup) setup();
+          bindLaunchBox(current);
+          await act();
+          return {posts: log.filter(item => item.path !== "api/status"), reloaded, messages, opened,
+                  confirm: $("launch-confirm").innerHTML, again_disabled: $("launch-again").disabled};
+        }
+        const open = () => $("launch-again").onclick();
+        (async () => {
+          const out = {};
+          // без разрешения на облако: вопроса нет; двойное нажатие — один запрос; кнопки заблокированы на время запроса
+          out.plain = await scenario(status(policy(false)), () => Promise.all([open(), open()]));
+          // облако было разрешено: сначала вопрос с именем файла, запрос не создаётся
+          out.ask = await scenario(status(policy(true)), open);
+          out.no = await scenario(status(policy(true)), async () => { await open(); await $("launch-again-local").onclick(); });
+          out.yes = await scenario(status(policy(true)), async () => { await open(); await $("launch-again-cloud").onclick(); });
+          // запрос за это время сдвинулся (запись уже есть): нового запроса нет, экран обновляется
+          out.moved = await scenario(status(policy(false), {launch_note: null, recording_id: "rec"}), open);
+          // T274-2: пока шёл ответ, человек открыл другую запись — ничего не вставляется и не запускается
+          out.switched = await scenario(status(policy(true)), open, () => {
+            onCall = () => { requestId = "B"; detailGen = 2; }; });
+          // T274-2: вопрос про облако был показан, затем открыта другая запись — ответ на него ничего не запускает
+          out.late = await scenario(status(policy(true)), async () => {
+            await open(); detailGen = 2; await $("launch-again-cloud").onclick(); });
+          // T274-3: новый запуск закончился «исход неизвестен» — человек видит это, а не «запущено заново»
+          out.unknown = await scenario(status(policy(false)), open, () => {
+            nextReply = {request_id: "new", state: "interrupted", note: "Исход запуска неизвестен."}; });
+          out.started = await scenario(status(policy(false)), open);
+          // T274f-2: исход запуска неизвестен, а запрос уже running — экран говорит «обработка идёт», не «не запущен»
+          out.running = await scenario(status(policy(false)), open, () => {
+            nextReply = {request_id: "new", state: "running",
+                         note: "Исход запуска неизвестен; состояние запроса сейчас — «running». Обновите экран."}; });
+          // T274e-1: новый запуск не подтвердился, а запрос уже отменён — предупреждение без «запустить снова»
+          out.cancelled = await scenario(status(policy(false)), open, () => {
+            nextReply = {request_id: "new", state: "failed", note: "Исход запуска неизвестен; состояние «failed»."}; });
+          // T274b-3: другую запись открыли, пока ждали ответ на «Запустить снова» — экран не уводится на новый запрос
+          out.during = await scenario(status(policy(false)), open, () => {
+            onPost = () => { requestId = "B"; detailGen = 2; }; });
+          console.log(JSON.stringify(out));
+        })();
+        """
+        result = subprocess.run([shutil.which("node")], input=program, capture_output=True, text=True,
+                                encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        # O262-3: двойное нажатие — один запрос; кнопки были заблокированы на время запроса и потом свободны
+        self.assertEqual([item["path"] for item in out["plain"]["posts"]], ["api/launch/again"])
+        self.assertEqual(out["plain"]["posts"][0]["body"], {"request_id": "r1", "allow_cloud_model": False})
+        self.assertTrue(out["plain"]["posts"][0]["again_disabled"])
+        self.assertFalse(out["plain"]["again_disabled"])
+        # O262-2: прежнее «да» на облако не переносится молча; вопрос называет файл
+        self.assertEqual(out["ask"]["posts"], [])
+        self.assertIn("OpenAI", out["ask"]["confirm"])
+        self.assertIn("C:/a.wav", out["ask"]["confirm"])
+        self.assertEqual([item["body"] for item in out["no"]["posts"]], [{"request_id": "r1", "allow_cloud_model": False}])
+        self.assertEqual([item["body"] for item in out["yes"]["posts"]], [{"request_id": "r1", "allow_cloud_model": True}])
+        # запрос изменился: нового запроса нет, экран обновляется
+        self.assertEqual(out["moved"]["posts"], [])
+        self.assertEqual(out["moved"]["reloaded"], 1)
+        # T274-2: устаревший ответ ничего не вставляет и не запускает
+        self.assertEqual((out["switched"]["posts"], out["switched"]["confirm"]), ([], ""))
+        self.assertEqual(out["late"]["posts"], [])
+        # T274-3: неизвестный исход нового запуска показан как предупреждение
+        shown = [m for m in out["unknown"]["messages"] if "не подтвердился" in m["text"]]
+        self.assertTrue(shown and shown[0]["bad"] and "Исход запуска неизвестен" in shown[0]["text"])
+        self.assertTrue(all(not m["bad"] for m in out["started"]["messages"]))
+        self.assertEqual(out["started"]["opened"], ["new"])
+        running = out["running"]["messages"]
+        self.assertTrue(running and all("обработка идёт" in m["text"] and "не запущен" not in m["text"]
+                                        for m in running), running)
+        cancelled = out["cancelled"]["messages"]
+        self.assertTrue(cancelled and all(m["bad"] for m in cancelled), cancelled)
+        self.assertTrue(any("«failed»" in m["text"] for m in cancelled), cancelled)
+        self.assertFalse(any("запустить снова" in m["text"].lower() or "запущен заново" in m["text"]
+                             for m in cancelled), cancelled)
+        # T274b-3: ответ пришёл после открытия другой записи — запрос создан (одна отправка), экран не переключён,
+        # человек узнаёт о новом запросе из сообщения
+        self.assertEqual([item["path"] for item in out["during"]["posts"]], ["api/launch/again"])
+        self.assertEqual(out["during"]["opened"], [])
+        self.assertTrue(any("new" in m["text"] and "не переключена" in m["text"] for m in out["during"]["messages"]))
+
+    @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
+    def test_start_button_text_follows_server_state(self):
+        """T274f-1, T274f-3: обычный запуск — текст по состоянию из ответа сервера; закрытый до запуска запрос
+        виден рядом с новым вопросом об облачной папке (JavaScript в Node с подставным DOM)."""
+        html = (Path(workflow_page.__file__).parent / "workflow.html").read_text(encoding="utf-8")
+        esc = [line for line in html.splitlines() if line.startswith("const esc = ")][0]
+        outcome = html[html.index("function launchOutcome(d)"):html.index("async function showVerify()")]
+        start = html[html.index("let audioGen = 0;"):html.index('$("start").onclick')]
+        program = esc + chr(10) + """
+        let messages = [], reply = null, failure = null, opened = [], listed = 0;
+        const els = {};
+        const mk = () => ({innerHTML: "", checked: false, value: "", children: [], append(x) { this.children.push(x); }});
+        const $ = id => els[id] || (els[id] = mk());
+        const node = (tag, text, cls) => ({tag, text, cls, onclick: null, children: [], append(x) { this.children.push(x); }});
+        const speakerHints = () => ({});
+        const post = async () => { if (failure) throw failure; return reply; };
+        const say = (text, bad) => { messages.push({text, bad: !!bad}); };
+        const openRequest = id => { opened.push(id); }; const loadRequests = () => { listed++; };
+        """ + outcome + start + """
+        async function run(r, f) {
+          messages = []; opened = []; listed = 0; reply = r; failure = f || null;
+          Object.keys(els).forEach(key => delete els[key]);
+          await startRequest("C:/a.wav", null, null, audioGen);
+          return {messages, opened, listed, box: $("cloud-question").children.map(c => c.text)};
+        }
+        (async () => {
+          const out = {};
+          out.starting = await run({request_id: "n1", state: "starting"});
+          out.interrupted = await run({request_id: "n2", state: "interrupted", note: "Исход запуска неизвестен."});
+          out.failed = await run({request_id: "n3", state: "failed", note: "состояние «failed»"});
+          const question = {text: "Запись в облачной папке.", scopes: ["folder"], folder: "f", folder_path: "C:/x",
+                            ticket: "t", closed_request_id: "old-1", closed_state: "failed"};
+          out.cloud = await run(null, Object.assign(new Error("Нужен ответ о документах."),
+                                                    {data: {cloud_question: question}}));
+          console.log(JSON.stringify(out));
+        })();
+        """
+        result = subprocess.run([shutil.which("node")], input=program, capture_output=True, text=True,
+                                encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual([(m["bad"], "обработка идёт" in m["text"]) for m in out["starting"]["messages"]],
+                         [(False, True)])
+        for key in ("interrupted", "failed"):              # T274f-1: не «обработка идёт в фоне»
+            with self.subTest(key=key):
+                self.assertTrue(out[key]["messages"] and all(m["bad"] and "обработка идёт" not in m["text"]
+                                                             for m in out[key]["messages"]), out[key])
+        self.assertIn("запуск не подтвердился", out["interrupted"]["messages"][0]["text"])
+        # T274f-3: и вопрос, и закрытый запрос с номером и состоянием; повтор его не предлагается
+        self.assertTrue(any("old-1" in text and "«failed»" in text for text in out["cloud"]["box"]), out["cloud"])
+        self.assertTrue(any("old-1" in m["text"] for m in out["cloud"]["messages"]), out["cloud"])
+        self.assertFalse(any("запустить снова" in m["text"].lower() for m in out["cloud"]["messages"]))
+        self.assertEqual(out["cloud"]["listed"], 1)
+
+    def test_closed_request_reaches_the_page_with_the_cloud_question(self):
+        """T274f-3: ответ 409 страницы передаёт номер и состояние закрытого запроса вместе с вопросом."""
+        question = {"text": "Запись в облачной папке.", "client": "Synthetic", "scopes": ["folder"], "folder": "f",
+                    "folder_path": "C:/synthetic", "closed_request_id": "old-1", "closed_state": "failed"}
+        audio = str(self.base / "a.wav")
+        with mock.patch.object(core, "start_workflow", side_effect=core.CloudQuestion(question)):
+            status, body = self.post("api/start", {"audio": audio, "require_conspect": False,
+                                                   "allow_cloud_model": False})
+        self.assertEqual(status, 409)
+        self.assertEqual((body["cloud_question"]["closed_request_id"], body["cloud_question"]["closed_state"]),
+                         ("old-1", "failed"))
+
+    def interrupted_request_with(self, policy):
+        source = self.base / "synthetic.wav"
+        source.write_bytes(b"synthetic")
+        store = recordings.open_store()
+        try:
+            request = workflow.create(store, source, policy)
+            workflow.claim_start(store, request)
+            old = (datetime.datetime.now(datetime.timezone.utc)
+                   - datetime.timedelta(seconds=workflow.LAUNCH_CONFIRM_SEC + 60)).isoformat()
+            with store._transaction():
+                store.db.execute("UPDATE workflow_requests SET updated_at=? WHERE request_id=?", (old, request))
+        finally:
+            store.close()
+        return request, source
+
+    def test_launch_again_cancels_old_request_and_starts_new_with_same_settings(self):
+        """T274-1: прежний запрос отменяется до нового; настройки берёт сервер; облако само не появляется."""
+        policy = {"require_conspect": True, "allow_cloud_model": True, "require_named_speakers": True,
+                  "require_human_verification": True, "goal": "цель", "question_budget": 3}
+        request, source = self.interrupted_request_with(policy)
+        self.assertEqual(self.get(f"api/status?request_id={request}")[1]["state"], "interrupted")
+        started = {"request_id": "new", "job_id": "j"}
+        for bad in ("yes", None, 1):
+            self.assertEqual(self.post("api/launch/again", {"request_id": request, "allow_cloud_model": bad})[0], 400)
+        with mock.patch.object(core, "start_workflow", return_value=dict(started)) as start, \
+                mock.patch.object(settings, "recording_backend", return_value="sqlite"):
+            status, done = self.post("api/launch/again", {"request_id": request, "allow_cloud_model": False})
+            self.assertEqual(status, 200)
+            self.assertEqual((done["request_id"], done["replaced_request_id"]), ("new", request))
+            path, new_policy = start.call_args.args
+            self.assertEqual(path, str(source.resolve()))
+            self.assertEqual((new_policy["require_named_speakers"], new_policy["require_human_verification"]),
+                             (True, True))
+            self.assertEqual((new_policy["allow_cloud_model"], new_policy["goal"], new_policy["question_budget"]),
+                             (False, "цель", 3))
+            # к моменту создания нового запроса прежний уже отменён: прежний worker не сохранит результат
+            self.assertEqual(self.get(f"api/status?request_id={request}")[1]["state_ru"], "запуск отменён")
+            # повторное нажатие (или второе окно) нового запроса не создаёт
+            start.reset_mock()
+            self.assertEqual(self.post("api/launch/again", {"request_id": request, "allow_cloud_model": False})[0], 400)
+            start.assert_not_called()
+
+    def test_launch_again_asks_about_cloud_folder_before_cancelling_the_old_request(self):
+        """БД-8б: облачная папка без ответа человека — отказ ДО отмены прежнего запроса, ничего не потеряно."""
+        request, _source = self.interrupted_request_with({"require_conspect": False, "allow_cloud_model": False})
+        self.assertEqual(self.get(f"api/status?request_id={request}")[1]["state"], "interrupted")
+        question = {"text": "Запись лежит в облачной папке.", "client": "x", "scopes": [], "folder": "f",
+                    "folder_path": "p"}
+        with mock.patch.object(settings, "recording_backend", return_value="sqlite"), \
+                mock.patch.object(core, "_cloud_require", side_effect=core.CloudQuestion(question)), \
+                mock.patch.object(core, "start_workflow") as start:
+            status, error = self.post("api/launch/again", {"request_id": request, "allow_cloud_model": False})
+            self.assertEqual(status, 400)
+            self.assertIn("не отменён", error["error"])
+            start.assert_not_called()
+        self.assertEqual(self.get(f"api/status?request_id={request}")[1]["state"], "interrupted")
+
+    def test_launch_again_never_enables_cloud_by_itself_and_ignores_moved_request(self):
+        request, _source = self.interrupted_request_with({"require_conspect": True, "allow_cloud_model": False})
+        self.assertEqual(self.get(f"api/status?request_id={request}")[1]["state"], "interrupted")   # так его видит человек
+        with mock.patch.object(core, "start_workflow", return_value={"request_id": "n", "job_id": "j"}) as start:
+            status, error = self.post("api/launch/again", {"request_id": request, "allow_cloud_model": True})
+            self.assertEqual(status, 400)
+            self.assertIn("облак", error["error"])
+            self.assertEqual(self.get(f"api/status?request_id={request}")[1]["state"], "interrupted")
+            start.assert_not_called()
+        # запрос моложе порога (запуск ещё может подтвердиться): отмены и нового запроса нет
+        young_source = self.base / "young.wav"
+        young_source.write_bytes(b"synthetic")
+        store = recordings.open_store()
+        try:
+            young = workflow.create(store, young_source)
+            workflow.claim_start(store, young)
+        finally:
+            store.close()
+        with mock.patch.object(core, "start_workflow") as start:
+            self.assertEqual(self.post("api/launch/again", {"request_id": young, "allow_cloud_model": False})[0], 400)
+            start.assert_not_called()
+        self.assertEqual(self.get(f"api/status?request_id={young}")[1]["state"], "starting")
+
+    def test_start_accepts_all_policy_flags_and_rejects_non_boolean(self):
+        audio = str(self.base / "a.wav")
+        base = {"audio": audio, "require_conspect": True, "allow_cloud_model": False}
+        with mock.patch.object(core, "start_workflow", return_value={"request_id": "r", "job_id": "j"}) as start:
+            flags = {"require_named_speakers": True, "require_human_verification": True}
+            self.assertEqual(self.post("api/start", {**base, **flags})[0], 200)
+            got = start.call_args.args[1]
+            self.assertEqual((got["require_named_speakers"], got["require_human_verification"]), (True, True))
+            start.reset_mock()
+            self.assertEqual(self.post("api/start", base)[0], 200)             # без полей — прежнее поведение
+            self.assertIs(start.call_args.args[1]["require_named_speakers"], False)
+            start.reset_mock()
+            for key in flags:
+                self.assertEqual(self.post("api/start", {**base, key: "yes"})[0], 400)
+            start.assert_not_called()
 
     def test_unknown_route_and_bad_body(self):
         self.assertEqual(self.get("api/none")[0], 404)

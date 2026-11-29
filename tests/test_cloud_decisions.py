@@ -732,7 +732,8 @@ class EntryTests(Base):
         request_id = question["closed_request_id"]
         store = self.store()
         self.assertEqual(store.db.execute("SELECT state FROM workflow_requests WHERE request_id=?",
-                                          (request_id,)).fetchone()[0], "interrupted")
+                                          (request_id,)).fetchone()[0], "failed")   # T274f-3: закрыт, без повтора
+        self.assertEqual(question["closed_state"], "failed")
         self.assertIsNotNone(store.cloud_decision("folder", self.key(self.cloud_a)))  # ответ был о папке A
         self.assertIsNone(store.cloud_decision("folder", self.key(self.cloud_b)))
 

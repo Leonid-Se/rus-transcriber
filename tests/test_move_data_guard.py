@@ -117,6 +117,69 @@ class MoveDataGuardTests(unittest.TestCase):
         self.assertEqual(db.read_bytes(), b"live")
         self.assertEqual([p.name for p in self.tmp.glob("src*")], ["src"])         # не переименована в .moved-*
 
+    def test_link_git_and_nested_folders_are_refused_before_any_change(self):
+        """T262-3: ссылка/junction внутри источника, рабочая копия Git, вложенность источника и назначения."""
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "foreign.txt").write_text("чужая папка", encoding="utf-8")
+        link = self.src / "link"
+        if not make_folder_link(link, outside):
+            self.skipTest("ссылку или junction создать не удалось")
+        before = self.snapshot()
+        code, _out = self.run_tool()
+        self.assertIsInstance(code, str)
+        self.assertIn("ссылка или junction", code)
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((outside / "foreign.txt").read_text(encoding="utf-8"), "чужая папка")
+
+    def test_working_copy_with_git_is_refused(self):
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        (self.src / ".git").mkdir()
+        code, _out = self.run_tool("--dry-run")
+        self.assertIsInstance(code, str)
+        self.assertIn("рабочая копия Git", code)
+        self.assertFalse(self.dest.exists())
+
+    def test_nested_source_and_destination_are_refused(self):
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        for dest in (self.src / "inside", self.tmp):                     # назначение в источнике и источник в назначении
+            with self.subTest(dest=str(dest)):
+                self.dest = dest
+                before = self.snapshot()
+                code, _out = self.run_tool()
+                self.assertIsInstance(code, str)
+                self.assertIn("вложены", code)
+                self.assertEqual(self.snapshot(), before)
+
+
+    def test_destination_behind_a_link_into_the_source_is_refused(self):
+        """T274-4: вложенность видна и тогда, когда назначение лежит за junction/ссылкой на источник."""
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        link = self.tmp / "via-link"
+        if not make_folder_link(link, self.src):
+            self.skipTest("ссылку или junction создать не удалось")
+        self.dest = link / "inside"
+        before = self.snapshot()
+        code, _out = self.run_tool()
+        self.assertIsInstance(code, str)
+        self.assertIn("вложены", code)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.src / "inside").exists())
+
+
+def make_folder_link(link, target):
+    """Папка-ссылка: junction на Windows (права не нужны), иначе символическая ссылка. False — не получилось."""
+    try:
+        if os.name == "nt":
+            done = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+            return done.returncode == 0
+        os.symlink(target, link, target_is_directory=True)
+        return True
+    except OSError:
+        return False
+
 
 POWERSHELL = shutil.which("powershell")        # Windows PowerShell 5.1 (powershell.exe); pwsh 7 — другой файл
 
@@ -147,6 +210,15 @@ class MoveDataPowerShellGuardTests(unittest.TestCase):
                    str(self.script), "-Src", str(self.src), "-Dest", str(self.dest), *extra]
         return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                               env=self.env, cwd=str(self.tmp), timeout=120)
+
+    def run_script_utf8(self, *extra):
+        """Как run_script, но консоль 5.1 переведена в UTF-8: причину отказа можно проверить по русскому тексту."""
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+        command = ("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; & " + quote(self.script)
+                   + " -Src " + quote(self.src) + " -Dest " + quote(self.dest) + "".join(" " + e for e in extra))
+        return subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                               "-Command", command], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", env=self.env, cwd=str(self.tmp), timeout=120)
 
     def tree(self):
         return sorted(str(p.relative_to(self.tmp)) for p in self.tmp.rglob("*")
@@ -187,6 +259,75 @@ class MoveDataPowerShellGuardTests(unittest.TestCase):
                     self.assertIn("SQLite", result.stdout + result.stderr)
                     self.assertEqual(self.tree(), before)
                 self.assertFalse(self.dest.exists())
+
+    def test_link_git_and_nested_folders_are_refused_before_any_change(self):
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "foreign.txt").write_text("чужая папка", encoding="utf-8")
+        if not make_folder_link(self.src / "link", outside):
+            self.skipTest("ссылку или junction создать не удалось")
+        before = self.tree()
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("junction", result.stdout + result.stderr)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(self.dest.exists())
+        self.assertEqual((outside / "foreign.txt").read_text(encoding="utf-8"), "чужая папка")
+        os.rmdir(self.src / "link")                         # убрать junction, не трогая содержимое цели
+        (self.src / ".git").mkdir()                          # рабочая копия Git
+        result = self.run_script("-DryRun")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Git", result.stdout + result.stderr)
+        self.assertFalse(self.dest.exists())
+        (self.src / ".git").rmdir()
+        for dest in (self.src / "inside", self.tmp):         # вложенность в обе стороны
+            self.dest = dest
+            before = self.tree()
+            result = self.run_script()
+            self.assertNotEqual(result.returncode, 0, str(dest))
+            self.assertEqual(self.tree(), before)
+
+    def test_destination_behind_a_link_into_the_source_is_refused(self):
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        link = self.tmp / "via-link"
+        if not make_folder_link(link, self.src):
+            self.skipTest("ссылку или junction создать не удалось")
+        self.dest = link / "inside"
+        before = self.tree()
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.tree(), before)
+        self.assertFalse((self.src / "inside").exists())
+        self.assertFalse((self.src / "note.txt.moved").exists())
+        # T274b-4: отказ именно из-за вложенности через ссылку, а не из-за другой ошибки
+        result = self.run_script_utf8("-DryRun")
+        self.assertNotEqual(result.returncode, 0)
+        # консоль PowerShell переносит длинные строки по ширине окна (в CI и локально по-разному): сравниваем без пробелов и переносов
+        self.assertIn("вложеныдругвдруга", "".join((result.stdout + result.stderr).split()))
+        self.assertEqual(self.tree(), before)
+
+    def test_destination_behind_a_link_with_unavailable_target_is_refused_with_reason(self):
+        """T274b-4: junction в пути назначения ведёт в несуществующую папку — отказ с её именем, а не «обычный путь»."""
+        (self.src / "note.txt").write_text("x", encoding="utf-8")
+        gone = self.tmp / "gone"
+        gone.mkdir()
+        link = self.tmp / "broken-link"
+        if not make_folder_link(link, gone):
+            self.skipTest("ссылку или junction создать не удалось")
+        self.addCleanup(lambda: os.path.lexists(link) and os.rmdir(link))     # сама ссылка, до уборки папки
+        gone.rmdir()                                      # цель исчезла: Test-Path по ссылке даёт «нет такого пути»
+        self.dest = link / "inside"
+        before = self.tree()
+        for extra in ((), ("-DryRun",)):
+            result = self.run_script_utf8(*extra)
+            out = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, extra)
+            self.assertIn("недоступный путь", out, extra)
+            self.assertIn("broken-link", out, extra)
+            self.assertEqual(self.tree(), before)
+        self.assertFalse(gone.exists())
+        self.assertEqual((self.src / "note.txt").read_text(encoding="utf-8"), "x")
 
     def test_database_header_and_destination_are_checked(self):
         con = sqlite3.connect(self.src / "copy.bin")

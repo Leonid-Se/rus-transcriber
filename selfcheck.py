@@ -306,8 +306,11 @@ def run_database():
         return {"ok": True, "state": "not_checked",
                 "note": "база записей не проверялась: самопроверка запущена вне сервера и rt.py"}
     try:
+        import autobackup
         import dbguard
-        return dbguard.self_check_report()
+        report = dbguard.self_check_report()
+        report["autobackup"] = autobackup.self_check_report()    # строки для человека; ok не меняют
+        return report
     except Exception as ex:
         return {"ok": False, "error": f"{type(ex).__name__}: {ex}"[:300]}
 

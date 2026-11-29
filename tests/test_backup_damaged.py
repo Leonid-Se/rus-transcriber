@@ -123,6 +123,28 @@ class BackupWarningTests(BackupCase):
                 self.break_row(scope + "_conflicts", "observed_bytes", case.saved, "conflict_id=?", (case.id,))
 
 
+class AutoBackupDamagedTests(BackupCase):
+    def test_auto_backup_with_damaged_copy_is_marked_and_reported(self):
+        """T266-13: авторезерв базы с повреждённой копией правки — копия помечена, человек предупреждён."""
+        import autobackup
+        import dbguard
+        from datetime import datetime, timezone
+        case = self.case("document")
+        self.damage(case)
+        dbguard._forget_all()
+        self.addCleanup(dbguard._forget_all)
+        now = datetime.now(timezone.utc)
+        result = autobackup.start_daily(now=now, tz=timezone.utc, background=False,
+                                        config={"db_backup_auto": True, "db_backup_max_gb": 1.0})
+        self.assertEqual(result["state"], "added", result)
+        folder = autobackup.Folder(self.database)
+        entry = folder.load_manifest()["copies"][-1]
+        self.assertEqual(entry["damaged_copies"], 1)
+        lines = autobackup.status_view(self.database)["lines"]
+        self.assertTrue(any("повреждённые сохранённые правки (1)" in line for line in lines), lines)
+        self.assertFalse(any(str(self.base) in line for line in lines), "без путей")
+
+
 class OtherDamageTests(BackupCase):
     def other_damage(self, kind):
         case = self.case("document")
@@ -479,6 +501,44 @@ class WarningIsShownTests(BackupCase):
         self.assertIn(5 * 60 * 1000, seen["delays"], "таймер перечитывания — 5 минут")
         self.assertEqual(seen["afterRead"], ["api/status"])
         self.assertEqual(seen["afterRefusal"], ["api/conflict/resolve", "api/health"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js нужен для проверки JavaScript")
+    def test_new_limit_question_with_same_numbers_gets_buttons_again(self):
+        """T264e-1: человек ответил, сервер убрал вопрос; позже новый вопрос с теми же числами — снова кнопки, а не
+        прежнее «Ответ записан». Тот же вопрос без перерыва — прежний блок (ответ человека не пропадает)."""
+        runner = fixtures.PAGE_RUNNER.replace('  if (sc.compare || sc.confirm) {', '''  if (sc.limit) {
+    const health = ids["db-health"];
+    const buttons = () => health.querySelectorAll("button").map(b => b.textContent);
+    out.first = buttons();
+    await health.querySelectorAll("button").find(b => b.textContent === "Оставить как есть").click();
+    await settle();
+    await context.loadHealth();
+    await settle();
+    out.sameQuestion = health.textContent;
+    replies["api/health"] = {lines: []};
+    await context.loadHealth();
+    await settle();
+    replies["api/health"] = sc.limit;
+    await context.loadHealth();
+    await settle();
+    out.again = buttons();
+  }
+  if (sc.compare || sc.confirm) {''').replace('"api/history": {revisions: []}};',
+                                                   '"api/history": {revisions: []}, "api/health": sc.limit || {}};')
+        question = {"kind": "limit", "count": 10, "oldest_workday": "2030-03-04", "limit_gb": 1.0, "needed_gb": 2.0}
+        result = subprocess.run(
+            [shutil.which("node"), "-e", runner],
+            input=json.dumps({"html": (fixtures.PROJECT / "workflow.html").read_text(encoding="utf-8"),
+                              "scenarios": {"limit": {"limit": {"lines": ["предел"], "question": question}}}},
+                             ensure_ascii=False),
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        seen = json.loads(result.stdout)["limit"]
+        self.assertNotIn("error", seen, seen.get("error"))
+        self.assertIn("Оставить как есть", seen["first"])
+        self.assertIn("спрошу при следующем запуске", seen["sameQuestion"], "тот же вопрос — ответ человека виден")
+        self.assertEqual(seen["again"], seen["first"], "новый вопрос — снова кнопки")
+
 
 if __name__ == "__main__":
     unittest.main()

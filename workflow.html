@@ -1128,13 +1128,47 @@ $("backup").onclick = async () => {
   } catch (ex) { $("backup-report").innerHTML = `<p class="bad">${esc(ex.message)}</p>`; }
 };
 // Состояние базы (БД-4): полоса держится, пока проблема не решена; текст — от программы, без путей.
+let shownQuestion = {key: "", box: null};
 async function loadHealth() {
   try {
     const h = await call("api/health");
     const lines = (h.lines || []).filter(Boolean);
     $("db-health").hidden = !lines.length;
     $("db-health").replaceChildren(...lines.map(line => node("p", line, "bad")));
+    // вопрос тот же — прежний блок с ответом человека и сообщением остаётся (перечитывание раз в 5 минут, T264-2)
+    const key = h.question ? JSON.stringify(h.question) : "";
+    // T264e-1: сервер убрал вопрос — ключ сбрасывается, новый вопрос с теми же числами снова с кнопками
+    if (!key) shownQuestion = {key: "", box: null};
+    else if (key !== shownQuestion.key) shownQuestion = {key, box: limitAnswers(h.question)};
+    if (key) $("db-health").append(shownQuestion.box);
   } catch (ex) { /* нет связи — об этом скажут другие части страницы */ }
+}
+// Вопрос о пределе резервов (БД-4(б)): отвечает человек; «оставить» — спросим при следующем запуске программы.
+function limitAnswers(q) {
+  const box = node("div", "");
+  const size = document.createElement("input");
+  size.type = "number";
+  size.value = String(q.needed_gb || Math.ceil((q.limit_gb || 1) * 2));
+  const answer = async (choice, extra) => {
+    try {
+      await post("api/autobackup/answer", {choice, ...(extra || {})});
+      box.replaceChildren(node("p", choice === "keep" ? "Хорошо, спрошу при следующем запуске." : "Ответ записан.", "ok"));
+    } catch (ex) { box.append(node("p", ex.message, "bad")); }
+  };
+  const raise = node("button", "Поднять предел до (ГБ):");
+  raise.onclick = () => answer("raise", {limit_gb: Number(size.value)});
+  // предел числа копий (10) не настраивается: при нём поднимать гигабайты незачем (находка l)
+  const buttons = q.kind === "count" ? [] : [raise, size];
+  if (q.kind === "limit" || q.kind === "count") {
+    const thin = node("button", "Проредить ещё раз");
+    thin.onclick = () => answer("thin");
+    buttons.push(thin);
+  }
+  const keep = node("button", "Оставить как есть");
+  keep.onclick = () => answer("keep");
+  buttons.push(keep);
+  box.append(...buttons);
+  return box;
 }
 // T264-2, T266-3: порча или неудача резерва могут найтись после открытия — состояние перечитывается раз в 5 минут
 // (решение владельца 29.11.2026: «сделай чтение реже») и сразу после отказа записи (api). Таймер не держит страницу.

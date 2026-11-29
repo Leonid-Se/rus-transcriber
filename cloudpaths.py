@@ -1,9 +1,11 @@
 """Облачные и сетевые папки (БД-8а): где лежит путь — на локальном диске, в облачной папке или на сетевом диске.
 
-Только читает признаки, ничего не меняет: атрибуты и тег ссылки каталога и его родителей (запись каталога в родителе
-через FindFirstFileW, содержимое не перечисляется, файлы не открываются, заглушки не скачиваются), реестр Windows,
-переменные среды и файл настроек Dropbox. Ответ — вид (`cloud` / `network` / `local` / `unknown`), имя клиента и
-признак; самого пути в ответе нет, в журнал он не пишется.
+Только читает признаки, ничего не создаёт и не меняет: атрибуты и тег ссылки каталога и его родителей (запись каталога
+в родителе через FindFirstFileW, содержимое каталогов не перечисляется), реестр Windows, переменные среды и файл
+настроек Dropbox (info.json в AppData — единственный файл, который читается). Path.resolve() и CfGetSyncRootInfoByPath
+открывают дескриптор каталога без чтения данных; содержимое файлов в проверяемой папке не читается, заглушки данных
+не скачиваются. Путь UNC и сетевой диск определяются до resolve(), без обращения к серверу (O268-1). Ответ — вид
+(`cloud` / `network` / `local` / `unknown`), имя клиента и признак; самого пути в ответе нет, в журнал он не пишется.
 
 Признаки облака, от дешёвого к дорогому (любой из них — облако):
   1. тег ссылки Cloud Files (0x9000_x01A) или флаги RECALL_ON_DATA_ACCESS / RECALL_ON_OPEN / PINNED / UNPINNED
@@ -20,7 +22,8 @@
 а предупреждает. Сетевой диск для базы по-прежнему отвергает storage.check_local_path.
 
 Вне Windows признаков пока нет (ответ `unknown`, без предупреждения): ветка Linux (mountinfo, FUSE, папки клиентов) —
-к пилоту на Linux (`opus-plan-3`, раздел 2). Результат кэшируется на процесс по пути.
+к пилоту на Linux (`opus-plan-3`, раздел 2). Результат кэшируется на процесс по пути; если какой-то признак проверить
+не удалось и облако не найдено, ответ — `unknown` (basis `incomplete`), а не `local`, и он не кэшируется (T268-3).
 """
 import json
 import ntpath
@@ -32,6 +35,19 @@ CLOUD, NETWORK, LOCAL, UNKNOWN = "cloud", "network", "local", "unknown"
 _REPARSE_POINT = 0x400
 _CLOUD_FLAGS = 0x40000 | 0x80000 | 0x100000 | 0x400000   # RECALL_ON_OPEN, PINNED, UNPINNED, RECALL_ON_DATA_ACCESS
 _DRIVE_REMOTE = 4
+_NOT_FOUND = (2, 3, 123, 267)           # FILE/PATH_NOT_FOUND, INVALID_NAME, DIRECTORY: записи нет
+# Ответы CfGetSyncRootInfoByPath «не облако»: ERROR_CLOUD_FILE_NOT_UNDER_SYNC_ROOT (замерено на Windows 11) и
+# ERROR_INVALID_FUNCTION — фильтр Cloud Files не подключён к этому тому, корня синхронизации на нём быть не может
+# (замерено в CI на Windows, диск D:)
+_CF_NOT_UNDER_SYNC_ROOT = (0x80070186, 0x80070001)
+
+
+class _Partial(OSError):
+    """Часть источника не прочиталась: найденное — в found, итог проверки неполный (T272-1)."""
+
+    def __init__(self, found):
+        super().__init__("partial")
+        self.found = found
 
 # Имя клиента по фрагменту имени провайдера в реестре или имени папки (в нижнем регистре)
 _CLIENTS = (("onedrive", "OneDrive"), ("yandex", "Яндекс Диск"), ("яндекс", "Яндекс Диск"), ("dropbox", "Dropbox"),
@@ -64,8 +80,23 @@ def _norm(path):
 
 
 def _under(path, root):
-    a, b = _norm(path), _norm(ntpath.expandvars(str(root)))    # в реестре бывает %USERPROFILE%\…
-    return bool(b) and (a == b or a.startswith(b + "\\"))
+    a = _norm(path)
+    raw = ntpath.expandvars(str(root))                          # в реестре бывает %USERPROFILE%\…
+    candidates = {_norm(raw)}
+    # корень за ссылкой (junction) — сравнить и с целью (T268-4); сетевой корень не разрешать: без обращения к сети (T272-3)
+    if _network_before_resolve(raw) is None:
+        try:
+            candidates.add(_norm(Path(raw).resolve()))
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return any(b and (a == b or a.startswith(b + "\\")) for b in candidates)
+
+
+def _is_remote_text(path):
+    """Путь UNC (\\\\сервер\\ресурс, \\\\?\\UNC\\…) — по тексту, без обращения к серверу."""
+    text = str(path).replace("/", "\\")
+    return text.startswith("\\\\") and not (text.startswith("\\\\?\\") or text.startswith("\\\\.\\")) \
+        or text.casefold().startswith("\\\\?\\unc\\")
 
 
 # ---------- системные вызовы Windows (в тестах подменяются) ----------
@@ -91,7 +122,10 @@ def _find_entry(path):
     data = _WFD()
     handle = k32.FindFirstFileW(text, ctypes.byref(data))
     if handle is None or handle == wintypes.HANDLE(-1).value:
-        return None
+        code = ctypes.get_last_error()
+        if code in _NOT_FOUND:
+            return None
+        raise OSError(code, "FindFirstFileW")         # отказ в доступе и прочее — признак не проверен (T272-1)
     k32.FindClose(handle)
     tag = data.dwReserved0 if data.dwFileAttributes & _REPARSE_POINT else 0
     return data.dwFileAttributes, tag
@@ -116,20 +150,27 @@ def _cf_sync_root(directory):
     fn.argtypes = (wintypes.LPCWSTR, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD))
     buf = ctypes.create_string_buffer(4096)
     returned = wintypes.DWORD(0)
-    return fn(str(directory), 0, buf, len(buf), ctypes.byref(returned)) == 0
+    hr = fn(str(directory), 0, buf, len(buf), ctypes.byref(returned)) & 0xFFFFFFFF
+    if hr == 0:
+        return True
+    if hr in _CF_NOT_UNDER_SYNC_ROOT:
+        return False
+    raise OSError(hr, "CfGetSyncRootInfoByPath")      # иной сбой — признак не проверен (T272-1)
 
 
 def _reg_values(hive, key, value):
+    """Строковое значение или None, если ключа или значения нет. Иная ошибка (доступ) — исключение (T272-1)."""
     import winreg
     try:
         with winreg.OpenKey(hive, key) as k:
             found, _ = winreg.QueryValueEx(k, value)
-    except OSError:
+    except FileNotFoundError:
         return None
     return found if isinstance(found, str) and found else None
 
 
 def _reg_subkeys(hive, key):
+    """Имена подключей; ключа нет — []. Иная ошибка открытия — исключение (T272-1)."""
     import winreg
     out = []
     try:
@@ -138,10 +179,10 @@ def _reg_subkeys(hive, key):
             while True:
                 try:
                     out.append(winreg.EnumKey(k, i))
-                except OSError:
+                except OSError:                     # ERROR_NO_MORE_ITEMS — конец перечня
                     break
                 i += 1
-    except OSError:
+    except FileNotFoundError:
         pass
     return out
 
@@ -150,7 +191,7 @@ def _sync_roots():
     """[(клиент, путь)] корней синхронизации из SyncRootManager; клиент — по имени ключа до первого «!»."""
     import winreg
     base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager"
-    out = []
+    out, failed = [], False
     for name in _reg_subkeys(winreg.HKEY_LOCAL_MACHINE, base):
         provider = name.split("!")[0]
         try:
@@ -164,37 +205,63 @@ def _sync_roots():
                     j += 1
                     if isinstance(val, str) and val:
                         out.append((_client_name(provider, "облако"), val))
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError:
+            failed = True
+    if failed:
+        raise _Partial(out)
     return out
 
 
 def _client_folders():
     """[(клиент, путь)] известных папок клиентов: среда и реестр OneDrive, реестр Яндекс Диска, info.json Dropbox."""
     import winreg
-    out = []
+    out, failed = [], False
     for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
         if os.environ.get(var, "").strip():
             out.append(("OneDrive", os.environ[var].strip()))
     accounts = r"Software\Microsoft\OneDrive\Accounts"
-    for name in _reg_subkeys(winreg.HKEY_CURRENT_USER, accounts):
-        folder = _reg_values(winreg.HKEY_CURRENT_USER, accounts + "\\" + name, "UserFolder")
+    try:
+        names = _reg_subkeys(winreg.HKEY_CURRENT_USER, accounts)
+    except OSError:
+        names, failed = [], True
+    for name in names:
+        try:
+            folder = _reg_values(winreg.HKEY_CURRENT_USER, accounts + "\\" + name, "UserFolder")
+        except OSError:
+            folder, failed = None, True
         if folder:
             out.append(("OneDrive", folder))
     for key in (r"Software\Yandex\Yandex.Disk.2", r"Software\Yandex\Yandex.Disk"):
-        folder = _reg_values(winreg.HKEY_CURRENT_USER, key, "RootFolder")
+        try:
+            folder = _reg_values(winreg.HKEY_CURRENT_USER, key, "RootFolder")
+        except OSError:
+            folder, failed = None, True
         if folder:
             out.append(("Яндекс Диск", folder))
-    # от домашней папки, а не %APPDATA%: в Claude Desktop из Microsoft Store она подменяется (см. paths.py)
-    for base in (Path.home() / "AppData" / "Roaming", Path.home() / "AppData" / "Local"):
+    # от домашней папки: в Claude Desktop из Microsoft Store %APPDATA% подменяется (см. paths.py); и по переменным —
+    # если AppData перенаправлена (T268-4, help.dropbox.com «locate Dropbox folder»)
+    bases = [Path.home() / "AppData" / "Roaming", Path.home() / "AppData" / "Local"]
+    bases += [Path(os.environ[v]) for v in ("APPDATA", "LOCALAPPDATA") if os.environ.get(v, "").strip()]
+    seen = set()
+    for base in bases:
+        if _norm(base) in seen:
+            continue
+        seen.add(_norm(base))
         try:
             info = json.loads((base / "Dropbox" / "info.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):                   # файл есть, но не прочитан — признак неполный (T272-1)
+            failed = True
             continue
         if isinstance(info, dict):
             for account in info.values():
                 if isinstance(account, dict) and isinstance(account.get("path"), str) and account["path"]:
                     out.append(("Dropbox", account["path"]))
+    if failed:
+        raise _Partial(out)
     return out
 
 
@@ -211,6 +278,20 @@ def _absolute(path):
         return p.absolute()
 
 
+def _network_before_resolve(path):
+    """Сеть по тексту пути и типу диска — до resolve(), который для \\\\сервер\\… соединился бы с сервером (O268-1)."""
+    if _is_remote_text(path):
+        return _result(NETWORK, basis="unc")
+    anchor = PureWindowsPath(os.path.abspath(str(path))).anchor     # abspath — только текст, диск не трогает
+    if anchor and not anchor.startswith("\\\\"):
+        try:
+            if _drive_type(anchor) == _DRIVE_REMOTE:
+                return _result(NETWORK, basis="drive")
+        except OSError:
+            pass
+    return None
+
+
 def _classify_windows(path):
     anchor = path.anchor
     if anchor.startswith("\\\\"):
@@ -225,11 +306,13 @@ def _classify_windows(path):
     chain = [p for p in (path, *path.parents) if str(p) != p.anchor]
     existing_dir = None
     tagged = False
+    incomplete = False                  # какой-то признак проверить не удалось (T268-3)
     for item in chain:
         try:
             entry = _find_entry(item)
         except OSError:
             entry = None
+            incomplete = True
         if entry is None:
             continue
         attributes, tag = entry
@@ -241,8 +324,9 @@ def _classify_windows(path):
     for source, basis in ((_sync_roots, "sync_root"), (_client_folders, "client_folder")):
         try:
             roots = source()
-        except OSError:
-            roots = []
+        except OSError as ex:
+            roots = list(getattr(ex, "found", []))          # _Partial: найденное до сбоя проверяется
+            incomplete = True
         for client, root in roots:
             if _under(path, root):
                 return _result(CLOUD, client, "tag" if tagged else basis)
@@ -253,11 +337,12 @@ def _classify_windows(path):
             if _cf_sync_root(existing_dir):
                 return _result(CLOUD, _name_client(path), "cf_api")
         except OSError:
-            pass
+            incomplete = True
     client = _name_client(path)
     if client:
         return _result(CLOUD, client, "name")
-    return _result(LOCAL)
+    # облако не найдено, но не все признаки проверены: не выдавать это за «локальную» (T268-3)
+    return _result(UNKNOWN, basis="incomplete") if incomplete else _result(LOCAL)
 
 
 def _name_client(path):
@@ -273,17 +358,27 @@ def classify(path):
     """Где лежит путь: {"kind": cloud|network|local|unknown, "client": имя клиента или None, "basis": признак}.
 
     Путь может ещё не существовать (новый файл резерва): тогда смотрятся существующие родители. Сбой отдельного
-    признака не прерывает проверку: остальные признаки всё равно проверяются."""
+    признака не прерывает проверку: остальные признаки всё равно проверяются; итог без облака при сбое — `unknown`.
+    Кэшируются только полные ответы: `unknown` проверяется заново при следующем вызове."""
     if os.name != "nt":
         return _result(UNKNOWN)
+    try:
+        early = _network_before_resolve(path)
+    except Exception:
+        early = None
+    if early is not None:
+        return early
     resolved = _absolute(path)
     key = _norm(resolved)
-    if key not in _cache:
-        try:
-            _cache[key] = _classify_windows(resolved)
-        except Exception:                # детектор не должен ломать вызывающего: неизвестно — без предупреждения
-            _cache[key] = _result(UNKNOWN)
-    return dict(_cache[key])
+    if key in _cache:
+        return dict(_cache[key])
+    try:
+        result = _classify_windows(resolved)
+    except Exception:                    # детектор не должен ломать вызывающего: неизвестно — без предупреждения
+        result = _result(UNKNOWN)
+    if result["kind"] != UNKNOWN:
+        _cache[key] = result
+    return dict(result)
 
 
 _WHAT = {"data": "Папка данных программы (база записей, голосовые профили)",
@@ -300,10 +395,14 @@ def warning(path, what):
         if info["basis"] == "name":
             where = f"папке, которая по имени похожа на облачную ({info['client']})"
         tail = ("клиент синхронизации может разлучить базу и её журнал (-wal) и повредить базу записей. "
-                "Перенесите папку данных на локальный диск вне облака (переменная RUS_TRANSCRIBER_DATA или "
-                "установщик с -DataDir) — см. README, «Папка данных».") if what == "data" else (
+                "Перенесите папку данных на локальный диск вне облака: сначала сделайте резерв базы и закройте "
+                "всё, что работает с программой (приложение ИИ-агента, локальный экран, команды rt.py), затем "
+                "перенесите папку целиком и задайте новый путь (RUS_TRANSCRIBER_DATA или установщик с -DataDir) — "
+                "см. README, «Папка данных».") if what == "data" else (
                 "клиент синхронизации может выгрузить незаконченную копию или разлучить её с журналом. "
                 "Держите резервы на локальном диске вне облака, а в облако кладите уже готовую копию.")
+        if info["basis"] == "name":
+            tail += " Если эта папка не синхронизируется, предупреждение можно не учитывать."
         return f"Внимание: {subject} лежит в {where}: {tail}"
     if info["kind"] == NETWORK:
         return (f"Внимание: {subject} лежит на сетевом диске: база SQLite в режиме WAL работает только на одном "

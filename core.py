@@ -2114,6 +2114,7 @@ from core_conflicts import (  # noqa: E402,F401
     _view,
     _waits_for,
     _write_and_report,
+    backup_destination_check,
     backup_destination_warning,
     backup_store,
     confirm_review_answers,

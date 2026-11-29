@@ -5,6 +5,7 @@
 CfGetSyncRootInfoByPath отвечает «не корень синхронизации»."""
 import atexit
 import io
+import json
 import os
 import shutil
 import sys
@@ -158,7 +159,115 @@ class TestSigns(unittest.TestCase):
             finally:
                 mock.patch.stopall()
         self.assertEqual(r["basis"], "client_folder")
-        self.assertEqual(local["kind"], "local")
+        # облако не найдено, но признаки проверены не все: не «локальная» (T268-3)
+        self.assertEqual(local, {"kind": "unknown", "client": None, "basis": "incomplete"})
+
+    def test_partial_source_keeps_found_and_marks_incomplete_t272_1(self):
+        def partial(found):
+            def source():
+                raise cloudpaths._Partial(found)
+            return source
+        fake = FakeWindows(dirs(r"D:\Box", r"D:\Box\data", r"D:\plain"))
+        with mock.patch.object(fake, "folders", []):
+            for p in fake.patches():
+                p.start()
+            try:
+                with mock.patch.object(cloudpaths, "_client_folders", partial([("Dropbox", r"D:\Box")])):
+                    found = cloudpaths._classify_windows(PureWindowsPath(r"D:\Box\data"))
+                with mock.patch.object(cloudpaths, "_sync_roots", partial([])):
+                    plain = cloudpaths._classify_windows(PureWindowsPath(r"D:\plain"))
+            finally:
+                mock.patch.stopall()
+        self.assertEqual((found["kind"], found["basis"], found["client"]), ("cloud", "client_folder", "Dropbox"))
+        self.assertEqual(plain, {"kind": "unknown", "client": None, "basis": "incomplete"})
+
+    def test_entry_read_failure_is_incomplete_not_local_t272_1(self):
+        fake = FakeWindows(dirs(r"D:\x"))
+
+        def find(path):
+            if str(path).casefold() == r"d:\x\nonstandard-cloud":
+                raise OSError(5, "FindFirstFileW")          # отказ в доступе
+            return fake.entries.get(str(path).casefold())
+        with mock.patch.object(fake, "find", find):
+            r = fake.classify(r"D:\x\nonstandard-cloud\data")
+        self.assertEqual(r["kind"], "unknown")
+
+    def test_client_root_on_network_drive_is_not_resolved_t272_3(self):
+        class NoResolve:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def resolve(self):
+                raise AssertionError("resolve() сетевого корня — обращение к сети")
+        fake = FakeWindows(dirs(r"C:\Home", r"C:\Home\data"), client_folders=[("Dropbox", r"Z:\Box")])
+        with mock.patch.object(cloudpaths, "Path", NoResolve), \
+                mock.patch.object(fake, "drive", 3), \
+                mock.patch.object(cloudpaths, "_network_before_resolve",
+                                  lambda p: {"kind": "network"} if str(p).upper().startswith("Z:") else None):
+            self.assertEqual(fake.classify(r"C:\Home\data")["kind"], "local")
+
+    def test_client_root_behind_a_link_t268_4(self):
+        class FakePath:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def resolve(self):
+                return {r"c:\link\cloud": r"E:\Real\Cloud"}.get(str(self.raw).casefold(), self.raw)
+        fake = FakeWindows(dirs(r"E:\Real", r"E:\Real\Cloud"), client_folders=[("Dropbox", r"C:\Link\Cloud")])
+        with mock.patch.object(cloudpaths, "Path", FakePath):
+            r = fake.classify(r"E:\Real\Cloud\data")
+        self.assertEqual((r["kind"], r["basis"], r["client"]), ("cloud", "client_folder", "Dropbox"))
+
+
+
+class TestLowLevelAnswers(unittest.TestCase):
+    """T272-1: «нет» нижних функций — только для настоящего «нет»; иной сбой — исключение (проверка неполная)."""
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_cloud_files_api_codes(self):
+        import ctypes
+        for hr, expected in ((0, True), (0x80070186 - (1 << 32), False), (0x80070186, False),
+                             (0x80070001 - (1 << 32), False)):        # фильтр Cloud Files не на этом томе (CI)
+            fn = mock.MagicMock(return_value=hr)
+            with mock.patch.object(ctypes, "WinDLL", lambda *a, **k: types.SimpleNamespace(CfGetSyncRootInfoByPath=fn)):
+                self.assertIs(cloudpaths._cf_sync_root(r"C:\x"), expected, hex(hr))
+        fn = mock.MagicMock(return_value=0x80070005 - (1 << 32))          # E_ACCESSDENIED
+        with mock.patch.object(ctypes, "WinDLL", lambda *a, **k: types.SimpleNamespace(CfGetSyncRootInfoByPath=fn)):
+            with self.assertRaises(OSError):
+                cloudpaths._cf_sync_root(r"C:\x")
+
+    @unittest.skipUnless(os.name == "nt", "реестр Windows")
+    def test_registry_missing_is_none_denied_is_error(self):
+        import winreg
+        with mock.patch.object(winreg, "OpenKey", side_effect=FileNotFoundError(2, "нет")):
+            self.assertIsNone(cloudpaths._reg_values(winreg.HKEY_CURRENT_USER, "k", "v"))
+            self.assertEqual(cloudpaths._reg_subkeys(winreg.HKEY_CURRENT_USER, "k"), [])
+        with mock.patch.object(winreg, "OpenKey", side_effect=PermissionError(5, "доступ")):
+            with self.assertRaises(OSError):
+                cloudpaths._reg_values(winreg.HKEY_CURRENT_USER, "k", "v")
+            with self.assertRaises(OSError):
+                cloudpaths._reg_subkeys(winreg.HKEY_CURRENT_USER, "k")
+
+    @unittest.skipUnless(os.name == "nt", "реестр Windows")
+    def test_client_folders_partial_on_denied_registry_and_broken_info(self):
+        home = Path(tempfile.mkdtemp(prefix="rt-home-"))
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        (home / "AppData" / "Roaming" / "Dropbox").mkdir(parents=True)
+        (home / "AppData" / "Roaming" / "Dropbox" / "info.json").write_text(
+            json.dumps({"personal": {"path": r"D:\Box"}}), encoding="utf-8")
+        (home / "AppData" / "Local" / "Dropbox").mkdir(parents=True)
+        (home / "AppData" / "Local" / "Dropbox" / "info.json").write_text("{не json", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items()
+               if not k.upper().startswith("ONEDRIVE") and k.upper() not in ("APPDATA", "LOCALAPPDATA")}
+
+        def denied(*_a):
+            raise PermissionError(5, "доступ")
+        with mock.patch.object(cloudpaths.Path, "home", lambda: home), mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(cloudpaths, "_reg_subkeys", denied), \
+                mock.patch.object(cloudpaths, "_reg_values", lambda *_a: None):
+            with self.assertRaises(cloudpaths._Partial) as caught:
+                cloudpaths._client_folders()
+        self.assertEqual(caught.exception.found, [("Dropbox", r"D:\Box")], "найденное до сбоя не теряется")
 
 
 class TestClassify(unittest.TestCase):
@@ -176,6 +285,43 @@ class TestClassify(unittest.TestCase):
             cloudpaths.clear_cache()
             cloudpaths.classify(_DATA_TMP)
             self.assertEqual(inner.call_count, 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_incomplete_answer_is_not_cached_t268_3(self):
+        answers = [{"kind": "unknown", "client": None, "basis": "incomplete"},
+                   {"kind": "cloud", "client": "OneDrive", "basis": "tag"}]
+        with mock.patch.object(cloudpaths, "_classify_windows", side_effect=answers) as inner:
+            self.assertEqual(cloudpaths.classify(_DATA_TMP)["kind"], "unknown")
+            self.assertEqual(cloudpaths.classify(_DATA_TMP)["kind"], "cloud", "после сбоя — проверка заново")
+            self.assertEqual(cloudpaths.classify(_DATA_TMP)["kind"], "cloud")
+            self.assertEqual(inner.call_count, 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows")
+    def test_network_found_before_resolve_o268_1(self):
+        def no_resolve(_p):
+            raise AssertionError("resolve() для сетевого пути — соединение с сервером до решения человека")
+        with mock.patch.object(cloudpaths, "_absolute", no_resolve):
+            for path in (r"\\server\share\b.sqlite3", r"\\?\UNC\server\share\b.sqlite3", "//server/share/b"):
+                self.assertEqual(cloudpaths.classify(path), {"kind": "network", "client": None, "basis": "unc"}, path)
+            with mock.patch.object(cloudpaths, "_drive_type", lambda anchor: 4):
+                self.assertEqual(cloudpaths.classify(r"Z:\b.sqlite3")["basis"], "drive")
+        self.assertFalse(cloudpaths._is_remote_text(r"\\?\C:\data"))
+        self.assertFalse(cloudpaths._is_remote_text(r"C:\data"))
+
+    @unittest.skipUnless(os.name == "nt", "реестр Windows")
+    def test_dropbox_info_from_appdata_variables_t268_4(self):
+        home, roaming = Path(tempfile.mkdtemp(prefix="rt-home-")), Path(tempfile.mkdtemp(prefix="rt-appdata-"))
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, roaming, ignore_errors=True)
+        (roaming / "Dropbox").mkdir()
+        (roaming / "Dropbox" / "info.json").write_text(json.dumps({"personal": {"path": r"D:\Box"}}),
+                                                       encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("ONEDRIVE")}
+        env.update({"APPDATA": str(roaming), "LOCALAPPDATA": str(roaming)})
+        with mock.patch.object(cloudpaths.Path, "home", lambda: home), mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(cloudpaths, "_reg_subkeys", lambda *_a: []), \
+                mock.patch.object(cloudpaths, "_reg_values", lambda *_a: None):
+            self.assertEqual(cloudpaths._client_folders(), [("Dropbox", r"D:\Box")], "одна запись, без повторов")
 
     @unittest.skipUnless(os.name == "nt", "Windows")
     def test_detector_failure_is_unknown_not_an_error(self):
@@ -224,6 +370,12 @@ class TestWarnings(unittest.TestCase):
             self.assertIn("RUS_TRANSCRIBER_DATA", cloudpaths.warning(secret, "data"))
         with self._with({"*": cases["name"]}):
             self.assertIn("по имени похожа", cloudpaths.warning(secret, "backup"))
+            self.assertIn("можно не учитывать", cloudpaths.warning(secret, "data"))
+        with self._with({"*": cases["cloud"]}):
+            text = cloudpaths.warning(secret, "data")
+            self.assertIn("сначала сделайте резерв", text, "T268-5: перенос — после резерва и остановки")
+            self.assertIn("rt.py", text)
+            self.assertNotIn("можно не учитывать", text)
         with self._with({"*": {"kind": "local", "client": None, "basis": None}}):
             self.assertIsNone(cloudpaths.warning(secret, "data"))
 

@@ -1051,6 +1051,20 @@ def backup_destination_warning(destination):
     return [found] if found else []
 
 
+def backup_destination_check(destination):
+    """Для экрана и rt.py до создания копии: {"warning": [...], "blocked": bool}. blocked — сетевой диск: там резерв
+    не создаётся вовсе (storage.check_local_path), поэтому «создать всё равно» не предлагается (T272-4)."""
+    warning = backup_destination_warning(destination)
+    blocked = False
+    if warning:
+        try:
+            import cloudpaths
+            blocked = cloudpaths.classify(destination)["kind"] == cloudpaths.NETWORK
+        except Exception:
+            blocked = False
+    return {"warning": warning, "blocked": blocked}
+
+
 def backup_store(destination):
     """Понятная операция резерва состояния: новый неактивный файл БД и отчёт проверки копии."""
     import recordings

@@ -1011,15 +1011,36 @@ $("refresh").onclick = loadRequests;
 $("recordings-refresh").onclick = loadRecordings;
 ["rec-filter", "rec-unresolved", "rec-main", "rec-order"].forEach(id => $(id).oninput = renderRecordings);
 document.querySelectorAll(".hist").forEach(b => b.onclick = () => loadHistory(b.dataset.kind));
+async function createBackup(destination, accepted) {
+  const d = await post("api/backup", {destination, accept_warning: accepted === true});
+  const warning = d.warning || [];
+  const report = $("backup-report");
+  report.innerHTML = `<p class="${warning.length ? "warn" : "ok"}">Резерв создан${warning.length
+    ? " с предупреждением" : ""}: ${esc(d.destination)}.
+    Проверка копии: ${esc(d.report.integrity)}, схема ${esc(d.report.schema_version)}.</p>`;
+  warning.forEach(line => report.append(node("p", line, "warn")));
+}
 $("backup").onclick = async () => {
   try {
-    const d = await post("api/backup", {destination: $("backup-dest").value});
-    const warning = d.warning || [];
-    const report = $("backup-report");
-    report.innerHTML = `<p class="${warning.length ? "warn" : "ok"}">Резерв создан${warning.length
-      ? " с предупреждением" : ""}: ${esc(d.destination)}.
-      Проверка копии: ${esc(d.report.integrity)}, схема ${esc(d.report.schema_version)}.</p>`;
-    warning.forEach(line => report.append(node("p", line, "warn")));
+    const destination = $("backup-dest").value;
+    // БД-8а: предупреждение об облаке или сети — до создания копии; без нажатия человека резерв не создаётся
+    const check = await post("api/backup/check", {destination});
+    const warning = check.warning || [];
+    if (warning.length) {
+      const report = $("backup-report");
+      report.replaceChildren(node("p", "Резерв ещё не создан: проверьте место.", "warn"));
+      warning.forEach(line => report.append(node("p", line, "warn")));
+      if (check.blocked) return;          // сетевой диск: резерв там не создаётся, «всё равно» не предлагаем
+      const go = node("button", "Создать резерв в этом месте всё равно");
+      go.onclick = async () => {
+        go.disabled = true;
+        try { await createBackup(destination, true); }
+        catch (ex) { report.innerHTML = `<p class="bad">${esc(ex.message)}</p>`; }
+      };
+      report.append(go);
+      return;
+    }
+    await createBackup(destination);
   } catch (ex) { $("backup-report").innerHTML = `<p class="bad">${esc(ex.message)}</p>`; }
 };
 // Остатки после обрывов (БД-9а): блок появляется, только если они есть. Программа их не удаляет.

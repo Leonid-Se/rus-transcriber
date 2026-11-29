@@ -323,6 +323,19 @@ def run(a):
         import workflow_page
         workflow_page.main(["--port", str(a.port), "--hours", str(a.hours)])
     elif c == "db-backup":
+        check = core.backup_destination_check(a.dest)      # БД-8а, T268-1: до создания копии, не после
+        early = check["warning"]
+        if early and check["blocked"]:                      # сетевой диск: резерв там не создаётся (T272-4)
+            say("\n".join(early))
+            say("Не выполнено: резерв не создан.")
+            return 2
+        if early:
+            if sys.stdin.isatty() and sys.stdout.isatty():
+                if not human_ok(early + ["Создать резерв в этом месте всё равно?"]):
+                    say("Не выполнено: резерв не создан.")
+                    return 2
+            else:                                           # скрипт: политика «Предупреждать» — предупредить и создать
+                say("\n".join(early))
         report = core.backup_store(a.dest)
         warning = report.get("warning")
         print(f"Резерв создан{' с предупреждением' if warning else ''}: {report['destination']}; "

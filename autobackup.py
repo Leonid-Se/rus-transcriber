@@ -81,6 +81,7 @@ GIB = 2 ** 30
 DAY_START = timedelta(hours=4)
 FRESH = 3                                         # защищённых самых свежих копий
 STALE_DAYS = 3
+STARTUP_SNAPSHOT_TIMEOUT = 10  # секунды ожидания SQLite до продолжения запуска MCP
 NAME_RE = re.compile(r"^state-(\d{4}-\d{2}-\d{2})\.sqlite3$")
 ASIDE_RE = re.compile(r"^state-\d{4}-\d{2}-\d{2}\.sqlite3\.replaced-[0-9a-f]{32}$")
 SUSPECT_RE = re.compile(r"^state-\d{4}-\d{2}-\d{2}-[0-9a-f]{8}\.sqlite3$")
@@ -772,7 +773,7 @@ def _decide(folder, path, now, tz):
         name = f"state-{workday(_now(now) if future else live, tz)}.sqlite3"
         staged = folder.path / f"{name}.incomplete-{uuid.uuid4().hex}"
         try:
-            store.snapshot_into(staged)
+            store.snapshot_into(staged, timeout=STARTUP_SNAPSHOT_TIMEOUT)
         except (OSError, storage.StorageError, sqlite3.Error) as exc:
             raise Failure("snapshot") from exc
     finally:

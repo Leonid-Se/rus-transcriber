@@ -447,6 +447,11 @@ def s17(ctx):
 
 SCENARIOS = {"S01": s01, "S04": s04, "S05": s05, "S06": s06, "S17": s17}
 
+import scenarios_files  # noqa: E402
+
+SCENARIOS.update({"S07": scenarios_files.s07, "S15": scenarios_files.s15})
+SCENARIOS = dict(sorted(SCENARIOS.items()))
+
 
 def render(sid):
     """Текст эталона сценария `sid`, построенный текущим кодом."""

@@ -934,11 +934,6 @@ if ($Source -ne $Target) {
         New-Item -ItemType Directory -Path $dd -Force | Out-Null
         Sync-NameCase $sd $dd
         Copy-Tree $sd $dd
-        # вложенные дубли прошлых версий установщика и кэш байткода — не данные пользователя
-        $dup = Join-Path $dd $sub
-        if (Test-Path $dup) { Remove-Item $dup -Recurse -Force -ErrorAction SilentlyContinue }
-        Get-ChildItem $dd -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
     # Удаление по показанному списку: buildinfo.py получает его на входе, пересчитывает кандидатов и удаляет
     # только пересечение (имя, появившееся после копирования, не удаляется), проверяет каждое имя, удаляет

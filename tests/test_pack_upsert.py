@@ -27,6 +27,9 @@ if "paths" not in sys.modules:
     os.environ["RUS_TRANSCRIBER_DATA"] = _TMP
 PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import db_record as DB  # noqa: E402
 
 import core  # noqa: E402
 import recordings  # noqa: E402
@@ -426,27 +429,35 @@ class ReviewPageTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="review13a_", dir=_TMP)
         root = Path(cls.tmp.name)
-        cls.pack = root / "demo.review"
-        (cls.pack / "clips").mkdir(parents=True)
-        (cls.pack / "clips" / "r1.r2.mp3").write_bytes(b"demo audio")
-        option = [{"label": "да", "decision": {}}]
-        (cls.pack / "manifest.json").write_text(json.dumps({
-            "version": "v1", "pack_rev": 3, "audio": "demo.wav", "items": [
-                {"id": "r1", "rev": 2, "t": "00:00:01", "clip": "clips/r1.r2.mp3", "text": "да", "t1": 0.0,
-                 "t2": 0.0, "question": "Как правильно?", "options": option},
-                {"id": "r2", "t": "00:00:02", "clip": None, "text": "нет", "t1": 1.0, "t2": 1.0,
-                 "question": "Как правильно?", "options": option}]}), encoding="utf-8")
         status, data, temp = root / "status.json", root / "data", root / "temp"
         data.mkdir()
         temp.mkdir()
+        # Запись и пакет — в базе той папки данных, с которой стартует страница (У-2а-2).
+        cls.db_patch = mock.patch.object(settings.paths, "STATE_DB", data / "state.sqlite3")
+        cls.db_patch.start()
+        cls.addClassCleanup(cls.db_patch.stop)              # снимется и при сбое подготовки ниже
+        review = [{"id": "r1", "t": 0.0, "t1": 0.0, "t2": 0.0, "speaker": None, "text": "да", "status": "open",
+                   "reasons": ["asr"]},
+                  {"id": "r2", "t": 1.0, "t1": 1.0, "t2": 1.0, "speaker": None, "text": "нет", "status": "open",
+                   "reasons": ["asr"]}]
+        cls.jp, _, _ = DB.new_record(None, dict(DB.EMPTY, review=review), root, "demo")
+        option = [{"label": "да", "decision": {}}]
+        DB.set_pack(cls.jp, {
+            "version": "v1", "pack_rev": 3, "audio": "demo.wav", "clips_dir": "clips", "items": [
+                {"id": "r1", "rev": 2, "t": "00:00:01", "clip": "clips/r1.r2.mp3", "text": "да", "t1": 0.0,
+                 "t2": 0.0, "question": "Как правильно?", "options": option},
+                {"id": "r2", "t": "00:00:02", "clip": None, "text": "нет", "t1": 1.0, "t2": 1.0,
+                 "question": "Как правильно?", "options": option}]})
+        cls.pack = review_pack.pack_dir(cls.jp)
+        (cls.pack / "clips").mkdir(parents=True)
+        (cls.pack / "clips" / "r1.r2.mp3").write_bytes(b"demo audio")
         env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp),
                    PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
         code = ("import sys, review_page; "
                 "review_page.P.recognize_here=lambda files: {str(p): 'первый' for p in files}; "
                 "sys.argv=['review_page.py', sys.argv[1], '--status', sys.argv[2], '--port', '19370']; "
                 "review_page.main()")
-        cls.proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(root / "demo.transcript.json"),
-                                     str(status)], cwd=str(PROJECT), env=env,
+        cls.proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(cls.jp), str(status)], cwd=str(PROJECT), env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             if status.exists():

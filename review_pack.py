@@ -858,7 +858,7 @@ def answer_revision_conflicts(current, manifest, state, source, *, sqlite, sourc
         # Тем же правилом, что и ответ: _find_span по началу слова с допуском 0,01 с.
         loc = transcript._find_span(data, item)
         if loc is None:
-            return None
+            return []          # слов в окне места нет — пустой снимок (как у паузы), а не «место не найдено» (U2A2-1)
         si, w1, w2 = loc
         segment = data["segments"][si]
         return [snapshot(word, segment.get("speaker"))

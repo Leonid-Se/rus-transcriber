@@ -24,7 +24,10 @@ if "paths" not in sys.modules:          # временная папка данн
     os.environ["RUS_TRANSCRIBER_DATA"] = tempfile.mkdtemp(prefix="rt-page-clips-data-")
     atexit.register(shutil.rmtree, os.environ["RUS_TRANSCRIBER_DATA"], ignore_errors=True)
 sys.path.insert(0, str(PROJECT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import db_record as DB  # noqa: E402
+import paths  # noqa: E402
 import review_page  # noqa: E402
 
 OLD_R1, OLD_R2, NEW_R2 = b"old clip r1 " * 20, b"old clip r2", b"new clip r2 rev 2"
@@ -37,7 +40,8 @@ def item(aid, clip, history=()):
 
 
 def migrated(root):
-    """Старая папка пакета (рядом со старой стенограммой) и новая папка пакета перенесённой записи."""
+    """Старая папка пакета (рядом со старой стенограммой) и manifest перенесённой записи; новое место записи —
+    путь, по которому её откроет страница. Сам пакет в базе создаёт `new_pack` (нужна база папки данных)."""
     old_json = root / "Старая папка (1)" / "встреча.v2.transcript.json"
     old = old_json.with_name("встреча.v2.review")
     (old / "clips").mkdir(parents=True)
@@ -53,16 +57,27 @@ def migrated(root):
     except (ImportError, OSError):
         pass
     new_json = root / "Новая папка" / "v4" / "встреча.v2.transcript.json"
-    new = new_json.with_name("встреча.v2.review")
-    (new / "clips").mkdir(parents=True)
-    (new / "clips" / "r2.r2.mp3").write_bytes(NEW_R2)
     manifest = {"version": "v1", "audio": "встреча.mp3", "legacy_job_json": str(old_json), "clips_dir": "clips",
                 "items": [item("r1", "clips/r1.mp3"), item("r2", "clips/r2.r2.mp3", ["clips/r2.mp3"]),
                           item("r3", "clips/r3.mp3"), item("r4", "clips/note.txt"),
                           item("r5", "clips/../secret.mp3"), item("r6", "clips/x/../r1.mp3"),
                           item("r7", "clips/link/secret.mp3")]}
-    (new / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     return new_json, manifest
+
+
+def new_pack(root, manifest):
+    """Запись и пакет перенесённой записи в базе (папка данных — та, с которой стартует страница): пакет — в базе,
+    рядом лежит только новый клип."""
+    folder = root / "Новая папка" / "v4"
+    folder.mkdir(parents=True)
+    review = [{"id": it["id"], "t": it["t1"], "t1": it["t1"], "t2": it["t2"], "speaker": None, "text": "да",
+               "status": "open", "reasons": ["asr"]} for it in manifest["items"]]
+    jp, _, _ = DB.new_record(None, dict(DB.EMPTY, review=review), folder, "встреча.v2")
+    DB.set_pack(jp, manifest)
+    new = review_page.P.pack_dir(jp)
+    (new / "clips").mkdir(parents=True)
+    (new / "clips" / "r2.r2.mp3").write_bytes(NEW_R2)
+    return jp
 
 
 class LegacyClipsHTTP(unittest.TestCase):
@@ -70,11 +85,15 @@ class LegacyClipsHTTP(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="review_page_clips_")
         root = Path(cls.tmp.name)
-        jp, _ = migrated(root)
+        _, manifest = migrated(root)
         cls.status = root / "status.json"
         data, temp = root / "data", root / "temp"
         data.mkdir()
         temp.mkdir()
+        cls.db_patch = mock.patch.object(paths, "STATE_DB", data / "state.sqlite3")
+        cls.db_patch.start()
+        cls.addClassCleanup(cls.db_patch.stop)              # снимется и при сбое подготовки ниже
+        jp = new_pack(root, manifest)
         env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp),
                    PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
         cls.proc = subprocess.Popen([sys.executable, "-B", str(PROJECT / "review_page.py"), str(jp), "--status",

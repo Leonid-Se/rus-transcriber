@@ -95,5 +95,41 @@ def put(json_path, data):
     transcript.save(data, json_path, Path(json_path).with_suffix(".md"))
 
 
+def set_pack(json_path, manifest, answers=None):
+    """Пакет карточек записи в базе: manifest (с version, по умолчанию "v1") и ответы {id: ответ} — то, чем в
+    файловом режиме были `<имя>.review/manifest.json` и `answers.json`, написанные тестом. Пишется тем же
+    путём, что собирает пакет программа (`review_pack._write_answers`, состояние пакета одной записью):
+    версии стенограммы берутся из базы."""
+    import review_pack
+    import transcript
+    data = transcript.load(json_path)
+    manifest = dict(manifest)
+    manifest.setdefault("version", "v1")
+    # как у собранного пакета: к какой записи и версии стенограммы он относится (иначе ответы не применяются)
+    manifest.setdefault("recording_id", data.get("recording_id"))
+    manifest.setdefault("source_revision", data.get("source_revision"))
+    manifest["items"] = [{"t": it.get("t1", 0.0), **it} for it in manifest.get("items") or []]   # время места, как у build
+    current = review_pack._read_answers(json_path, {})
+    review_pack._write_answers(json_path, {
+        "_expected_versions": current["_expected_versions"], "version": manifest["version"],
+        "manifest": manifest, "answers": dict(answers or {}), "conflicts": [], "rejected": []})
+
+
+def restore_pack(json_path, state):
+    """Вернуть состояние пакета, прочитанное ранее `review_pack.answers_state` (после правок теста): версии
+    стенограммы берутся из базы сейчас."""
+    import review_pack
+    current = review_pack._read_answers(json_path, {})
+    review_pack._write_answers(json_path, {**state, "_expected_versions": current["_expected_versions"]})
+
+
+def set_manifest(json_path, manifest):
+    """Заменить manifest пакета, не трогая ответы (правка карточек тестом)."""
+    import review_pack
+    state = review_pack.answers_state(json_path)
+    state["manifest"] = manifest
+    review_pack._write_answers(json_path, state)
+
+
 # Пустая синтетическая стенограмма: тестам, которым нужна только зарегистрированная запись (пути и блокировка).
 EMPTY = {"file": "x", "duration": "00:00:02", "speakers": [], "segments": []}

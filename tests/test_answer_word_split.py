@@ -479,10 +479,10 @@ class PlaceWithoutWords(Case):
 
     def test_card_place_gone_outside_card_not_found(self):
         """Место карточки исчезло правкой, не закрывшей его (`resolve=False`; путём человека не достигается):
-        ответ не вносится, человек видит причину. В файлах — `not_found` («место карточки не найдено»); в базе раньше
-        срабатывает сверка карточки с ревизией: слов места нет — `apply_conflict` («дособери карточки»)."""
-        outcome = {"legacy_files": ("not_found", "место карточки не найдено в стенограмме"),
-                   "sqlite": ("apply_conflict", "слова этого места изменились")}
+        ответ не вносится, человек видит причину — `not_found` («место карточки не найдено»), как в файловом режиме.
+        Было (до U2A2-1): в базе сверка карточки с ревизией принимала пустое место за «слова изменились» —
+        `apply_conflict` («дособери карточки»), хотя слов не было ни при сборке карточки, ни сейчас."""
+        outcome = {"sqlite": ("not_found", "место карточки не найдено в стенограмме")}
         for backend in BACKENDS:
             with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
                 transcript.edit_span(jp, md, 1.6, 2.0, "", by="claude", resolve=False)

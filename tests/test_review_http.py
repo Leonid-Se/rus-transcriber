@@ -1,19 +1,33 @@
 """HTTP-защита локальных карточек на синтетическом пакете, без моделей и реальных данных."""
+import atexit
+import copy
 import http.client
 import json
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from urllib.parse import quote, urlsplit
 
-
 PROJECT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+_DATA = tempfile.mkdtemp(prefix="rt-review-http-data-")
+atexit.register(shutil.rmtree, _DATA, ignore_errors=True)
+if "paths" not in sys.modules:
+    os.environ["RUS_TRANSCRIBER_DATA"] = _DATA
+
+import db_record as DB  # noqa: E402
+import paths  # noqa: E402
+import review_pack as P  # noqa: E402
+import transcript as T  # noqa: E402
 
 
 class ReviewHTTP(unittest.TestCase):
@@ -21,21 +35,29 @@ class ReviewHTTP(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory(prefix="review_http_")
         root = Path(cls.tmp.name)
-        cls.pack = root / "demo.review"
-        (cls.pack / "clips").mkdir(parents=True)
-        (cls.pack / "clips" / "r1.mp3").write_bytes(b"demo audio")
-        (cls.pack / "manifest.json").write_text(json.dumps({
-            "version": "v1", "audio": "demo.wav", "items": [{"id": "r1", "t": "00:00:01",
-                "clip": "clips/r1.mp3", "text": "да", "speaker": "Участник", "t1": 0.0, "t2": 0.0,
-                "question": "Как правильно?", "diagnostic_id": "missed-0001",
-                "options": [{"label": "да", "decision": {}}]}]
-        }), encoding="utf-8")
-        (cls.pack / "answers.old.json").write_text('{"archive": true}', encoding="utf-8")
-        (cls.pack / "cloud.json").write_text('{"debug": true}', encoding="utf-8")
-        cls.status = root / "status.json"
         data, temp = root / "data", root / "temp"
         data.mkdir()
         temp.mkdir()
+        # Запись и пакет карточек — в базе той папки данных, с которой стартует страница (У-2а-2).
+        cls.db_patch = mock.patch.object(paths, "STATE_DB", data / "state.sqlite3")
+        cls.db_patch.start()                                # на время класса: тест читает ту же базу, что страница
+        cls.addClassCleanup(cls.db_patch.stop)              # снимется и при сбое подготовки ниже
+        cls.jp, cls.md, _ = DB.new_record(None, {
+            "duration": "00:00:01", "speakers": ["Участник"],
+            "segments": [{"speaker": "Участник", "label": "Участник", "start": 0.0, "end": 0.2,
+                          "text": "да", "words": [{"w": "да", "s": 0.0, "e": 0.2, "c": 0.9}]}],
+            "review": [{"id": "r1", "t": 0.0, "t1": 0.0, "t2": 0.0, "speaker": "Участник",
+                        "text": "да", "status": "open", "reasons": []}], "edits": []}, root, "demo")
+        DB.set_pack(cls.jp, {"audio": "demo.wav", "clips_dir": "clips", "items": [
+            {"id": "r1", "t": "00:00:01", "clip": "clips/r1.mp3", "text": "да", "speaker": "Участник",
+             "t1": 0.0, "t2": 0.0, "question": "Как правильно?", "diagnostic_id": "missed-0001",
+             "options": [{"label": "да", "decision": {}}]}]})
+        cls.pack = P.pack_dir(cls.jp)
+        (cls.pack / "clips").mkdir(parents=True)
+        (cls.pack / "clips" / "r1.mp3").write_bytes(b"demo audio")
+        (cls.pack / "answers.old.json").write_text('{"archive": true}', encoding="utf-8")
+        (cls.pack / "cloud.json").write_text('{"debug": true}', encoding="utf-8")
+        cls.status = root / "status.json"
         env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp),
                    PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
         # Голосовой маршрут проверяем без загрузки модели.
@@ -43,8 +65,8 @@ class ReviewHTTP(unittest.TestCase):
                 "review_page.P.recognize_here=lambda files: {str(p): 'первый' for p in files}; "
                 "sys.argv=['review_page.py', sys.argv[1], '--status', sys.argv[2], '--markdown', sys.argv[3], '--port', '19350']; "
                 "review_page.main()")
-        cls.proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(root / "demo.transcript.json"),
-                                     str(cls.status), str(root / "demo.transcript.md")], cwd=str(PROJECT), env=env,
+        cls.proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(cls.jp),
+                                     str(cls.status), str(cls.md)], cwd=str(PROJECT), env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             if cls.status.exists():
@@ -146,8 +168,7 @@ class ReviewHTTP(unittest.TestCase):
         self.assertEqual(send("audio_ended")[0], 200)
         self.assertEqual(send("audio_play", "old")[0], 400)
         self.assertEqual(send("unexpected")[0], 400)
-        store = json.loads(self.request("api/answers")[1])
-        events = store["interaction_events"]
+        events = P.answers_state(self.jp)["interaction_events"]       # страница в базе событий не отдаёт
         self.assertEqual([e["type"] for e in events], ["card_visible", "audio_play", "audio_ended"])
         self.assertTrue(all(e["diagnostic_id"] == "missed-0001" for e in events))
 
@@ -271,14 +292,7 @@ class ReviewHTTP(unittest.TestCase):
                 self.assertEqual(self.post(route, payload, **{"Content-Type": "application/json"})[0], 400)
 
     def test_end_to_end_apply_and_undo(self):
-        root = Path(self.tmp.name)
-        jp, md = root / "demo.transcript.json", root / "demo.transcript.md"
-        jp.write_text(json.dumps({"file": "demo.wav", "duration": "00:00:01", "speakers": ["Участник"],
-            "segments": [{"speaker": "Участник", "label": "Участник", "start": 0.0, "end": 0.2,
-                "text": "да", "words": [{"w": "да", "s": 0.0, "e": 0.2, "c": 0.9}]}],
-            "review": [{"id": "r1", "t": 0.0, "t1": 0.0, "t2": 0.0, "speaker": "Участник",
-                        "text": "да", "status": "open", "reasons": []}], "edits": []}), encoding="utf-8")
-        md.write_text("demo", encoding="utf-8")
+        jp = self.jp
         headers = {"Content-Type": "application/json"}
         def post(route, obj):
             code, body, _ = self.post(route, json.dumps(obj).encode(), **headers)
@@ -290,44 +304,38 @@ class ReviewHTTP(unittest.TestCase):
         result = post("api/apply", {"version": "v1"})
         self.assertEqual(result["review"]["successful_ids"], ["r1"])
         self.assertNotIn("voice_profile_warning", result)
-        self.assertEqual(json.loads(jp.read_text(encoding="utf-8"))["review"][0]["status"], "resolved")
+        self.assertEqual(T.load(jp)["review"][0]["status"], "resolved")
         post("api/answer", {"id": "r1", "version": "v1", "kind": "revert"})
         result = post("api/apply", {"version": "v1"})
         self.assertEqual(result["reverted"], ["r1"])
         self.assertEqual(result["voice_profile_warning"]["answer_ids"], ["r1"])
         self.assertIn("мог остаться", result["voice_profile_warning"]["message"])
-        self.assertEqual(json.loads(jp.read_text(encoding="utf-8"))["review"][0]["status"], "open")
+        self.assertEqual(T.load(jp)["review"][0]["status"], "open")
 
     def test_preview_refuses_conflicting_saved_answer_without_writing(self):
-        root = Path(self.tmp.name)
-        jp, md = root / "demo.transcript.json", root / "demo.transcript.md"
-        mf, af = self.pack / "manifest.json", self.pack / "answers.json"
-        files = (jp, md, mf, af)
-        saved = {p: p.read_bytes() if p.exists() else None for p in files}
+        jp = self.jp
+        # Страница открыта на записи и пакете этого класса: на время теста они заменяются и возвращаются.
+        # Запись базы читает и пишет страница (другой процесс), поэтому правим её тем же путём, через базу.
+        saved_doc, saved_pack = T.load(jp), P.answers_state(jp)
         try:
             reviews = [{"id": rid, "t": 0.0, "t1": 0.0, "t2": 0.0, "speaker": "Участник",
                         "text": "да", "status": "open", "reasons": []} for rid in ("r1", "r2")]
-            jp.write_text(json.dumps({"file": "demo.wav", "duration": "00:00:01", "recording_id": "demo",
-                "speakers": ["Участник"], "segments": [{"speaker": "Участник", "label": "Участник",
-                "start": 0.0, "end": 0.2, "text": "да", "words": [{"w": "да", "s": 0.0, "e": 0.2,
-                "c": 0.9, "word_id": "w1"}]}], "review": reviews, "edits": []}), encoding="utf-8")
-            md.write_text("demo", encoding="utf-8")
-            mf.write_text(json.dumps({"version": "v1", "recording_id": "demo", "items": [
-                dict(r, word_ids=["w1"], options=[{"label": "да", "decision": {}}]) for r in reviews]}), encoding="utf-8")
-            af.write_text(json.dumps({"version": "v1", "answers": {"r2": {"id": "r2", "version": "v1",
-                "kind": "free", "text": "второе", "source": "local", "ts": "2026-01-01"}}}), encoding="utf-8")
-            before = {p: p.read_bytes() for p in files}
+            doc = dict(copy.deepcopy(saved_doc), review=reviews, edits=[])
+            doc["segments"][0]["words"][0]["word_id"] = "w1"
+            DB.put(jp, doc)
+            DB.set_pack(jp, {"version": "v1", "items": [
+                dict(r, word_ids=["w1"], options=[{"label": "да", "decision": {}}]) for r in reviews]},
+                {"r2": {"id": "r2", "version": "v1", "kind": "free", "text": "второе", "source": "local",
+                        "ts": "2026-01-01"}})
+            before = (T.load(jp), P.answers_state(jp))
             payload = json.dumps({"id": "r1", "version": "v1", "text": "первое"}).encode()
             status, body, _ = self.post("api/preview", payload, **{"Content-Type": "application/json"})
             self.assertEqual(status, 200, body)
             self.assertEqual(json.loads(body)["preflight_conflicts"][0]["cards"], ["r1", "r2"])
-            self.assertEqual({p: p.read_bytes() for p in files}, before)
+            self.assertEqual((T.load(jp), P.answers_state(jp)), before)      # предпросмотр ничего не пишет
         finally:
-            for p, original in saved.items():
-                if original is None:
-                    p.unlink(missing_ok=True)
-                else:
-                    p.write_bytes(original)
+            DB.put(jp, saved_doc)
+            DB.restore_pack(jp, saved_pack)
 
 
 if __name__ == "__main__":

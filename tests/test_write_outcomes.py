@@ -28,7 +28,9 @@ from pathlib import Path
 from unittest import mock
 
 import core
+import db_record
 import documents
+import paths
 import recordings
 import review_page
 import rt
@@ -423,15 +425,17 @@ class OneRussianTextEverywhere(unittest.TestCase):
         message = str(self.NOT_SYNCED)
         with tempfile.TemporaryDirectory(prefix="p5b2-page-", dir=os.environ["TEMP"]) as temp:
             root = Path(temp)
-            pack = root / "demo.review"
-            (pack / "clips").mkdir(parents=True)
-            (pack / "manifest.json").write_text(json.dumps({"version": "v1", "audio": "demo.wav", "items": [
-                {"id": "r1", "t": "00:00:01", "clip": "clips/r1.mp3", "text": "да", "speaker": "Участник",
-                 "t1": 0.0, "t2": 0.0, "question": "Как?", "options": [{"label": "да", "decision": {}}]}]}),
-                encoding="utf-8")
             status, data, tmp = root / "status.json", root / "data", root / "temp"
             data.mkdir()
             tmp.mkdir()
+            # Запись и пакет — в базе той папки данных, с которой стартует страница (У-2а-2).
+            with mock.patch.object(paths, "STATE_DB", data / "state.sqlite3"):
+                jp, md, _ = db_record.new_record(None, dict(db_record.EMPTY, review=[
+                    {"id": "r1", "t": 0.0, "t1": 0.0, "t2": 0.0, "speaker": None, "text": "да", "status": "open",
+                     "reasons": ["asr"]}]), root, "demo")
+                db_record.set_pack(jp, {"version": "v1", "audio": "demo.wav", "items": [
+                    {"id": "r1", "t": "00:00:01", "clip": "clips/r1.mp3", "text": "да", "speaker": "Участник",
+                     "t1": 0.0, "t2": 0.0, "question": "Как?", "options": [{"label": "да", "decision": {}}]}]})
             env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(tmp), TMP=str(tmp),
                        PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
             code = ("import sys, core, review_page\n"
@@ -445,8 +449,8 @@ class OneRussianTextEverywhere(unittest.TestCase):
             with socket.socket() as probe:      # свободный порт: постоянный мог быть занят другой программой
                 probe.bind(("127.0.0.1", 0))
                 port = min(probe.getsockname()[1], 65535 - 20)      # bind_free_port перебирает 20 портов вверх
-            proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(root / "demo.transcript.json"),
-                                     str(status), str(root / "demo.transcript.md"), message, str(port)],
+            proc = subprocess.Popen([sys.executable, "-B", "-c", code, str(jp),
+                                     str(status), str(md), message, str(port)],
                                     cwd=str(REPO), env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:

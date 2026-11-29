@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _TMP = tempfile.mkdtemp(prefix="rt-data-")
 atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
@@ -17,11 +18,39 @@ _OLD_ENV = os.environ.get("RUS_TRANSCRIBER_DATA")
 if "paths" not in sys.modules:
     os.environ["RUS_TRANSCRIBER_DATA"] = _TMP
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import db_record as DB  # noqa: E402
 import freeform as F  # noqa: E402
 import transcript as T  # noqa: E402
 
 NAMES = ["Анна", "Борис"]
+
+
+def setUpModule():
+    """База модуля — одна на все тесты, во временной папке (`paths.STATE_DB` подменён до `tearDownModule`).
+    Записи тестов не пересекаются: у каждой `Case` своя папка с аудио, свой `recording_id` и пути. Отдельная база
+    на каждый `Case` проверена и отвергнута: модуль идёт 43 с вместо 17 с (создание базы на каждый из ~60 тестов)."""
+    global _DB_PATCH
+    _DB_PATCH = mock.patch.object(DB.paths, "STATE_DB", Path(_TMP) / "module-db.sqlite3")
+    _DB_PATCH.start()
+
+
+def tearDownModule():
+    _DB_PATCH.stop()
+
+
+# Поля документа в базе, которые законно меняются при подготовке пакета и при «Применить»: счётчики версий и
+# состояние пакета карточек (ответы, события применения, снимки отмены, вопросы).
+VERSION_FIELDS = ("source_revision", "review_revision", "document_revision")
+PACK_STATE_FIELDS = ("answers", "applications", "conflicts", "question_version", "questions", "rejected", "undo")
+
+
+def body(data):
+    """Весь документ записи без `VERSION_FIELDS` и `PACK_STATE_FIELDS`: сравнивается всё, что человек видит
+    (реплики, места, правки, словарь, говорящие, качество…), кроме перечисленного."""
+    skip = set(VERSION_FIELDS) | set(PACK_STATE_FIELDS)
+    return {k: v for k, v in data.items() if k not in skip}
 
 
 def W(text, t0, step=0.3, dur=0.25):
@@ -40,15 +69,13 @@ def item(rid, t1, t2, spk, text="", reasons=("asr",)):
 
 
 class Case:
-    """Стенограмма во временной папке + применение свободных ответов как в apply_free."""
+    """Запись в базе модуля (во временной папке) + применение свободных ответов как в apply_free."""
 
     def __init__(self, segments, review):
         self.d = Path(tempfile.mkdtemp(dir=_TMP))
-        self.json = self.d / "x.transcript.json"
-        self.md = self.d / "x.transcript.md"
         data = {"file": "C:/rec/x.mp3", "duration": "00:01:00", "speakers": NAMES, "segments": segments,
                 "review": review, "edits": []}
-        T.save(data, self.json, self.md)
+        self.json, self.md, _ = DB.new_record(None, data, self.d)     # запись в базе (У-2а), не файлом без базы
 
     def answer(self, answers, vocab_words=()):
         data = T.load(self.json)
@@ -271,21 +298,18 @@ class AnswerIntegrity(unittest.TestCase):
         c = Case([seg("Анна", W("одно два", 0.0))],
                  [item("r1", 0.0, 0.0, "Анна", "одно"), item("r2", 0.3, 0.3, "Анна", "два")])
         before = T.load(c.json)
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
-        P._write(pd / "manifest.json", {"version": "v1", "items": [dict(x) for x in before["review"]]})
-        P._write(pd / "answers.json", {"version": "v1", "answers": {
+        DB.set_pack(c.json, {"version": "v1", "items": [dict(x) for x in before["review"]]}, {
             "r1": {"id": "r1", "kind": "free", "text": "первое", "source": "test", "actor_kind": "human",
                    "ts": "2026-01-01"},
             "r2": {"id": "r2", "kind": "free", "text": "второе", "source": "test", "actor_kind": "human",
-                   "ts": "2026-01-01"}}})
+                   "ts": "2026-01-01"}})
         with patch.object(core, "job_json", return_value=(c.json, c.md)):
             result = core.apply_answers("demo")
             self.assertEqual(sorted(result["free_text"]["successful_ids"]), ["r1", "r2"])
             for rid in ("r1", "r2"):
-                store = P._read(pd / "answers.json", {})
+                store = P.answers_state(c.json)
                 store["answers"][rid].update(kind="revert", ts="2026-01-02")
-                P._write(pd / "answers.json", store)
+                P._write_answers(c.json, store)
                 self.assertEqual(core.apply_answers("demo")["reverted"], [rid])
         after = T.load(c.json)
         self.assertEqual(after["segments"], before["segments"])
@@ -318,15 +342,12 @@ class AnswerIntegrity(unittest.TestCase):
         import core
         import review_pack as P
         c = Case([seg("Анна", W("одно", 0.0))], [item("r1", 0.0, 0.0, "Анна", "одно")])
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
-        P._write(pd / "manifest.json", {"version": "v1", "items": [
+        DB.set_pack(c.json, {"version": "v1", "items": [
             {"id": "r1", "t1": 0.0, "t2": 0.0,
              "options": [{"label": "Борис", "decision": {"speaker": "Борис"}},
-                         {"label": "другое", "decision": {"text": "другое"}}]}]})
-        P._write(pd / "answers.json", {"version": "v1", "answers": {"r1": {
+                         {"label": "другое", "decision": {"text": "другое"}}]}]}, {"r1": {
             "id": "r1", "kind": "option", "option": 0, "source": "test", "actor_kind": "human",
-            "ts": "2026-01-01"}}})
+            "ts": "2026-01-01"}})
 
         def apply():
             with patch.object(core, "job_json", return_value=(c.json, c.md)):
@@ -334,9 +355,9 @@ class AnswerIntegrity(unittest.TestCase):
 
         self.assertEqual(apply()["review"]["applied"], 1)
         self.assertEqual([s["speaker"] for s in T.load(c.json)["segments"]], ["Борис"])
-        store = P._read(pd / "answers.json", {})
+        store = P.answers_state(c.json)
         store["answers"]["r1"].update(option=1, ts="2026-01-02")
-        P._write(pd / "answers.json", store)
+        P._write_answers(c.json, store)
         # Новый ответ заменяет применённый одним «Применить»: прежний (говорящий) снят, новый (слово) внесён.
         result = apply()
         self.assertEqual(result["pending_new"], [])
@@ -347,10 +368,10 @@ class AnswerIntegrity(unittest.TestCase):
         self.assertEqual([s["speaker"] for s in after["segments"]], ["Анна"])
         self.assertEqual([w["w"] for s in after["segments"] for w in s["words"]], ["другое"])
         # Отмена — уже нового ответа: место как до обоих ответов.
-        store = P._read(pd / "answers.json", {})
+        store = P.answers_state(c.json)
         store["answers"]["r1"] = dict(store["answers"]["r1"], kind="revert", ts="2026-01-03")
         store["answers"]["r1"].pop("option", None)
-        P._write(pd / "answers.json", store)
+        P._write_answers(c.json, store)
         result = apply()
         self.assertEqual(result["reverted"], ["r1"])
         after = T.load(c.json)
@@ -364,21 +385,18 @@ class AnswerIntegrity(unittest.TestCase):
         import review_pack as P
         c = Case([seg("Анна", W("одно", 0.0))], [item("r1", 0.0, 0.0, "Анна", "одно")])
         before = T.load(c.json)
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
-        P._write(pd / "manifest.json", {"version": "v1", "items": [dict(x) for x in before["review"]]})
-        P._write(pd / "answers.json", {"version": "v1", "answers": {"r1": {
+        DB.set_pack(c.json, {"version": "v1", "items": [dict(x) for x in before["review"]]}, {"r1": {
             "id": "r1", "kind": "free", "text": "первое", "source": "test", "actor_kind": "human",
-            "ts": "2026-01-01"}}})
+            "ts": "2026-01-01"}})
 
         def apply():
             with patch.object(core, "job_json", return_value=(c.json, c.md)):
                 return core.apply_answers("demo")
 
         self.assertEqual(apply()["free_text"]["successful_ids"], ["r1"])
-        store = P._read(pd / "answers.json", {})
+        store = P.answers_state(c.json)
         store["answers"]["r1"].update(text="второе", ts="2026-01-02")
-        P._write(pd / "answers.json", store)
+        P._write_answers(c.json, store)
         result = apply()
         self.assertEqual(result["pending_new"], [])
         self.assertEqual(result["replaced"], ["r1"])
@@ -388,7 +406,7 @@ class AnswerIntegrity(unittest.TestCase):
         after = T.load(c.json)
         self.assertEqual([w["w"] for s in after["segments"] for w in s["words"]], ["второе"])
         self.assertNotEqual(after["review"][0]["status"], "human")
-        self.assertEqual(P._read(pd / "answers.json", {})["answers"]["r1"]["text"], "второе")
+        self.assertEqual(P.answers_state(c.json)["answers"]["r1"]["text"], "второе")
 
     def test_undo_removes_vocabulary_suggestion_of_answer(self):
         c = Case([seg("Борис", W("это Kwartzline", 0.0))], [item("r1", 0.3, 0.3, "Борис", "Kwartzline")])
@@ -470,21 +488,18 @@ class AnswerIntegrity(unittest.TestCase):
         c = Case([seg("Анна", W("одно два", 0.0))],
                  [item("r1", 0.0, 0.0, "Анна", "одно"), item("r2", 0.3, 0.3, "Анна", "два")])
         before = T.load(c.json)
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
         entries = [dict(r, options=[{"label": "исправить", "decision": {"text": new}}])
                    for r, new in zip(before["review"], ["первое", "второе"])]
-        P._write(pd / "manifest.json", {"version": "v1", "items": entries})
-        P._write(pd / "answers.json", {"version": "v1", "answers": {
+        DB.set_pack(c.json, {"version": "v1", "items": entries}, {
             rid: {"id": rid, "kind": "option", "option": 0, "source": "test", "actor_kind": "human",
                   "ts": "2026-01-01"}
-            for rid in ("r1", "r2")}})
+            for rid in ("r1", "r2")})
         with patch.object(core, "job_json", return_value=(c.json, c.md)):
             self.assertEqual(core.apply_answers("demo")["applied_from_answers"], 2)
             for rid in ("r1", "r2"):
-                store = P._read(pd / "answers.json", {})
+                store = P.answers_state(c.json)
                 store["answers"][rid].update(kind="revert", ts="2026-01-02")
-                P._write(pd / "answers.json", store)
+                P._write_answers(c.json, store)
                 self.assertEqual(core.apply_answers("demo")["reverted"], [rid])
         after = T.load(c.json)
         self.assertEqual(after["segments"], before["segments"])
@@ -499,7 +514,7 @@ class AnswerIntegrity(unittest.TestCase):
         source = c.d / "demo.wav"
         source.write_bytes(b"")
         data["file"] = str(source)
-        T.save(data, c.json, c.md)
+        DB.put(c.json, data)
         with patch.object(P, "cut_clip", return_value=0.0):
             P.build(c.json, [{"id": "r1", "options": [{"label": "да", "decision": {}}]}])
         manifest = P.manifest(c.json)
@@ -514,7 +529,7 @@ class AnswerIntegrity(unittest.TestCase):
         self.assertEqual(T._find_span(data, data["review"][0])[0], 1)
         target = data["segments"][1]["words"][0]["word_id"]
         data["segments"].pop(1)
-        T.save(data, c.json, c.md)
+        DB.put(c.json, data)
         data, report = T.apply_review(c.json, c.md, [{"id": "r1", "word_ids": [target], "text": "иное"}], by="human")
         self.assertEqual(report["not_found"], ["r1"])
         self.assertEqual(data["segments"][0]["text"], "первое")
@@ -522,25 +537,21 @@ class AnswerIntegrity(unittest.TestCase):
 
     def test_pack_rejects_another_recording(self):
         c, P, apply = self._answer_case()
-        pd = P.pack_dir(c.json)
-        man = P._read(pd / "manifest.json", {})
+        man = P.manifest(c.json)
         man["recording_id"] = "other-recording"
-        P._write(pd / "manifest.json", man)
+        DB.set_manifest(c.json, man)
         before = T.load(c.json)
         self.assertIn("source_conflict", apply())
-        self.assertEqual(T.load(c.json), before)
+        self.assertEqual(body(T.load(c.json)), body(before))
 
     def _answer_case(self):
         from unittest.mock import patch
         import core
         import review_pack as P
         c = Case([seg("Анна", W("одно два", 0.0))], [item("r1", 0.0, 0.0, "Анна", "одно")])
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
-        P._write(pd / "manifest.json", {"version": "v1", "items": [{"id": "r1", "t1": 0.0, "t2": 0.0,
-                 "options": [{"label": "сменить", "decision": {"speaker": "Борис"}}]}]})
-        P._write(pd / "answers.json", {"version": "v1", "answers": {"r1": {"id": "r1", "kind": "option",
-                 "option": 0, "source": "test", "actor_kind": "human", "ts": "2026-01-01"}}})
+        DB.set_pack(c.json, {"version": "v1", "items": [{"id": "r1", "t1": 0.0, "t2": 0.0,
+                 "options": [{"label": "сменить", "decision": {"speaker": "Борис"}}]}]}, {"r1": {"id": "r1", "kind": "option",
+                 "option": 0, "source": "test", "actor_kind": "human", "ts": "2026-01-01"}})
         def apply():
             with patch.object(core, "job_json", return_value=(c.json, c.md)):
                 return core.apply_answers("demo")
@@ -554,9 +565,9 @@ class AnswerIntegrity(unittest.TestCase):
         self.assertEqual(first["review"]["applied"], 1)
         self.assertNotIn("voice_profile_warning", first)
         self.assertEqual(apply()["unchanged"], ["r1"])
-        store = P._read(P.pack_dir(c.json) / "answers.json", {})
+        store = P.answers_state(c.json)
         store["answers"]["r1"].update(kind="revert", ts="2026-01-02")
-        P._write(P.pack_dir(c.json) / "answers.json", store)
+        P._write_answers(c.json, store)
         result = apply()
         self.assertEqual(result["reverted"], ["r1"])
         self.assertEqual(result["voice_profile_warning"]["answer_ids"], ["r1"])
@@ -572,13 +583,13 @@ class AnswerIntegrity(unittest.TestCase):
         apply()
         T.edit_span(c.json, c.md, 0.3, 0.3, "новое", by="human")
         later = T.load(c.json)
-        store = P._read(P.pack_dir(c.json) / "answers.json", {})
+        store = P.answers_state(c.json)
         store["answers"]["r1"].update(kind="revert", ts="2026-01-02")
-        P._write(P.pack_dir(c.json) / "answers.json", store)
+        P._write_answers(c.json, store)
         result = apply()
         self.assertTrue(result["undo_conflicts"])
         self.assertNotIn("voice_profile_warning", result)
-        self.assertEqual(T.load(c.json), later)
+        self.assertEqual(body(T.load(c.json)), body(later))
 
     def test_changed_answer_after_later_edit_is_refused(self):
         """К-В3, было: новый ответ ждал отмены, отмену не запускал. Стало: «Применить» пробует снять прежний;
@@ -587,13 +598,12 @@ class AnswerIntegrity(unittest.TestCase):
         apply()
         T.edit_span(c.json, c.md, 0.3, 0.3, "новое", by="human")
         later = T.load(c.json)
-        pd = P.pack_dir(c.json)
-        man = P._read(pd / "manifest.json", {})
+        man = P.manifest(c.json)
         man["items"][0]["options"].append({"label": "другой", "decision": {"speaker": "Вера"}})
-        P._write(pd / "manifest.json", man)
-        store = P._read(pd / "answers.json", {})
+        DB.set_manifest(c.json, man)
+        store = P.answers_state(c.json)
         store["answers"]["r1"].update(option=1, ts="2026-01-02")
-        P._write(pd / "answers.json", store)
+        P._write_answers(c.json, store)
         result = apply()
         self.assertEqual(result["replaced"], [])
         self.assertEqual([row["id"] for row in result["undo_conflicts"]], ["r1"])
@@ -602,10 +612,10 @@ class AnswerIntegrity(unittest.TestCase):
         self.assertIn("прежний ответ не заменён", row["detail"])
         self.assertIn("«исправь место карточки 1»", row["detail"])
         self.assertNotIn("voice_profile_warning", result)
-        self.assertEqual(T.load(c.json), later)
+        self.assertEqual(body(T.load(c.json)), body(later))
         self.assertEqual(P.answer_states(c.json)["r1"]["state"], "undo_conflict")
         # новый ответ не потерян: он сохранён и ждёт; «Вернуть как было» вернёт внесённый
-        self.assertEqual(P._read(pd / "answers.json", {})["answers"]["r1"]["option"], 1)
+        self.assertEqual(P.answers_state(c.json)["answers"]["r1"]["option"], 1)
 
     def test_was_now_shows_word_inserted_after_place(self):
         """М-2: одно слово заменено двумя — второе стоит после конца прежнего, вне окна места. Было: «было → стало»
@@ -616,9 +626,7 @@ class AnswerIntegrity(unittest.TestCase):
             with self.subTest(text=text):
                 c = Case([seg("Анна", W("пятое шестое восьмое девятое", 0.0))],
                          [item("r1", 0.6, 0.6, "Анна", "восьмое")])
-                pd = P.pack_dir(c.json)
-                pd.mkdir(parents=True, exist_ok=True)
-                P._write(pd / "manifest.json", {"version": "v1", "items": [dict(T.load(c.json)["review"][0],
+                DB.set_pack(c.json, {"version": "v1", "items": [dict(T.load(c.json)["review"][0],
                                                                                  options=[])]})
                 preview = P.apply_free(c.json, c.md, {"r1": {"text": text}}, dry_run=True)
                 self.assertEqual(preview["cards"][0]["was_now"], "Анна: восьмое → " + now)
@@ -630,16 +638,17 @@ class AnswerIntegrity(unittest.TestCase):
         import review_pack as P
         c = Case([seg("Анна", W("и он", 0.0)), seg("Борис", W("Ну,", 0.55)),
                   seg("Анна", W("у нас", 0.9))], [item("r1", 0.0, 1.2, "Анна", "и он Ну, у нас")])
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
-        P._write(pd / "manifest.json", {"version": "v1", "items": [dict(T.load(c.json)["review"][0], options=[])]})
+        DB.set_pack(c.json, {"version": "v1", "items": [dict(T.load(c.json)["review"][0], options=[])]})
         before_json, before_md = c.json.read_bytes(), c.md.read_bytes()
+        state_before = P.answers_state(c.json)
+        doc_before = T.load(c.json)                                   # запись в базе, со счётчиками версий
         result = P.apply_free(c.json, c.md, {"r1": {"text": "Анна: и он у нас"}}, dry_run=True)
         self.assertEqual(result["successful_ids"], ["r1"])
         self.assertTrue(result["cards"][0]["was_now"])
         self.assertEqual(c.json.read_bytes(), before_json)
         self.assertEqual(c.md.read_bytes(), before_md)
-        self.assertFalse((pd / "answers.json").exists())
+        self.assertEqual(P.answers_state(c.json), state_before)       # предпросмотр ничего не сохраняет:
+        self.assertEqual(T.load(c.json), doc_before)                  # ни содержимое записи, ни ревизии в базе
 
     def _overlap_free_case(self, with_ids=True):
         import review_pack as P
@@ -652,30 +661,27 @@ class AnswerIntegrity(unittest.TestCase):
             if with_ids:
                 it["word_ids"] = [data["segments"][n]["words"][0]["word_id"]]
             items.append(it)
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
-        P._write(pd / "manifest.json", {"version": "v1", "recording_id": data["recording_id"], "items": items})
+        DB.set_pack(c.json, {"version": "v1", "recording_id": data["recording_id"], "items": items})
         return c, P, data
 
     def test_free_id_targets_only_overlapping_word_and_undo(self):
         from unittest.mock import patch
         import core
         c, P, original = self._overlap_free_case()
-        pd = P.pack_dir(c.json)
-        store = {"version": "v1", "answers": {"r2": {"id": "r2", "version": "v1", "kind": "free",
-                 "text": "новое", "source": "local", "actor_kind": "human", "ts": "2026-01-01"}}}
-        P._write(pd / "answers.json", store)
-        preview = P.apply_free(c.json, c.md, store["answers"], dry_run=True)
+        answers = {"r2": {"id": "r2", "version": "v1", "kind": "free",
+                          "text": "новое", "source": "local", "actor_kind": "human", "ts": "2026-01-01"}}
+        DB.set_pack(c.json, P.manifest(c.json), answers)
+        preview = P.apply_free(c.json, c.md, answers, dry_run=True)
         self.assertEqual(preview["successful_ids"], ["r2"])
-        self.assertEqual(T.load(c.json), original)
+        self.assertEqual(body(T.load(c.json)), body(original))
         with patch.object(core, "job_json", return_value=(c.json, c.md)):
             result = core.apply_answers("demo")
             self.assertEqual(result["free_text"]["successful_ids"], ["r2"])
             changed = T.load(c.json)
             self.assertEqual([s["text"] for s in changed["segments"]], ["слово", "новое"])
-            store = P._read(pd / "answers.json", {})
+            store = P.answers_state(c.json)
             store["answers"]["r2"].update(kind="revert", ts="2026-01-02")
-            P._write(pd / "answers.json", store)
+            P._write_answers(c.json, store)
             self.assertEqual(core.apply_answers("demo")["reverted"], ["r2"])
         self.assertEqual(T.load(c.json)["segments"], original["segments"])
 
@@ -701,14 +707,11 @@ class AnswerIntegrity(unittest.TestCase):
                  [item("r1", 0.0, 0.0, "Анна", "слово"), item("r2", 0.0, 0.0, "Анна", "слово")])
         before = T.load(c.json)
         wid = before["segments"][0]["words"][0]["word_id"]
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
-        P._write(pd / "manifest.json", {"version": "v1", "recording_id": before["recording_id"],
-                 "items": [dict(r, options=[], word_ids=[wid]) for r in before["review"]]})
-        P._write(pd / "answers.json", {"version": "v1", "answers": {
+        DB.set_pack(c.json, {"version": "v1", "recording_id": before["recording_id"],
+                 "items": [dict(r, options=[], word_ids=[wid]) for r in before["review"]]}, {
             rid: {"id": rid, "version": "v1", "kind": "free", "text": text,
                   "source": "local", "actor_kind": "human", "ts": "2026-01-01"}
-            for rid, text in (("r1", "первое"), ("r2", "второе"))}})
+            for rid, text in (("r1", "первое"), ("r2", "второе"))})
         with patch.object(core, "job_json", return_value=(c.json, c.md)):
             result = core.apply_answers("demo")
         self.assertTrue(result["free_text"]["conflicts"])
@@ -723,26 +726,23 @@ class AnswerIntegrity(unittest.TestCase):
                   item("r3", 0.3, 0.3, "Анна", "бета")])
         before = T.load(c.json)
         words = before["segments"][0]["words"]
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
         items = [dict(r, word_ids=[words[0 if n < 2 else 1]["word_id"]],
                       diagnostic_id=f"diag-{r['id']}",
                       options=[{"label": "изменить", "decision": {"text": "другое"}}])
                  for n, r in enumerate(before["review"])]
-        P._write(pd / "manifest.json", {"version": "v1", "recording_id": before["recording_id"], "items": items})
-        P._write(pd / "answers.json", {"version": "v1", "answers": {
+        DB.set_pack(c.json, {"version": "v1", "recording_id": before["recording_id"], "items": items}, {
             "r1": {"id": "r1", "kind": "free", "text": "первое", "source": "local", "actor_kind": "human",
                    "ts": "2026-01-01"},
             "r2": {"id": "r2", "kind": "option", "option": 0, "source": "local", "actor_kind": "human",
                    "ts": "2026-01-01"},
             "r3": {"id": "r3", "kind": "free", "text": "третье", "source": "local", "actor_kind": "human",
-                   "ts": "2026-01-01"}}})
+                   "ts": "2026-01-01"}})
         with patch.object(core, "job_json", return_value=(c.json, c.md)):
             result = core.apply_answers("demo")
         self.assertEqual(result["preflight_conflicts"][0]["cards"], ["r1", "r2"])
         self.assertEqual(result["free_text"]["successful_ids"], ["r3"])
         self.assertEqual(T.load(c.json)["segments"][0]["text"], "альфа третье")
-        store = P._read(pd / "answers.json", {})
+        store = P.answers_state(c.json)
         self.assertEqual(set(store["applied_answers"]), {"r3"})
         audit = {event["id"]: event for event in store["application_events"]}
         self.assertEqual({aid: audit[aid]["outcome"] for aid in ("r1", "r2", "r3")},
@@ -755,7 +755,7 @@ class AnswerIntegrity(unittest.TestCase):
         # Одна и та же цель, даже если результаты ещё не записаны.
         man = P.manifest(c.json)
         man["items"][1]["word_ids"] = man["items"][0]["word_ids"]
-        P._write(P.pack_dir(c.json) / "manifest.json", man)
+        DB.set_manifest(c.json, man)
         before_json, before_md = c.json.read_bytes(), c.md.read_bytes()
         result = P.preflight_answers(c.json, c.md, [], {"r1": {"text": "первое"}, "r2": {"text": "второе"}})
         self.assertEqual(result[0]["cards"], ["r1", "r2"])
@@ -770,23 +770,20 @@ class AnswerIntegrity(unittest.TestCase):
                  [item("r1", 0.0, 0.0, "Анна", "альфа"), item("r2", 0.0, 0.0, "Анна", "альфа")])
         data = T.load(c.json)
         wid = data["segments"][0]["words"][0]["word_id"]
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
         opts = [{"label": "первое", "decision": {"text": "первое"}},
                 {"label": "второе", "decision": {"text": "второе"}}]
-        P._write(pd / "manifest.json", {"version": "v1", "recording_id": data["recording_id"],
-                 "items": [dict(r, word_ids=[wid], options=opts) for r in data["review"]]})
-        P._write(pd / "answers.json", {"version": "v1", "answers": {"r1": {
+        DB.set_pack(c.json, {"version": "v1", "recording_id": data["recording_id"],
+                 "items": [dict(r, word_ids=[wid], options=opts) for r in data["review"]]}, {"r1": {
             "id": "r1", "kind": "option", "option": 0, "source": "local", "actor_kind": "human",
-            "ts": "2026-01-01"}}})
+            "ts": "2026-01-01"}})
         with patch.object(core, "job_json", return_value=(c.json, c.md)):
             self.assertEqual(core.apply_answers("demo")["review"]["successful_ids"], ["r1"])
             previous = T.load(c.json)
-            store = P._read(pd / "answers.json", {})
+            store = P.answers_state(c.json)
             store["answers"]["r1"].update(option=1, ts="2026-01-02")
             store["answers"]["r2"] = {"id": "r2", "kind": "free", "text": "третье",
                                       "source": "local", "actor_kind": "human", "ts": "2026-01-02"}
-            P._write(pd / "answers.json", store)
+            P._write_answers(c.json, store)
             result = core.apply_answers("demo")
         outcomes = {row["id"]: row["outcome"] for row in result["outcomes"]}
         # К-В3, было: r1 pending_new. Стало: замена r1 пересекается со своим текстом r2 — обе не вносятся, прежний
@@ -795,28 +792,31 @@ class AnswerIntegrity(unittest.TestCase):
         self.assertEqual(result["replaced"], [])
         self.assertNotEqual(outcomes["r2"], "applied")
         self.assertEqual(T.load(c.json)["segments"], previous["segments"])
-        self.assertEqual(P._read(pd / "answers.json", {})["applied_answers"]["r1"], ["option", 0, None])
+        self.assertEqual(P.answers_state(c.json)["applied_answers"]["r1"], ["option", 0, None])
 
     def test_free_duplicate_id_is_rejected_without_retargeting(self):
         c, P, original = self._overlap_free_case()
         altered = T.load(c.json)
         altered["segments"][0]["words"][0]["word_id"] = altered["segments"][1]["words"][0]["word_id"]
-        c.json.write_text(json.dumps(altered, ensure_ascii=False), encoding="utf-8")
-        result = P.apply_free(c.json, c.md, {"r2": {"text": "новое"}}, dry_run=True)
+        # В базе одинаковые ID слов невозможны: сохранение даёт дубликатам новые ID. Защита нужна для документа,
+        # прочитанного с повторами (повреждённый файл рядом с аудио), поэтому он подставляется при чтении.
+        before = (T.load(c.json), P.answers_state(c.json), c.json.read_bytes(), c.md.read_bytes())
+        with mock.patch.object(T, "load", return_value=altered):
+            result = P.apply_free(c.json, c.md, {"r2": {"text": "новое"}}, dry_run=True)
         self.assertEqual(result["successful_ids"], [])
         self.assertTrue(result["left_to_human"])
-        self.assertEqual(T.load(c.json), altered)
+        self.assertEqual((T.load(c.json), P.answers_state(c.json), c.json.read_bytes(), c.md.read_bytes()), before)
 
     def test_moved_target_does_not_apply_to_old_time(self):
         c, P, original = self._overlap_free_case()
         altered = T.load(c.json)
         altered["segments"][1]["words"][0].update(s=10.0, e=10.2)
         altered["segments"][1].update(start=10.0, end=10.2)
-        c.json.write_text(json.dumps(altered, ensure_ascii=False), encoding="utf-8")
+        DB.put(c.json, altered)
         result = P.apply_free(c.json, c.md, {"r2": {"text": "новое"}}, dry_run=True)
         self.assertEqual(result["successful_ids"], [])
         self.assertTrue(result["left_to_human"])
-        self.assertEqual(T.load(c.json), altered)
+        self.assertEqual(body(T.load(c.json)), body(altered))
 
     def test_insert_anchor_uses_id_not_shared_time(self):
         c, _, original = self._overlap_free_case()
@@ -861,18 +861,15 @@ class AnswerIntegrity(unittest.TestCase):
         c = Case([seg("Анна", W("и он", 0.0)), seg("Борис", W("Ну,", 0.55)),
                   seg("Анна", W("у нас", 0.9))], [item("r1", 0.0, 1.2, "Анна", "и он Ну, у нас")])
         before = T.load(c.json)
-        pd = P.pack_dir(c.json)
-        pd.mkdir(parents=True, exist_ok=True)
-        P._write(pd / "manifest.json", {"version": "v1", "items": [dict(before["review"][0], options=[])]})
-        P._write(pd / "answers.json", {"version": "v1", "answers": {"r1": {"id": "r1", "kind": "free",
+        DB.set_pack(c.json, {"version": "v1", "items": [dict(before["review"][0], options=[])]}, {"r1": {"id": "r1", "kind": "free",
                  "text": "Анна: и он у нас", "source": "test", "actor_kind": "human",
-                 "ts": "2026-01-01"}}})
+                 "ts": "2026-01-01"}})
         with patch.object(core, "job_json", return_value=(c.json, c.md)):
             result = core.apply_answers("demo")
             self.assertEqual(result["free_text"]["successful_ids"], ["r1"])
-            store = P._read(pd / "answers.json", {})
+            store = P.answers_state(c.json)
             store["answers"]["r1"].update(kind="revert", ts="2026-01-02")
-            P._write(pd / "answers.json", store)
+            P._write_answers(c.json, store)
             self.assertEqual(core.apply_answers("demo")["reverted"], ["r1"])
         after = T.load(c.json)
         self.assertEqual(after["segments"], before["segments"])

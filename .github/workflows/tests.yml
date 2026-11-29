@@ -42,7 +42,8 @@ jobs:
           # or pushes to GitHub: git is used only locally (diff, show, status, ls-files); the tests that run
           # "git fetch/push" do it in temporary repositories with a local bare "origin" (tests/test_agent_workspaces.py).
           persist-credentials: false
-      # Среди тестов от docs/*.md и README.md зависит только test_text_hygiene. Любой другой файл,
+      # От docs/*.md и README.md зависят шесть модулей тестов (список - в шаге документов ниже): test_text_hygiene,
+      # четыре теста, читающих README.md или docs/*.md, и test_repo_clean (личные данные во всех файлах репозитория). Любой другой файл,
       # событие не PR или сбой определения - полный набор.
       - name: Choose the test scope
         id: scope
@@ -131,7 +132,11 @@ jobs:
         run: python -B -m unittest discover -s tests -v
       - name: Run text tests for a documentation-only change
         if: steps.scope.outputs.scope == 'docs'
-        run: python -B -m unittest discover -s tests -p test_text_hygiene.py -v
+        shell: pwsh
+        run: |
+          # Модули лежат в tests/ без __init__.py и импортируют код из корня: нужны оба пути (разделитель Windows - ";").
+          $env:PYTHONPATH = "$PWD;$PWD\tests"
+          python -B -m unittest -v test_text_hygiene test_user_texts test_agent_conspect_quote_marks test_screen_quote_marks test_long_parts test_repo_clean
       # Остальные проверки самопроверки установленной копии (файлы на личные данные, морфология,
       # сведения о сборке) без повторного запуска набора: selfcheck.py без --no-tests прогонял бы
       # те же тесты второй раз (около 2,5 минут). Сама самопроверка с тестами проверяется

@@ -341,14 +341,24 @@ class Folder:
     def record_failure(self, kind, now=None):
         # T266-3 (решение владельца 29.11.2026): каждая неудача — и в журнал (stderr; stdout у сервера — протокол)
         print(f"[autobackup] неудача: {kind}", file=sys.stderr, flush=True)
+        acquired = False
         try:
             self.prepare()
+            if self._lock is None:
+                acquired = self.try_lock()
+                if not acquired:
+                    print(f"[autobackup] неудача {kind} не записана в состояние: замок занят",
+                          file=sys.stderr, flush=True)
+                    return
             status = self.load_status()
             status["last_failure"] = {"kind": kind, "at": _now(now).isoformat()}
             self.save_status(status)
         except (OSError, storage.StorageError) as exc:   # T266-3: состояние не записалось — хотя бы журнал
             print(f"[autobackup] неудача {kind} не записана в состояние ({type(exc).__name__})", file=sys.stderr,
                   flush=True)
+        finally:
+            if acquired:
+                self.unlock()
 
     # опись: источник правды о своих копиях
     def load_manifest(self):
@@ -717,13 +727,18 @@ def start_daily(path=None, *, now=None, tz=None, background=True, config=None):
     try:
         plan = _decide(folder, path, now, tz)
     except Failure as failure:
-        folder.unlock()
-        folder.record_failure(failure.kind, now)
+        try:
+            folder.record_failure(failure.kind, now)
+        finally:
+            folder.unlock()
         return {"state": "failed", "kind": failure.kind}
     except Exception as exc:                      # запуск программы не должен падать из-за резерва
-        folder.unlock()
-        folder.record_failure("manifest" if isinstance(exc, ManifestError) else "error", now)
-        return {"state": "failed", "kind": "manifest" if isinstance(exc, ManifestError) else "error"}
+        kind = "manifest" if isinstance(exc, ManifestError) else "error"
+        try:
+            folder.record_failure(kind, now)
+        finally:
+            folder.unlock()
+        return {"state": "failed", "kind": kind}
     import automirror
     mirror = automirror.configured(config) is not None or "mirror" in folder.load_status()
     if plan["state"] != "snapshot" and not mirror:

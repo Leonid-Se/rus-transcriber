@@ -269,7 +269,7 @@ class PrepareAndRun(unittest.TestCase):
 
     def copied_user_name(self):
         import storage
-        store = storage.open_store_readonly(lab_sandbox.real(self.sandbox) / "source" / "state.sqlite3")
+        store = storage.open_snapshot_readonly(lab_sandbox.real(self.sandbox) / "source" / "state.sqlite3")
         try:
             return store.db.execute("SELECT display_name FROM local_users").fetchone()[0]
         finally:
@@ -278,10 +278,11 @@ class PrepareAndRun(unittest.TestCase):
     def test_closed_database_is_copied_by_standard_readonly(self):
         import storage
         self.assertEqual(sorted(p.name for p in self.data.glob("state.sqlite3*")), ["state.sqlite3"])
-        with mock.patch.object(storage, "open_store_readonly", wraps=storage.open_store_readonly) as spy:
+        with mock.patch.object(storage, "_connect", wraps=storage._connect) as spy:
             self.prepare()
-        self.assertTrue(any(lab_sandbox.real(c.args[0]) == lab_sandbox.real(self.data / "state.sqlite3")
-                            for c in spy.call_args_list), "штатное чтение источника")
+        src = lab_sandbox.real(self.data / "state.sqlite3")
+        modes = [c.args[1] for c in spy.call_args_list if lab_sandbox.real(c.args[0]) == src]
+        self.assertEqual(modes, ["ro&immutable=1"], "источник открыт один раз и только неизменяемым (T273-1)")
         self.assertEqual(self.copied_method(), "readonly")
         self.assertFalse((lab_sandbox.real(self.sandbox) / "source" / "staging").exists())
         self.assert_source_unchanged()

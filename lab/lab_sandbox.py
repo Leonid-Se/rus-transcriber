@@ -21,9 +21,11 @@
 Настоящая папка данных не меняется ни при каких условиях: в неё ничего не пишется.
 Модуль не импортирует paths.py (у его импорта побочные эффекты), только storage, runinfo и hypstore.
 """
+import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -210,6 +212,23 @@ def _read_stable(path, attempts=5):
     raise SandboxError("база записей меняется во время копирования: закройте программу и повторите")
 
 
+def _sha_file(path):
+    """SHA-256 файла (чтение по частям); None — файла нет."""
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+    except FileNotFoundError:
+        return None
+    return h.digest()
+
+
+def _same_bytes(path, data):
+    """Содержимое файла сейчас совпадает с прочитанным раньше."""
+    return _sha_file(path) == hashlib.sha256(data).digest()
+
+
 def stage_database(src_db, staging, attempts=5):
     """Побайтная копия базы и журнала -wal в staging; источник только читается.
 
@@ -219,8 +238,14 @@ def stage_database(src_db, staging, attempts=5):
     for _ in range(attempts):
         db_bytes, db_state = _read_stable(src_db)
         wal_bytes, wal_state = _read_stable(wal) if wal.is_file() else (None, None)
-        if src_db.stat().st_mtime_ns == db_state[1] and \
-                (wal_state is None or (wal.is_file() and wal.stat().st_mtime_ns == wal_state[1])):
+        # Перечитать, если за время чтения что-то изменилось: журнал появился после проверки (T273-3); у базы или
+        # -wal другой размер или время; или другое содержимое при том же размере и времени. Дописанный кадр
+        # журнала может не сдвинуть время изменения (CI на Windows, 29.11.2026), а после checkpoint SQLite пишет
+        # -wal с начала поверх старых кадров — размер тот же. Поэтому оба файла сверяются ещё и по SHA-256
+        # (повторное чтение; база записей невелика, а копия всё равно читает её целиком).
+        if _file_state(src_db) == db_state and _same_bytes(src_db, db_bytes) and \
+                (not wal.exists() if wal_state is None else
+                 (wal.is_file() and _file_state(wal) == wal_state and _same_bytes(wal, wal_bytes))):
             break
     else:
         raise SandboxError("база записей меняется во время копирования: закройте программу и повторите")
@@ -385,31 +410,59 @@ def _file_state(path):
     return st.st_size, st.st_mtime_ns
 
 
+def _open_source_immutable(storage, path):
+    """Источник — только неизменяемым (immutable=1), без повторной проверки служебных файлов.
+
+    storage.open_snapshot_readonly сам смотрит, есть ли рядом -wal/-shm, и при них открывает обычным mode=ro,
+    а оно меняет или создаёт -shm рядом с оригиналом. Если программа создаст служебные файлы между проверкой
+    в copy_database и этой проверкой, запись рядом с оригиналом уже случилась бы (T273-1, воспроизведено на
+    синтетике 29.11.2026). immutable=1 рядом ничего не пишет и не создаёт; несогласованное чтение ловит
+    проверка после копирования. Схема проверяется штатно (_readonly_store).
+    Именованное исключение — tests/test_lab_sync.py, InternalNamesTest.TEMPORARY_STORAGE."""
+    # временно, до открытой функции storage (№275): два внутренних имени storage — _connect и _readonly_store
+    return storage._readonly_store(storage._connect(path, "ro&immutable=1"))
+
+
+def _source_unchanged(src_db, before):
+    """Рядом с базой нет -wal/-shm, и её размер, время и SHA-256 те же, что до копирования."""
+    return not _side_files(src_db) and _file_state(src_db) == before[0] and _sha_file(src_db) == before[1]
+
+
 def copy_database(src_db, dest, staging):
     """Неактивная резервная копия базы записей в песочницу. -> (отчёт проверки копии, способ).
 
-    «readonly» — штатно: storage.open_snapshot_readonly + Store.backup. Применяется, только когда
-    рядом с базой нет ни -wal, ни -shm (программа базу не держит): тогда SQLite открывает её как
-    неизменяемую и рядом ничего не создаёт. Если за время копирования база или служебные файлы
-    изменились (программа начала писать), копия выбрасывается и делается побайтно.
+    «readonly» — штатная проверка схемы и Store.backup, источник открыт только неизменяемым
+    (_open_source_immutable). Применяется, только когда рядом с базой нет ни -wal, ни -shm
+    (программа базу не держит). Если за время копирования база или служебные файлы изменились
+    (программа начала писать) — в том числе если чтение при этом не удалось, — копия
+    выбрасывается и делается побайтно.
     «bytes» — запасной путь, когда служебные файлы есть: штатное чтение в этом случае меняет
     рядом файл -shm (обновляет его содержимое, а при одном лишь -wal создаёт новый -shm),
     поэтому база и -wal читаются побайтно во временную папку песочницы, и резервная копия
-    делается уже оттуда."""
+    делается уже оттуда — снимком (open_snapshot_readonly: при -wal рядом это обычное
+    mode=ro, журнал читается, основной файл и -wal не меняются), без открытия на запись."""
     storage = _import_repo_module("storage")
     if not _side_files(src_db):
-        before = _file_state(src_db)
-        store = storage.open_snapshot_readonly(src_db)
+        # Снимок принимается, только если база за время копирования не изменилась ни по служебным файлам, ни по
+        # размеру и времени, ни по содержимому: запись, перенос из -wal и закрытие могут оставить прежние размер
+        # и время (T273b-1), поэтому база сверяется ещё и по SHA-256 до и после.
+        before = (_file_state(src_db), _sha_file(src_db))
+        report = None
         try:
-            report = store.backup(dest)
-        finally:
-            store.close()
-        if not _side_files(src_db) and _file_state(src_db) == before:
+            store = _open_source_immutable(storage, src_db)
+            try:
+                report = store.backup(dest)
+            finally:
+                store.close()
+        except sqlite3.DatabaseError:
+            if _source_unchanged(src_db, before):
+                raise                    # база не менялась: ошибка настоящая
+        if report is not None and _source_unchanged(src_db, before):
             return report, "readonly"
-        dest.unlink()                    # снимок мог оказаться несогласованным: делаем заново
+        dest.unlink(missing_ok=True)     # снимок мог оказаться несогласованным: делаем заново
     staged = stage_database(src_db, staging)
     try:
-        store = storage.open_store(staged)
+        store = storage.open_snapshot_readonly(staged)
         try:
             report = store.backup(dest)
         finally:

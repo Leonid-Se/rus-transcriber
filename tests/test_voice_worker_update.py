@@ -12,6 +12,14 @@ import paths
 import vocab
 import voices
 import worker
+import db_record as DB  # У-2б: источник голоса — запись в базе, не файл без базы
+
+
+def stored_source(test, root, data):
+    """Стенограмма `data` записью базы теста рядом с `root/demo.wav` (аудио создаёт тест или new_record) —
+    то, чем в файловом режиме был `demo.transcript.json`, написанный тестом. -> путь выгрузки записи."""
+    source, _, _ = DB.new_record(test, {k: v for k, v in data.items() if k != "file"}, root, "demo")
+    return source
 
 
 class Status:
@@ -31,7 +39,7 @@ class VoiceWorkerUpdate(unittest.TestCase):
     def _manual_update_args(source, audio, group_vocab, group="demo-group", profile_path=None):
         return types.SimpleNamespace(
             learn_only=str(source), vocab="", group="",
-            voice_source_hash=core._voice_hash(source),
+            voice_source_hash=worker._voice_source_token(source),
             voice_profile_hash=core._voice_hash(profile_path) if profile_path else "absent",
             voice_audio_hash=core._voice_hash(audio),
             voice_group=group, voice_group_override=group,
@@ -188,11 +196,10 @@ class VoiceWorkerUpdate(unittest.TestCase):
                 profile_path = group / "voices.json"
                 voices.save_profile(profile_path, voices.empty_profile())
                 profile_before = profile_path.read_bytes()
-                source = root / "demo.transcript.json"
                 data = {"file": str(audio), "names_confirmed": confirmed,
                         "quality": {"vocab": str(root / "removed-vocab.json")},
                         "segments": [{"speaker": "Анна", "words": [{"s": 0.0, "e": 3.0, "w": "привет"}]}]}
-                source.write_text(json.dumps(data), encoding="utf-8")
+                source = stored_source(self, root, data)
                 source_before = source.read_bytes()
                 args = self._manual_update_args(source, audio, group_vocab, profile_path=profile_path)
                 fake_audio = types.ModuleType("pyannote.audio")
@@ -236,10 +243,9 @@ class VoiceWorkerUpdate(unittest.TestCase):
                 {"group": "demo-group", "participants": [{"name": "Анна"}]}), encoding="utf-8")
             audio = root / "demo.wav"
             audio.write_bytes(b"synthetic audio")
-            source = root / "demo.transcript.json"
-            source.write_text(json.dumps({"file": str(audio), "names_confirmed": True,
-                                          "segments": [{"speaker": "Анна", "words": [
-                                              {"s": 0.0, "e": 3.0, "w": "привет"}]}]}), encoding="utf-8")
+            source = stored_source(self, root, {"file": str(audio), "names_confirmed": True,
+                                                "segments": [{"speaker": "Анна", "words": [
+                                                    {"s": 0.0, "e": 3.0, "w": "привет"}]}]})
             source_before = source.read_bytes()
             args = self._manual_update_args(source, audio, group_vocab)
             fake_audio = types.ModuleType("pyannote.audio")
@@ -249,7 +255,7 @@ class VoiceWorkerUpdate(unittest.TestCase):
                  patch.dict("sys.modules", {"pyannote.audio": fake_audio}), \
                  patch.object(worker, "load_audio", return_value=np.zeros(48000)), \
                  patch.object(voices, "Embedder", return_value=ChangingEmbedder(group_vocab)):
-                with self.assertRaises(RuntimeError):
+                with self.assertRaisesRegex(RuntimeError, "словарь"):
                     worker.learn_only(args, status, {}, audio)
             self.assertEqual(status.data["state"], "error")
             self.assertEqual(source.read_bytes(), source_before)
@@ -266,8 +272,7 @@ class VoiceWorkerUpdate(unittest.TestCase):
             group_vocab.write_text(json.dumps({"group": "demo-group", "participants": []}), encoding="utf-8")
             audio = root / "demo.wav"
             audio.write_bytes(b"synthetic audio")
-            source = root / "demo.transcript.json"
-            source.write_text(json.dumps({"file": str(audio), "segments": []}), encoding="utf-8")
+            source = stored_source(self, root, {"file": str(audio), "segments": []})
             args = types.SimpleNamespace(learn_only=str(source), vocab="", group="",
                                          voice_group_override="demo-group")
             fake_audio = types.ModuleType("pyannote.audio")
@@ -275,7 +280,9 @@ class VoiceWorkerUpdate(unittest.TestCase):
             status = Status()
             with patch.object(paths, "GROUPS", groups), patch.object(paths, "JOBS", jobs), \
                  patch.dict("sys.modules", {"pyannote.audio": fake_audio}):
-                with self.assertRaisesRegex(RuntimeError, "hash-bound"):
+                # запись в базе: без снимка подтверждения отказ раньше ручного выбора группы (тот же смысл, что
+                # «hash-bound» у файлового источника)
+                with self.assertRaisesRegex(RuntimeError, "только после просмотра и подтверждения"):
                     worker.learn_only(args, status, {}, audio)
             mock_pipeline.from_pretrained.assert_not_called()
             self.assertEqual(status.data["state"], "error")
@@ -337,7 +344,7 @@ class VoiceWorkerUpdate(unittest.TestCase):
             audio.touch()
             data = {"file": str(audio), "group": "demo-group", "names_confirmed": True,
                     "segments": [{"speaker": "Анна", "words": [{"s": 0, "e": 3}]}]}
-            (root / "demo.transcript.json").write_text(json.dumps(data), encoding="utf-8")
+            stored_source(self, root, data)
             with patch.object(paths, "GROUPS", groups), patch.object(paths, "JOBS", jobs), \
                  patch.object(worker, "load_audio", return_value=np.zeros(48000)):
                 target, _, learned = worker.prepare_group_voice_profile("demo-group", audio, FakeEmbedder(), [], {})
@@ -367,9 +374,8 @@ class VoiceWorkerUpdate(unittest.TestCase):
             before = target.read_bytes()
             audio = root / "demo.wav"
             audio.touch()
-            source = root / "demo.transcript.json"
-            source.write_text(json.dumps({"file": str(audio), "group": "demo-group", "segments": []}), encoding="utf-8")
-            args = types.SimpleNamespace(learn_only=str(source), voice_source_hash=core._voice_hash(source),
+            source = stored_source(self, root, {"file": str(audio), "group": "demo-group", "segments": []})
+            args = types.SimpleNamespace(learn_only=str(source), voice_source_hash=worker._voice_source_token(source),
                 voice_profile_hash=core._voice_hash(target), voice_audio_hash=core._voice_hash(audio), voice_group="demo-group")
             fake_audio = types.ModuleType("pyannote.audio")
             fake_audio.Pipeline = types.SimpleNamespace(from_pretrained=lambda *a, **k: object())
@@ -394,17 +400,16 @@ class VoiceWorkerUpdate(unittest.TestCase):
                 group.mkdir(parents=True)
                 audio = root / "demo.wav"
                 audio.write_bytes(b"synthetic audio")
-                source = root / "demo.transcript.json"
                 data = {"file": str(audio), "group": "demo-group", "names_confirmed": True,
                         "segments": [{"speaker": "Анна", "words": [{"s": 0, "e": 3}]}]}
-                source.write_text(json.dumps(data), encoding="utf-8")
+                source = stored_source(self, root, data)
                 key = str(audio.resolve())
                 profile = {"version": voices.PROFILE_VERSION, "model": "synthetic", "sources": {},
                            "speakers": {"Анна": {"parts": {key: {"vec": [0, 1], "sec": 5}}}}}
                 target = group / "voices.json"
                 target.write_text(json.dumps(profile), encoding="utf-8")
                 before = target.read_bytes()
-                args = types.SimpleNamespace(learn_only=str(source), voice_source_hash=core._voice_hash(source),
+                args = types.SimpleNamespace(learn_only=str(source), voice_source_hash=worker._voice_source_token(source),
                     voice_profile_hash=core._voice_hash(target), voice_audio_hash=core._voice_hash(audio),
                     voice_group="demo-group")
 
@@ -413,8 +418,9 @@ class VoiceWorkerUpdate(unittest.TestCase):
                         pass
 
                     def spans(self, audio_data, spans, cap):
-                        if change == "source":
-                            source.write_text(json.dumps({**data, "source_revision": 2}), encoding="utf-8")
+                        if change == "source":          # новая ревизия записи в базе после подтверждения
+                            DB.put(source, {**data, "segments": [{"speaker": "Анна", "words": [
+                                {"s": 0, "e": 3, "w": "другое"}]}]})
                         elif change == "audio":
                             audio.write_bytes(b"changed synthetic audio")
                         return [np.array([1.0, 0.0])] * len(spans)
@@ -428,7 +434,7 @@ class VoiceWorkerUpdate(unittest.TestCase):
                      patch.object(worker, "load_audio", return_value=np.zeros(48000)), \
                      patch.object(voices, "Embedder", FakeEmbedder):
                     if change != "none":
-                        with self.assertRaises(RuntimeError):
+                        with self.assertRaisesRegex(RuntimeError, "изменились после подтверждения"):
                             worker.learn_only(args, status, {}, audio)
                     else:
                         worker.learn_only(args, status, {}, audio)

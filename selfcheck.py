@@ -285,6 +285,11 @@ def run_storage():
         out["data_dir"] = {"kind": "not_checked", "note": "папка данных не проверялась: самопроверка запущена "
                                                           "вне сервера и rt.py"}
         return out
+    import settings          # paths уже загружен: импорт папку данных не меняет
+    warning = settings.recording_backend_warning()     # У-2б, В-1 а: legacy_files в config.json; ok не меняет
+    if warning:
+        out["warnings"].append(warning)
+        out["labels"].append("в config.json осталось хранение в файлах (legacy_files)")
     import cloudpaths
     out["data_dir"] = cloudpaths.classify(paths_mod.DATA_DIR)
     found = cloudpaths.data_dir_warnings(paths_mod.DATA_DIR)

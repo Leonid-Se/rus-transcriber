@@ -129,6 +129,10 @@ class InstallationStoreTests(unittest.TestCase):
                 self.assertEqual((report["case"], report["ok"], report["changed"]), ("selected", True, ["config.json"]))
                 self.assertEqual(_digest(self.db), before_db)
                 self.assertEqual(settings.recording_backend(), "sqlite")
+                # У-2б: ключ пишется явно, хотя совпадает с умолчанием, — иначе потерю базы потом не отличить
+                # от новой установки
+                saved = json.loads(self.config.read_text(encoding="utf-8"))
+                self.assertEqual(saved["recording_backend"], "sqlite")
 
     def test_existing_store_with_leftover_wal_is_selected_without_checkpoint(self):
         import shutil

@@ -7,7 +7,6 @@
 (последнее слово до неё или первое после, `transcript.place_words(..., pause_neighbors=True)`, PR 6а; этап 7.5б).
 """
 import copy
-import json
 import shutil
 import tempfile
 import unittest
@@ -595,37 +594,6 @@ class SqliteModeTests(unittest.TestCase):
         self.assertNotIn("не проверено,", md)
         # повторный вызов без изменений ничего не пересобирает
         self.assertEqual(self.refresh(recording), {})
-
-
-class FileModeTests(unittest.TestCase):
-    """Файловый режим: apply_review → _refresh_conspects пересобирает свёртку нового вида."""
-
-    def test_quotes_return_after_apply_review(self):
-        tmp = Path(tempfile.mkdtemp(prefix="quotes-file-mode-"))
-        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        json_path, md_path = tmp / "x.transcript.json", tmp / "x.transcript.md"
-        segments = [{"speaker": "Анна", "label": "Анна", "start": 0.0, "end": 4.5, "text": "",
-                     "words": [{"w": w, "s": float(i), "e": i + 0.5, "c": 0.9}
-                               for i, w in enumerate(["мы", "решили", "перенести", "срок", "релиза"])]}]
-        review = [{"id": "r1", "t": 1.0, "t1": 1.0, "t2": 1.0, "speaker": "Анна", "text": "решили",
-                   "reasons": ["asr"], "status": "open"}]
-        T.save({"file": "C:/rec/x.mp3", "duration": "00:01:00", "speakers": ["Анна"], "segments": segments,
-                "review": review, "edits": []}, json_path, md_path)
-        data = T.load(json_path)
-        ids = [word["word_id"] for word in data["segments"][0]["words"]]
-        obj, _ = conspect.link("Итог: «решили перенести» срок.", data, unlinked="mark", labels=True)
-        obj.update(name="модель", job_json=str(json_path), quote_policy=1, provenance="model",
-                   speaker_labels=[{"label": "Участник 1", "word_ids": [ids[0]]}])
-        cj, cm = conspect.path_for(json_path, "модель")
-        cj.write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
-        conspect.rerender(json_path)
-        self.assertIn("Итог: Участник 1: решили перенести (по распознаванию, не проверено, 00:00:01) срок.",
-                      cm.read_text(encoding="utf-8"))
-        _, report = T.apply_review(json_path, md_path, [{"id": "r1"}])
-        self.assertNotIn("error", report.get("_conspects", {}))
-        text = cm.read_text(encoding="utf-8")
-        self.assertIn("Итог: Участник 1: «решили перенести» срок.", text)
-        self.assertIn("Цитат: 1 в кавычках, 0 без проверки", text)
 
 
 if __name__ == "__main__":

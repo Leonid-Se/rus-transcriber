@@ -212,5 +212,128 @@ class ReviewFindingsTests(unittest.TestCase):
         self.assertIn("Дата записи: не установлена", md)
 
 
+def v1_obj(**extra):
+    """Свёртка версии 1: от модели, без меток и политики цитат; в шаблоне нет строки «Создан моделью»."""
+    return {"template": "Текст модели.", "quotes": {}, "recording_id": "r1", "analysis_revision": None,
+            "provenance": "model", **extra}
+
+
+LEAD = "# Конспект\n\nСоздан моделью; проверка человеком не подтверждена.\n\n"
+
+
+class RecheckO260Tests(unittest.TestCase):
+    """Перепроверка PR №260 (О260-1, О260-2): оговорка свёртки версии 1 и авторство конспекта агента."""
+
+    def test_o260_1_v1_header_survives_every_rebuild(self):
+        obj = v1_obj()
+        first, _ = conspect.render(obj, data(title="Планёрка"))
+        self.assertTrue(first.startswith(LEAD + conspect.INFO_MARK + "\nСобытие: Планёрка\n"), first)
+        self.assertEqual(first.count("Создан моделью"), 1)
+        self.assertIn("Составлен: моделью OpenAI через OpenCode\n", first)
+        self.assertTrue(first.endswith("\n\nТекст модели."))
+        for _ in range(2):                       # пересборка (_rerender_locked вызывает только render): тот же файл
+            again, _ = conspect.render(obj, data(title="Планёрка"))
+            self.assertEqual(again, first)
+
+    def test_o260_1_no_caveat_after_human_confirmed_current_revision(self):
+        md, _ = conspect.render(v1_obj(analysis_revision=3), data())
+        self.assertTrue(md.startswith("# Конспект\n\nСоздан моделью.\n\n" + conspect.INFO_MARK), md)
+        self.assertNotIn("проверка человеком не подтверждена", md)
+
+    def test_o260_1_text_that_already_has_the_lead_is_not_doubled(self):
+        first, _ = conspect.render(v1_obj(), data())
+        for template in (first, LEAD + "Текст модели."):
+            md, _ = conspect.render(v1_obj(template=template), data())
+            self.assertEqual(md.count("Создан моделью"), 1, md)
+            self.assertEqual(md.count(conspect.INFO_MARK), 1, md)
+            self.assertTrue(md.startswith(LEAD + conspect.INFO_MARK), md)
+
+    def test_o260_1_screen_shows_the_caveat_for_v1(self):
+        import core_screen
+        header, sections = core_screen._conspect_screen_text(v1_obj(), lambda: data(title="Планёрка"))
+        self.assertIn("Создан моделью; проверка человеком не подтверждена.", header)
+        self.assertIn("Составлен: моделью OpenAI через OpenCode", header)
+        self.assertEqual([item["text"] for item in sections], ["Текст модели."])
+
+    def test_o260_2_agent_text_that_starts_like_the_lead_is_not_signed_by_the_model(self):
+        mine = "# Конспект\n\nСоздан моделью Claude по стенограмме.\n\nИтог встречи."
+        md, _ = conspect.render(agent_obj(template=mine), data(title="Планёрка"))
+        self.assertIn("Составлен: ИИ-агентом\n", md)
+        self.assertNotIn("OpenAI", md)
+        self.assertNotIn("OpenCode", md)
+        self.assertIn("Создан моделью Claude по стенограмме.", md)         # слова агента не тронуты
+        self.assertEqual(md.count("Создан моделью"), 1)
+        # цикл приёма: link → render не меняет авторство
+        relinked, _ = conspect.link(md, data(title="Планёрка"))
+        again, _ = conspect.render(dict(relinked, recording_id="r1"), data(title="Планёрка"))
+        self.assertIn("Составлен: ИИ-агентом\n", again)
+        self.assertNotIn("OpenAI", again)
+
+    def test_t271_1_reply_that_starts_with_the_program_lead_keeps_the_caveat(self):
+        import core_screen
+        # ответ модели версии 1 начинается ровно со строки без оговорки (T271-1)
+        obj = v1_obj(template="# Конспект\n\nСоздан моделью.\n\nТекст модели.")
+        first, _ = conspect.render(obj, data(title="Планёрка"))               # первый файл
+        self.assertTrue(first.startswith(LEAD + conspect.INFO_MARK + "\n"), first)
+        self.assertEqual(first.count("Создан моделью"), 1)
+        again, _ = conspect.render(obj, data(title="Планёрка"))               # пересборка
+        self.assertEqual(again, first)
+        header, sections = core_screen._conspect_screen_text(obj, lambda: data(title="Планёрка"))     # экран
+        self.assertIn("Создан моделью; проверка человеком не подтверждена.", header)
+        self.assertEqual([item["text"] for item in sections], ["Текст модели."])
+        # человек подтвердил ревизию стенограммы: оговорки нет; стенограмма изменилась — оговорка вернулась
+        confirmed, _ = conspect.render(dict(obj, analysis_revision=3), data())
+        self.assertTrue(confirmed.startswith("# Конспект\n\nСоздан моделью.\n\n" + conspect.INFO_MARK), confirmed)
+        self.assertNotIn("проверка человеком не подтверждена", confirmed)
+        changed, _ = conspect.render(dict(obj, analysis_revision=3), dict(data(), source_revision=4))
+        self.assertTrue(changed.startswith(LEAD + conspect.INFO_MARK), changed)
+
+    def test_o271_1_lead_inside_the_template_follows_the_confirmation(self):
+        # агент повторно передал готовый файл модели: строка из шаблона не застывает
+        first, _ = conspect.render(v1_obj(), data(title="Планёрка"))
+        for text in (first, LEAD + "Текст модели."):
+            relinked, _ = conspect.link(text, data(title="Планёрка"))
+            obj = dict(relinked, recording_id="r1")
+            pending, _ = conspect.render(dict(obj, analysis_revision=2), data(title="Планёрка"))
+            self.assertTrue(pending.startswith(LEAD + conspect.INFO_MARK), pending)
+            done, _ = conspect.render(dict(obj, analysis_revision=3), data(title="Планёрка"))
+            self.assertTrue(done.startswith("# Конспект\n\nСоздан моделью.\n\n" + conspect.INFO_MARK), done)
+            self.assertNotIn("проверка человеком не подтверждена", done)
+            self.assertEqual(done.count("Создан моделью"), 1)
+            self.assertIn("Составлен: ИИ-агентом\n", done)
+
+    def test_o271_2_model_reply_with_its_own_created_by_line_still_gets_the_caveat(self):
+        import core_screen
+        for theirs in ("Создан моделью по стенограмме.", "Создан моделью, проверено Claude."):
+            with self.subTest(theirs):
+                text = f"# Конспект\n\n{theirs}\n\nТекст модели."
+                obj = v1_obj(template=text)
+                first, _ = conspect.render(obj, data(title="Планёрка"))             # первый файл
+                self.assertTrue(first.startswith(LEAD + conspect.INFO_MARK + "\n"), first)
+                self.assertTrue(first.endswith("\n\n" + text), first)               # слова модели на месте
+                self.assertIn("Составлен: моделью OpenAI через OpenCode\n", first)
+                self.assertEqual(conspect.render(obj, data(title="Планёрка"))[0], first)       # пересборка
+                header, sections = core_screen._conspect_screen_text(obj, lambda: data(title="Планёрка"))
+                self.assertIn("Создан моделью; проверка человеком не подтверждена.", header)         # экран
+                self.assertIn(theirs, "\n\n".join(item["text"] for item in sections))
+                done, _ = conspect.render(dict(obj, analysis_revision=3), data(title="Планёрка"))
+                self.assertTrue(done.startswith("# Конспект\n\nСоздан моделью.\n\n" + conspect.INFO_MARK), done)
+                self.assertNotIn("проверка человеком не подтверждена", done)          # оговорка программы снята
+                self.assertTrue(done.endswith("\n\n" + text), done)                  # строка модели осталась
+                changed, _ = conspect.render(dict(obj, analysis_revision=3), dict(data(), source_revision=4))
+                self.assertTrue(changed.startswith(LEAD + conspect.INFO_MARK), changed)
+
+    def test_o271_1_foreign_words_after_created_by_model_are_never_rewritten(self):
+        mine = "# Конспект\n\nСоздан моделью Claude по стенограмме.\n\nИтог встречи."
+        for revision in (2, 3):
+            md, _ = conspect.render(agent_obj(template=mine, analysis_revision=revision), data(title="Планёрка"))
+            self.assertTrue(md.startswith("# Конспект\n\nСоздан моделью Claude по стенограмме.\n\n" + conspect.INFO_MARK), md)
+
+    def test_o260_2_real_model_conspect_is_still_signed_by_the_model(self):
+        for obj in (v1_obj(), model_obj(), model_obj(provenance="model"), v1_obj(quote_policy=1)):
+            md, _ = conspect.render(obj, data(title="Планёрка"))
+            self.assertIn("Составлен: моделью OpenAI через OpenCode\n", md, obj)
+
+
 if __name__ == "__main__":
     unittest.main()

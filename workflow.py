@@ -1559,10 +1559,8 @@ def _accept_model_result_once(store, request_id, result):
         obj["speaker_labels"] = _speaker_anchors(current["payload"])
     md, _ = conspect.render(obj, data)
     payload = json.dumps(obj, ensure_ascii=False, indent=1).encode("utf-8")
-    # С метками говорящих шапку (заголовок, строку об авторстве, расшифровку меток) собирает
-    # conspect.render — она же восстановит её при пересборке. Без меток (задание версии 1) — как раньше.
-    if not labelled:
-        md = "# Конспект\n\nСоздан моделью; проверка человеком не подтверждена.\n\n" + md
+    # Шапку (заголовок, оговорку о проверке, строку об авторстве, у заданий с метками — расшифровку меток) собирает
+    # conspect.render — она же восстановит её при пересборке, в том числе у свёртки версии 1 (без меток, О260-1).
     md_bytes = (md + "\n").encode("utf-8")
     conspect_id = str(uuid.uuid5(uuid.UUID(request["recording_id"]), "conspect:" + name))
     previous = store.db.execute("SELECT current_revision FROM conspects WHERE conspect_id=?",

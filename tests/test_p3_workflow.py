@@ -586,6 +586,19 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("Участники", md)
         self.assertNotIn("speaker_labels", payload)
         self.assertEqual(len(self.store.list_conspects(recording)), 1)
+        self.assertEqual(md.count("Создан моделью"), 1)       # строку ставит render, не дописывает workflow (О260-1)
+        # пересборка (её запускает любой apply_answers / refresh_conspects) не теряет заголовок и оговорку (О260-1)
+        import paths
+        binding = recordings.document_binding(self.store, recording)
+        with mock.patch.object(paths, "STATE_DB", self.root / "state.sqlite3"):
+            conspect.rerender(binding["root"] / binding["paths"]["json"])
+        self.assertEqual(self.store.list_conspects(recording)[0]["current_revision"], 2)    # файл правда пересобран
+        _, rebuilt = self.conspect_files(recording)
+        self.assertTrue(rebuilt.startswith("# Конспект\n\nСоздан моделью; проверка человеком не подтверждена.\n\n"
+                                           + conspect.INFO_MARK + "\n"), rebuilt)
+        self.assertEqual(rebuilt.count("Создан моделью"), 1)
+        self.assertIn("Составлен: моделью OpenAI через OpenCode\n", rebuilt)
+        self.assertTrue(rebuilt.rstrip("\n").endswith("\n\nИтог блока.\n\nИтог блока."))
         # новое поколение задания для того же запроса (явное «начать заново») — уже текущей версии 3
         self.assertEqual(workflow.prepare_model_task(self.store, request), legacy)
         self.assertEqual(workflow.prepare_model_task(self.store, request, restart=True)["version"], 3)

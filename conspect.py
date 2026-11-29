@@ -489,6 +489,9 @@ SECTION_TIME = re.compile(r"^\[\d{2,}:\d\d:\d\d\]$", re.M)
 
 
 MODEL_LEAD = re.compile("# Конспект"+"\n\n"+"Создан моделью[^\n]*\n\n")
+# Заголовок в том виде, в каком его пишет сама программа (_model_lead): только он пересчитывается при каждой сборке;
+# чужие слова вроде «Создан моделью Claude по стенограмме.» остаются как есть (О260-2, О271-1)
+PROGRAM_LEAD = re.compile("# Конспект"+"\n\n"+r"Создан моделью(?:; проверка человеком не подтверждена)?\."+"\n\n")
 # Сведения шапки (7.6а), поставленные программой: при повторном вводе готового Markdown не дублируются (T260-5)
 INFO_MARK = "<!-- rus-transcriber: сведения шапки, ставит программа -->"
 _DATE = r"\d{4}-\d{2}-\d{2}"
@@ -577,6 +580,11 @@ def _labels_header(obj, data, needs_review):
     if SECTION_TIME.search(obj.get("template") or ""):
         head += "Время в квадратных скобках — начало раздела в записи (часы:минуты:секунды).\n\n"
     return head
+
+
+def _model_lead(needs_review):
+    """Заголовок и строка об авторстве свёртки модели без меток (версия 1)."""
+    return "# Конспект\n\nСоздан моделью" + ("; проверка человеком не подтверждена" if needs_review else "") + ".\n\n"
 
 
 def _event_and_date(data):
@@ -778,14 +786,26 @@ def render(obj, data, update_last=True, _parts=None):
 
     body_md = SLOT.sub(sub, _strip_info(obj["template"]))         # один проход: вставленный текст не раскрывается повторно
     header = _labels_header(obj, data, rep["analysis_needs_review"])
-    # Файл версии 1 (без меток): «# Конспект / Создан моделью…» уже стоит в начале самого текста (workflow.py)
+    # Свёртка версии 1 (без меток): workflow.py пишет «# Конспект / Создан моделью…» только в первый файл, в шаблон
+    # оно не попадает. Если шаблон начинается со строки программы (текст принят из готового файла), она пересчитывается;
+    # чужая строка «Создан моделью…» остаётся в тексте как слова модели или агента.
     lead = MODEL_LEAD.match(body_md) if not header else None
-    info = _info_lines(obj, data, rep, bool(header) or policy or bool(lead) or obj.get("provenance") == "model", hdr)
+    # «Составлен моделью» — по признакам программы, а не по тому, как начинается текст: агент мог сам начать
+    # свой конспект словами «Создан моделью…» (О260-2); MODEL_LEAD нужен только чтобы найти место вставки шапки.
+    model = bool(header) or policy or obj.get("provenance") == "model"
+    info = _info_lines(obj, data, rep, model, hdr)
     if header:                                  # шапка модельного конспекта: «# Конспект», «Создан моделью…»
         cut = header.index(chr(10) * 2, header.index(chr(10) * 2) + 2) + 2
         header = header[:cut] + info + header[cut:]
-    elif lead:
-        header, body_md = body_md[:lead.end()] + info, body_md[lead.end():]
+    elif lead and (PROGRAM_LEAD.fullmatch(lead.group()) or obj.get("provenance") != "model"):
+        # строку программы пересчитываем по текущему подтверждению человека, а не берём застывшей из шаблона (О271-1);
+        # чужую строку агента оставляем как есть
+        shown = _model_lead(rep["analysis_needs_review"]) if PROGRAM_LEAD.fullmatch(lead.group()) else lead.group()
+        header, body_md = shown + info, body_md[lead.end():]
+    elif obj.get("provenance") == "model":
+        # свёртка модели версии 1: оговорку ставит программа, даже если ответ начался своей строкой «Создан моделью…»
+        # (О271-2) — слова модели остаются в тексте; заголовок и оговорка восстанавливаются при каждой сборке (О260-1)
+        header = _model_lead(rep["analysis_needs_review"]) + info
     else:
         header = info
     if policy and (stats["quoted"] or stats["marked"]):

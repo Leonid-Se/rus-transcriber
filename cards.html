@@ -486,7 +486,11 @@ audio{width:100%;height:36px}
       async load() { const seq = ++loadSeq; const r = await fetch("api/answers"); if (!r.ok) throw new Error(r.status); const s = await r.json();
         if (seq !== loadSeq) return answers;       // T277b-3: позже начато более новое чтение — оно и покажет состояние
         // карточки заменены или дописаны (pack_rev) или пакет пересобран (version): перечитать manifest.json
-        if (s.pack_version !== undefined && (s.pack_version !== man.version || (s.pack_rev || 0) !== (man.pack_rev || 0))) await reloadManifest();
+        if (s.pack_version !== undefined && (s.pack_version !== man.version || (s.pack_rev || 0) !== (man.pack_rev || 0))) {
+          // T277c-2: пока ждали manifest.json, могло начаться более новое чтение — старое ничего не перезаписывает
+          await reloadManifest(() => seq === loadSeq);
+          if (seq !== loadSeq) return answers;
+        }
         man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; live = pick(Object.values(s.answers || {}));
         const merged = merge(); resolveLost(merged); return merged; },
       async answer(a) {
@@ -567,12 +571,18 @@ audio{width:100%;height:36px}
     if (text) { if (n && n.style) n.style.whiteSpace = "pre-line"; note(text, "warn"); }
     else if (lostBanner && n && n.textContent === lostBanner) note("");
     lostBanner = text;
+    persistState();
   }
   function lostAdd(it, record) { lostRecords.set(it.id, record); lostSync(); }
   function lostDrop(id) { if (lostRecords.delete(id)) lostSync(); }
   // подтверждает ли перечитанный ответ то, что отправляли: только точные совпадения, иначе остаётся «неизвестно»
-  function confirms(sent, got) {
+  // T277c-1: если вместе с ответом отправлялось примечание, то и оно должно быть в перечитанном ответе: ту же отметку
+  // без примечания мог записать кто-то другой (другая вкладка) — это не наш ответ, исход остаётся «неизвестно»
+  // T280-5: и редакцию карточки с версией пакета, на которые отправлялся ответ: ответ на другую редакцию ничего не подтверждает
+  function confirms(sent, got, note, rev, ver) {
     if (!sent || !got) return false;
+    if ((got.rev || 1) !== (rev || 1) || (ver && got.version && got.version !== ver)) return false;
+    if (note && got.human_note !== note.slice(0, 2000)) return false;
     if (sent.option != null) return got.kind === "option" && got.option === sent.option;
     if (sent.kind) return got.kind === sent.kind;
     return got.kind === "free" && got.text === sent.text;
@@ -580,7 +590,7 @@ audio{width:100%;height:36px}
   function resolveLost(list) {
     for (const [id, r] of [...lostRecords]) {
       const got = (list || {})[id];
-      if (got && (!r.base || got.ts !== r.base.ts) && confirms(r.sent, got)) {
+      if (got && (!r.base || got.ts !== r.base.ts) && confirms(r.sent, got, r.note, r.rev, r.ver)) {
         lostRecords.delete(id); lostSync();
         flash(id, "Ответ записан: список ответов с сервера его показывает");
       }
@@ -740,12 +750,17 @@ audio{width:100%;height:36px}
     return el ? el.value.trim() : "";
   }
   async function send(it, a, stateEl) {
+    // T280c-1: примечание набрано к прежней редакции вопроса — сначала предупреждение (кроме «Пропустить»: оно примечание не отправляет)
+    if (a.kind !== "skip" && humanNote(it, stateEl) && staleBlocks(stateEl.parentElement, stateEl, ["note"])) return;
     stateEl.textContent = "Сохраняю…";
     editing.delete(it.id);
     const base = answers[it.id] ? {ts: answers[it.id].ts} : null;       // метка ответа до запроса: по ней видно, что записалось
+    let note = "";                                                      // отправленное примечание (T277c-1: нужно и при «неизвестно»)
+    const sentRev = revOf(it), sentVer = man.version;                   // T280b-1: редакция и версия — в момент отправки, не после перечитывания
     try {
       // К-2: «Пропустить» примечание не отправляет — оно сохраняется с вариантом, своим ответом или «Оставить человеку»
-      const typed = humanNote(it, stateEl), skip = a.kind === "skip", note = skip ? "" : typed;
+      const typed = humanNote(it, stateEl), skip = a.kind === "skip";
+      note = skip ? "" : typed;
       const r = await api.answer({id: it.id, version: man.version, rev: revOf(it), ...a, ...(note ? {human_note: note} : {})});
       const acc = (r.accepted || [])[0];
       const rejected = r.rejected && r.rejected.length;
@@ -769,7 +784,7 @@ audio{width:100%;height:36px}
         let fresh = true;
         try { answers = await api.load(); render(); } catch (_) { fresh = false; }
         const text = lostText(false, fresh, e.message);
-        lostAdd(it, {text, head: e.message, base, sent: a, fresh});
+        lostAdd(it, {text, head: e.message, base, sent: a, note, rev: sentRev, ver: sentVer, fresh});
         resolveLost(answers);            // перечитанный список мог уже показать наш ответ
         if (lostRecords.has(it.id)) flash(it.id, text);
         recheckLater();
@@ -838,17 +853,108 @@ audio{width:100%;height:36px}
   const cardSig = (it) => JSON.stringify([man.version, revOf(it), answers[it.id] || null, (man.answer_states || {})[it.id] || null,
     editing.has(it.id), (man.conflicts || []).some(c => c.id === it.id), !!man.clips_removed, api && api.voiceMode, heardOf(it),
     conditionOf(it), clipFailed.has(`${it.id}#${revOf(it)}`)]);
+  // Черновик — набранное в поле своего ответа и в примечании — хранится отдельно от элемента карточки (T280-1…4):
+  // он не пропадает, пока поля на карточке нет (она стала неприменимой), и не переходит к другому месту после пересборки
+  // пакета (ключ — id и версия пакета). Новая редакция того же места черновик получает: «ваш текст остался в поле» (К-17).
+  // T280e-1: у каждого поля своя редакция, к которой оно набрано ({v: текст, rev}); она меняется только у поля, которое
+  // человек видел и подтвердил (набрал заново или отправил вторым нажатием), и больше ни у какого другого.
+  const drafts = new Map();           // id → {ver: версия пакета, free?: {v, rev}, note?: {v, rev}}
+  const DRAFT_FIELDS = {free: ".free input", note: ".human-note"};
+  // тронуто человеком: был ввод (dataset.touched), «Записать» с тем же текстом или значение отличается от подставленного страницей
+  const touchedField = (f) => (f.dataset || {}).touched === "1" || f.value !== ((f.dataset || {}).prefill || "");
+  // редакция поля: число; undefined — неизвестна (черновик прежней версии страницы); не поставлена — поле набрано на этой карточке
+  const fieldRev = (f, rev) => {
+    const r = (f.dataset || {}).rev;
+    return r === undefined ? rev : r === "" ? undefined : Number(r);
+  };
+  // старый вид черновика (текст строкой, одна общая редакция на оба поля — она могла быть поставлена не тому полю, T280f-1):
+  // к виду {v, rev}, редакция каждого поля неизвестна
+  const draftField = (d, key) => d[key] === undefined ? undefined : typeof d[key] === "string" ? {v: d[key], rev: undefined} : d[key];
+  function harvest(id, ver, el, rev) {       // el — прежний элемент карточки: забрать из его полей то, что набрал человек
+    let d = drafts.get(id);
+    if (d && d.ver !== ver) d = null;
+    for (const [key, sel] of Object.entries(DRAFT_FIELDS)) {
+      const f = el && el.querySelector(sel);
+      if (!f) continue;                 // поля на карточке нет — его черновик и редакция остаются как были
+      if (touchedField(f)) { d = d || {ver}; d[key] = {v: f.value, rev: fieldRev(f, rev)}; }
+      else if (d) delete d[key];
+    }
+    if (d && (d.free !== undefined || d.note !== undefined)) drafts.set(id, d); else drafts.delete(id);
+  }
+  // T280c-1: черновик набран к другой редакции вопроса (карточка обновилась в фоне — возврат на вкладку, повторное чтение):
+  // на карточке предупреждение, и первое нажатие, которое отправило бы такое поле, только повторяет его; отправляет второе
+  const STALE_DRAFT_TEXT = "Вопрос обновлён, пока вы набирали: текст в поле написан к прежней редакции вопроса. Прочитайте новый вопрос, проверьте текст и нажмите «Записать» ещё раз";
+  const STALE_NOTE_TEXT = "Вопрос обновлён, пока вы набирали: примечание написано к прежней редакции вопроса. Прочитайте новый вопрос, проверьте примечание и повторите отправку";
+  const STALE_BOTH_TEXT = "Вопрос обновлён, пока вы набирали: текст в поле и примечание написаны к прежней редакции вопроса. Прочитайте новый вопрос, проверьте их и нажмите «Записать» ещё раз";
+  const staleText = (keys) => keys.length > 1 ? STALE_BOTH_TEXT : keys[0] === "note" ? STALE_NOTE_TEXT : STALE_DRAFT_TEXT;
+  // поле с текстом, набранным к другой (или неизвестной) редакции, чем показанная на карточке
+  function staleField(cardEl, f) {
+    if (!f || !f.value || !f.value.trim() || !f.dataset || f.dataset.rev === undefined) return false;
+    return f.dataset.rev === "" || Number(f.dataset.rev) !== Number(cardEl.dataset.rev);
+  }
+  // Отправка собирается взять поля keys («free» — своё слово, «note» — примечание). Если среди них есть устаревшие и их ещё
+  // не предупреждали — предупреждение вместо отправки (поля помечаются, что первое нажатие сделано); при отправке вторым
+  // нажатием отправленные поля становятся набранными к нынешней редакции. Поля, которые отправка не берёт, не меняются.
+  function staleBlocks(cardEl, stateEl, keys) {
+    if (!cardEl || !cardEl.dataset || !cardEl.querySelector) return false;
+    const fields = keys.map((k) => [k, cardEl.querySelector(DRAFT_FIELDS[k])]).filter(([, f]) => f);
+    const fresh = fields.filter(([, f]) => staleField(cardEl, f) && f.dataset.armed !== "1");
+    if (fresh.length) {
+      for (const [, f] of fields) if (staleField(cardEl, f)) f.dataset.armed = "1";
+      stateEl.textContent = staleText(fields.filter(([, f]) => staleField(cardEl, f)).map(([k]) => k));
+      return true;
+    }
+    for (const [, f] of fields) if (f.dataset && f.dataset.rev !== undefined && f.value) { f.dataset.rev = cardEl.dataset.rev; delete f.dataset.armed; }
+    return false;
+  }
+  function applyDraft(id, el, it) {
+    const d = drafts.get(id);
+    if (!d || d.ver !== man.version) return;
+    const stale = [];
+    for (const [key, sel] of Object.entries(DRAFT_FIELDS)) {
+      const f = el.querySelector(sel), df = draftField(d, key);
+      if (!f || !df) continue;
+      if (f.value !== df.v) f.value = df.v;      // T280b-2: тронутым помечается и совпавший с подставленным текстом
+      if (f.dataset) {
+        f.dataset.touched = "1";
+        // T280d-1: у черновика без редакции (сохранён прежней версией страницы) редакция неизвестна — тоже предупреждение
+        f.dataset.rev = df.rev === undefined ? "" : String(df.rev);
+        if (staleField(el, f)) stale.push(key);
+      }
+    }
+    const st = stale.length && el.querySelector(".state");
+    if (st) st.textContent = staleText(stale);
+  }
   function cardFor(it) {
     const sig = cardSig(it), hit = cardCache.get(it.id);
     if (hit && hit.sig === sig) return hit.el;
     const el = card(it);
-    // набранный текст и примечание (К-17) переходят в новую редакцию
-    for (const sel of [".free input", ".human-note"]) {
-      const was = hit && hit.el.querySelector(sel), now = el.querySelector(sel);
-      if (was && now && was.value && !now.value) now.value = was.value;
-    }
-    cardCache.set(it.id, {sig, el});
+    if (hit) harvest(it.id, hit.ver, hit.el, hit.rev);
+    applyDraft(it.id, el, it);
+    cardCache.set(it.id, {sig, el, ver: man.version, rev: revOf(it)});
     return el;
+  }
+  // T280-3: черновики и невыясненные исходы переживают перезагрузку страницы (вкладка, sessionStorage; ключ — версия пакета)
+  const STATE_KEY = "cards-page-state";
+  function persistState() {
+    try {
+      if (!man || typeof sessionStorage === "undefined") return;
+      for (const [id, e] of cardCache) harvest(id, e.ver, e.el, e.rev);
+      const out = {ver: man.version, drafts: {}, lost: {}};
+      for (const [id, d] of drafts) if (d.ver === man.version) out.drafts[id] = d;
+      for (const [id, r] of lostRecords) out.lost[id] = r;
+      sessionStorage.setItem(STATE_KEY, JSON.stringify(out));
+    } catch (_) {}
+  }
+  function restoreState() {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(STATE_KEY) || "null");
+      if (!saved || saved.ver !== man.version) return false;
+      for (const [id, d] of Object.entries(saved.drafts || {})) drafts.set(id, d);
+      for (const [id, r] of Object.entries(saved.lost || {})) lostRecords.set(id, {...r, text: lostText(false, true, r.head), fresh: true});
+      if (lostRecords.size) lostSync();
+      return lostRecords.size > 0;
+    } catch (_) { return false; }
   }
   // 9.3: карточка, где ответ не внесётся. Варианты, голос и своё поле не показываются: ответ всё равно не внесётся.
   // Главное действие — «Оставить как есть» (= «Пропустить»); следующий шаг — словами для Claude, по состоянию места.
@@ -1035,6 +1141,8 @@ audio{width:100%;height:36px}
       : "Свой ответ: имя, «не Анна, а Вера» или «Имя: точные слова»";
     const ok = document.createElement("button"); ok.className = "btn"; ok.type = "submit"; ok.textContent = "Записать";
     if (a && kindOf(a) === "free" && editing.has(it.id)) inp.value = a.text || "";   // «Изменить ответ» — с прежним текстом
+    inp.dataset.prefill = inp.value;           // T277c-3: что подставила сама страница; набранное человеком — всё, что отличается
+    inp.addEventListener("input", () => { inp.dataset.touched = "1"; inp.dataset.rev = c.dataset.rev; delete inp.dataset.armed; });
     free.append(inp, ok);
     if (gap) { const h = document.createElement("div"); h.className = "sub gap-hint"; h.textContent = GAP_HINT; free.append(h); }
     if (LOCAL && api.preview) {
@@ -1045,11 +1153,17 @@ audio{width:100%;height:36px}
         } catch (e) { if (!(await staleShown(e, it))) state.textContent = "Предпросмотр недоступен: " + e.message; } };
       free.append(preview);
     }
-    free.onsubmit = (e) => { e.preventDefault(); if (inp.value.trim()) send(it, {text: inp.value.trim()}, state); };
+    // T280-4: «Записать» с тем же подставленным текстом — тоже его ответ: после пересборки он остаётся в поле
+    free.onsubmit = (e) => {
+      e.preventDefault();
+      if (!inp.value.trim() || staleBlocks(c, state, ["free", "note"])) return;
+      inp.dataset.touched = "1"; send(it, {text: inp.value.trim()}, state);
+    };
     c.append(free);
     if (it.seen_fp) {
       const noteRow = document.createElement("div"); noteRow.className = "free";
       const note = document.createElement("input"); note.className = "human-note"; note.id = `note-${it.id}`;
+      note.addEventListener("input", () => { note.dataset.touched = "1"; note.dataset.rev = c.dataset.rev; delete note.dataset.armed; });
       note.placeholder = "Примечание (необязательно): записывается в историю места, когда ответ применён; в стенограмму не попадает";
       noteRow.append(note); c.append(noteRow);
     }
@@ -1190,10 +1304,12 @@ audio{width:100%;height:36px}
   }
   // Карточки заменены или дописаны в том же пакете (или пакет пересобран): новый manifest; render перерисует
   // только изменённые и новые карточки.
-  async function reloadManifest() {
+  async function reloadManifest(current) {
     const r = await fetch("manifest.json", {cache: "no-store"});
     if (!r.ok) throw new Error("manifest.json не найден");
-    man = await r.json(); header();
+    const fresh = await r.json();
+    if (current && !current()) return;          // T277c-2: чтение списка устарело, пока ждали manifest.json
+    man = fresh; header();
   }
 
   $("f-open").onclick = () => { showAll = false; $("f-open").setAttribute("aria-pressed", "true"); $("f-all").setAttribute("aria-pressed", "false"); render(); };
@@ -1235,11 +1351,15 @@ audio{width:100%;height:36px}
     if (man.applied) { showAll = true; $("f-all").setAttribute("aria-pressed", "true"); $("f-open").setAttribute("aria-pressed", "false");
       note(`Ответы применены к стенограмме ${when(man.applied_at)}.` + (man.clips_removed ? " Клипы удалены." : "")
            + " Любой ответ можно изменить или отменить — изменения применятся по команде «применяй ответы».", ""); }
+    const hadLost = restoreState();         // T280-3: черновики и невыясненные исходы до перезагрузки
     try {
       api = LOCAL ? localApi() : await cloudApi();
       answers = await api.load();
       $("apply").hidden = !LOCAL;
       api.subscribe();
+      $("list").addEventListener("input", persistState);
+      window.addEventListener("pagehide", persistState);
+      if (hadLost && lostRecords.size) recheckLater();
       // вернулись на вкладку: карточки могли замениться или дописаться, пока страница была скрыта
       if (LOCAL) document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "visible") refreshOnReturn();

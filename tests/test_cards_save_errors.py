@@ -350,6 +350,83 @@ class LocalSave(unittest.TestCase):
         result = page(body)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_unknown_with_note_is_not_cleared_by_same_choice_without_note(self):
+        """T277c-1: вместе с ответом отправлено примечание, ответ потерян. Другая вкладка сохранила ТОТ ЖЕ вариант без примечания:
+        перечитанное состояние совпадает по варианту, но примечания нет — «неизвестно» остаётся. Есть то же примечание — снято.
+        Без примечания в запросе поведение прежнее (совпадение варианта снимает предупреждение)."""
+        self.run_page(r'''
+          global.setTimeout = () => 0;
+          const mode = {textContent: "", style: {}};
+          document.getElementById = (id) => id === "mode-note" ? mode : null;
+          note = (text) => { mode.textContent = text; };
+          flash = () => {};
+          man.items[0].seen_fp = "fp";                                  // карточка противоречия: примечание возможно
+          const field = {value: "  сверил по записи  "};
+          const stateWithNote = {textContent: "", isConnected: true, parentElement: {querySelector: (sel) => sel === ".human-note" ? field : null}};
+          let c1state = null;
+          global.fetch = async (url) => {
+            if (url === "api/answer") throw new TypeError("Failed to fetch");
+            return resp(200, {answers: c1state ? {c1: c1state} : {}});
+          };
+          api = localApi();
+          await send(man.items[0], {option: 1}, stateWithNote);
+          if (!mode.textContent.startsWith("Карточка c1: Связь с программой оборвалась")) throw Error("нет предупреждения: " + mode.textContent);
+          // тот же вариант, новая метка времени, но без примечания (чужая запись) — не наш ответ
+          c1state = {id: "c1", version: "v1", kind: "option", option: 1, ts: "t2", source: "local"};
+          await localApi().load();
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("вариант без примечания снял предупреждение: " + mode.textContent);
+          // другое примечание — тоже не наш ответ
+          c1state = {...c1state, human_note: "другое"};
+          await localApi().load();
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("чужое примечание снял предупреждение: " + mode.textContent);
+          // наш вариант и наше примечание (после обрезки пробелов) — исход выяснен
+          c1state = {...c1state, human_note: "сверил по записи"};
+          await localApi().load();
+          if (mode.textContent !== "") throw Error("подтверждённый ответ с примечанием не снял предупреждение: " + mode.textContent);
+          // без примечания в запросе — совпадения варианта достаточно
+          field.value = ""; c1state = null; answers = {};
+          await send(man.items[0], {option: 1}, stateWithNote);
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("нет предупреждения (2): " + mode.textContent);
+          c1state = {id: "c1", version: "v1", kind: "option", option: 1, ts: "t3", source: "local"};
+          await localApi().load();
+          if (mode.textContent !== "") throw Error("без примечания предупреждение не снято: " + mode.textContent);
+        ''')
+
+    def test_stale_list_read_does_not_overwrite_after_waiting_for_manifest(self):
+        """T277c-2: чтение списка, начатое раньше, пришло с изменением пакета и ждёт manifest.json; пока ждёт, начато и завершено
+        более новое чтение. Старое не должно ни заменить manifest (man), ни перезаписать ответы и состояния новым."""
+        html = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
+        reload_src = "async function reloadManifest(" + html.split("  async function reloadManifest(", 1)[1].split("\n  }\n", 1)[0] + "\n  }"
+        self.assertIn("seq === loadSeq", html)
+        self.run_page(r'''
+          globalThis.reloadManifest = eval("(" + ''' + json.dumps(reload_src) + r''' + ")");
+          const release = {};
+          man = {version: "v1", pack_rev: 0, items: [{id: "c1", options: []}], answer_states: {}};
+          globalThis.header = () => {};
+          let answerReads = 0, manifestReads = 0;
+          const state = (n) => ({pack_version: "v2", pack_rev: 1,
+            answers: {c1: {id: "c1", version: "v2", kind: "option", option: n, ts: "t" + n, source: "local"}},
+            applied_answers: {}, answer_states: {c1: {state: "saved", ts: "t" + n, source: "local"}}});
+          global.fetch = async (url) => {
+            if (url === "api/answers") return resp(200, state(++answerReads));
+            const my = ++manifestReads;                                      // первое чтение manifest.json — долгое
+            if (my === 1) await new Promise((done) => { release.first = done; });
+            return resp(200, {version: "v2", pack_rev: 1, items: [{id: "c1", options: []}], marker: "manifest-" + my});
+          };
+          api = localApi();
+          const older = api.load();                                         // начато раньше, зависнет на manifest.json
+          await new Promise((done) => setTimeout(done, 5));
+          const newer = answers = await api.load();                         // начато позже, завершается первым (как в send/recheck)
+          if (newer.c1.option !== 2 || man.marker !== "manifest-2") throw Error("новое чтение: " + JSON.stringify(newer) + man.marker);
+          if (man.answer_states.c1.ts !== "t2") throw Error("состояния нового чтения: " + JSON.stringify(man.answer_states));
+          release.first();
+          const late = await older;
+          if (man.marker !== "manifest-2") throw Error("старое чтение заменило manifest: " + man.marker);
+          if (man.answer_states.c1.ts !== "t2") throw Error("старое чтение перезаписало состояния: " + JSON.stringify(man.answer_states));
+          if (!late.c1 || late.c1.option !== 2) throw Error("старое чтение вернуло устаревшие ответы: " + JSON.stringify(late));
+          if (live.c1.option !== 2) throw Error("старое чтение перезаписало live: " + JSON.stringify(live));
+        ''')
+
 
 @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
 class CloudSave(unittest.TestCase):

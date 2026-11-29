@@ -1,0 +1,487 @@
+"""Черновик на странице карточек (№280): набранное в поле ответа и в примечании не теряется (T277c-3, T280-1…5).
+
+Настоящие `card()`, `cardFor()`, `send()`, `persistState()` и `confirms()` на небольшой заглушке DOM (без подмены создания
+карточки): элементы с классами, потомками, `querySelector`, событиями `input` и отправкой формы. Node.js, данные синтетические.
+"""
+import json
+import pathlib
+import shutil
+import unittest
+
+from test_cards_ui_buttons import page
+
+HTML = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
+RENDER_SRC = "function render() {\n" + HTML.split("  function render() {\n", 1)[1].split("\n  }\n", 1)[0] + "\n  }\n"
+CARD_SRC = "function card(it) {" + HTML.split("  function card(it) {", 1)[1].split("\n  function render() {", 1)[0].rstrip() + "\n"
+
+DOM = r'''
+  const matches = (n, part) => part.startsWith(".") ? (" " + (n.className || "") + " ").includes(" " + part.slice(1) + " ") : n.tag === part;
+  const walk = (n, f) => { for (const c of n.children) { if (f(c)) return c; const r = walk(c, f); if (r) return r; } return null; };
+  const mk = (tag) => {
+    const n = {tag, className: "", children: [], dataset: {}, style: {}, attrs: {}, listeners: {}, parentElement: null, textContent: "", value: ""};
+    n.append = (...xs) => { for (const x of xs) { if (typeof x === "string") continue; x.parentElement = n; n.children.push(x); } };
+    n.replaceChildren = (...xs) => { n.children = []; n.append(...xs); };
+    n.setAttribute = (k, v) => { n.attrs[k] = v; };
+    n.addEventListener = (type, f) => { (n.listeners[type] = n.listeners[type] || []).push(f); };
+    n.classList = {add: (c) => { n.className = (n.className + " " + c).trim(); }, remove() {}, toggle() {}};
+    n.querySelector = (sel) => {            // «.a b», «.a», «tag»
+      const parts = sel.split(" ");
+      const first = (root, i) => {
+        let found = null;
+        walk(root, (c) => { if (matches(c, parts[i])) { const r = i === parts.length - 1 ? c : first(c, i + 1); if (r) { found = r; return true; } } return false; });
+        return found;
+      };
+      return first(n, 0);
+    };
+    n.querySelectorAll = () => [];
+    n.contains = (x) => x === n || n.children.some((c) => c.contains(x));
+    n.replaceWith = () => {};
+    Object.defineProperty(n, "innerHTML", {set(html) {
+      n.children = []; for (const m of html.matchAll(/<span class="([^"]+)"><\/span>/g)) { const c = mk("span"); c.className = m[1]; n.append(c); }
+    }});
+    return n;
+  };
+  document.createElement = mk; document.createDocumentFragment = () => mk("fragment"); document.createTextNode = (t) => t;
+  document.querySelector = () => null;
+  const els = {};                                                    // элементы страницы по id (список карточек — настоящий render)
+  document.getElementById = (id) => els[id] || (els[id] = mk("div"));
+  globalThis.window = {};
+  globalThis.goToCard = () => {}; globalThis.schedulePlan = () => {};
+  const type = (field, text) => { field.value = text; for (const f of field.listeners.input || []) f({}); };     // человек печатает
+  const submit = (form) => { form.onsubmit({preventDefault() {}}); };
+  const freeOf = (el) => el.querySelector(".free input"), noteOf = (el) => el.querySelector(".human-note");
+  const formOf = (el) => el.querySelector(".free");
+  globalThis.card = eval("(" + ''' + json.dumps(CARD_SRC) + r''' + ")");
+  globalThis.render = eval("(" + ''' + json.dumps(RENDER_SRC) + r''' + ")");
+  showAll = true;
+  api = {voiceMode: null};
+  man = {version: "v1", items: [], answer_states: {}, conflicts: [], card_conditions: {}};
+  const item = (extra) => ({id: "c1", t: "0:01", speaker: "А", reply: "А: слово", text: "слово", question: "Как?", options: [{label: "да"}, {label: "нет"}],
+                            seen_fp: "fp", ...extra});
+  const free = (text, ts) => ({id: "c1", version: man.version, kind: "free", text, ts, source: "local"});
+  const reset = () => { cardCache.clear(); drafts.clear(); editing.clear(); lostRecords.clear(); answers = {}; live = {}; };
+'''
+
+
+@unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
+class Drafts(unittest.TestCase):
+    def run_page(self, body):
+        result = page(DOM + body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_human_edit_survives_rebuild_over_prefilled_text(self):
+        """T277c-3: в «Изменить ответ» поле заполнено прежним текстом страницы; человек его изменил или стёр, карточка пересобралась
+        из-за чужого ответа — набранное остаётся; не тронутое человеком заменяется новым подставленным; примечание переносится."""
+        self.run_page(r'''
+          const it = item(); man.items = [it];
+          const edit = (typed, change) => {
+            reset(); editing.add("c1"); answers = {c1: free("старый", "t1")};
+            const first = cardFor(it);
+            if (freeOf(first).value !== "старый") throw Error("поле «Изменить ответ» не заполнено: " + freeOf(first).value);
+            if (typed !== undefined) type(freeOf(first), typed);
+            type(noteOf(first), "заметка");
+            change();
+            const second = cardFor(it);
+            if (second === first) throw Error("карточка не пересобрана");
+            if (noteOf(second).value !== "заметка") throw Error("примечание не перенесено: " + noteOf(second).value);
+            return freeOf(second).value;
+          };
+          let v = edit("набрал сам", () => { answers = {c1: free("с другой вкладки", "t2")}; });
+          if (v !== "набрал сам") throw Error("набранное затёрто: " + JSON.stringify(v));
+          v = edit("", () => { answers = {c1: free("с другой вкладки", "t2")}; });
+          if (v !== "") throw Error("стёртое поле заполнено: " + JSON.stringify(v));
+          v = edit(undefined, () => { answers = {c1: free("с другой вкладки", "t2")}; });
+          if (v !== "с другой вкладки") throw Error("не тронутое поле: " + JSON.stringify(v));
+          v = edit(undefined, () => editing.delete("c1"));
+          if (v !== "") throw Error("подставленное страницей перенесено: " + JSON.stringify(v));
+          v = edit("своё", () => editing.delete("c1"));
+          if (v !== "своё") throw Error("набранное потеряно: " + JSON.stringify(v));
+        ''')
+
+    def test_draft_does_not_move_to_another_place_after_pack_rebuild(self):
+        """T280-1: пакет пересобран (другая версия), у карточки тот же id, но это другое место: набранное для прежнего не попадает
+        в поле нового. Новая редакция того же места в той же версии текст получает (К-17: «ваш текст остался в поле»)."""
+        self.run_page(r'''
+          const it = item(); man.items = [it]; reset();
+          const first = cardFor(it);
+          type(freeOf(first), "для прежнего места"); type(noteOf(first), "заметка прежнего");
+          // та же версия, редакция выросла — текст остаётся
+          const revised = {...it, rev: 2, question: "Как теперь?"};
+          man.items = [revised];
+          let c = cardFor(revised);
+          if (c === first || freeOf(c).value !== "для прежнего места" || noteOf(c).value !== "заметка прежнего") throw Error("новая редакция: " + freeOf(c).value);
+          // пакет пересобран: версия другая — другое место с тем же id
+          man.version = "v2";
+          const other = {...it, text: "другое", question: "Что здесь?"}; man.items = [other];
+          c = cardFor(other);
+          if (freeOf(c).value !== "" || noteOf(c).value !== "") throw Error("черновик ушёл в другое место: " + freeOf(c).value + "/" + noteOf(c).value);
+          // и не возвращается позже в той же версии
+          type(freeOf(c), "новое"); const again = cardFor({...other, rev: 2});
+          if (freeOf(again).value !== "новое") throw Error("свой черновик новой версии: " + freeOf(again).value);
+        ''')
+
+    def test_draft_survives_card_without_fields(self):
+        """T280-2: карточка стала неприменимой (поля ответа и примечания нет), потом снова применима: черновик на месте."""
+        self.run_page(r'''
+          const it = item(); man.items = [it]; reset();
+          answers = {c1: {id: "c1", version: "v1", option: 0, ts: "t1", source: "local"}};
+          const first = cardFor(it);
+          type(freeOf(first), "набираю ответ"); type(noteOf(first), "заметка");
+          man.card_conditions = {c1: {cannot_apply: true}};              // место изменилось: ответ не внесётся
+          const stale = cardFor(it);
+          if (freeOf(stale)) throw Error("у неприменимой карточки есть поле ответа");
+          man.card_conditions = {};
+          const back = cardFor(it);
+          if (back === stale || freeOf(back).value !== "набираю ответ") throw Error("черновик потерян: " + (freeOf(back) && freeOf(back).value));
+          if (noteOf(back).value !== "заметка") throw Error("примечание потеряно: " + (noteOf(back) && noteOf(back).value));
+        ''')
+
+    def test_unchanged_prefill_sent_again_stays_in_field(self):
+        """T280-4: «Изменить ответ», «Записать» без правки, связь оборвалась, режим изменения снят, карточка пересобралась:
+        текст остаётся в поле, повторить можно сразу."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const it = item(); man.items = [it]; reset(); editing.add("c1"); answers = {c1: free("прежний текст", "t1")};
+          global.fetch = async (url) => { if (url === "api/answer") throw new TypeError("Failed to fetch"); return {ok: true, status: 200, json: async () => ({answers: {c1: free("прежний текст", "t1")}})}; };
+          api = localApi();
+          const first = cardFor(it);
+          submit(formOf(first));                                          // «Записать» с тем же текстом
+          await new Promise((done) => setTimeout(done, 20));
+          if (editing.has("c1")) throw Error("режим изменения не снят");
+          const second = cardFor(it);
+          if (second === first) throw Error("карточка не пересобрана");
+          if (freeOf(second).value !== "прежний текст") throw Error("текст не остался в поле: " + JSON.stringify(freeOf(second).value));
+        ''')
+
+    def test_unknown_outcome_is_not_confirmed_by_another_revision(self):
+        """T280-5: ответ, отправленный на редакцию 1, потерян; перечитанный ответ на редакцию 2 с тем же вариантом и примечанием
+        его не подтверждает; ответ на ту же редакцию — подтверждает."""
+        self.run_page(r'''
+          global.setTimeout = () => 0;
+          const mode = {textContent: "", style: {}};
+          els["mode-note"] = mode;
+          note = (text) => { mode.textContent = text; };
+          flash = () => {};
+          const it = item(); man.items = [it]; reset();
+          global.fetch = async (url) => { if (url === "api/answer") throw new TypeError("Failed to fetch"); return {ok: true, status: 200, json: async () => ({answers: {}})}; };
+          api = localApi();
+          const card1 = cardFor(it); type(noteOf(card1), "сверил");
+          await send(it, {option: 1}, card1.querySelector(".state"));
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("нет предупреждения: " + mode.textContent);
+          const got = (rev) => ({id: "c1", version: "v1", kind: "option", option: 1, human_note: "сверил", ts: "t2", source: "local", ...(rev > 1 ? {rev} : {})});
+          resolveLost({c1: got(2)});
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("другая редакция подтвердила: " + mode.textContent);
+          resolveLost({c1: {...got(1), version: "v2"}});
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("другая версия пакета подтвердила: " + mode.textContent);
+          resolveLost({c1: got(1)});
+          if (mode.textContent !== "") throw Error("та же редакция не подтвердила: " + mode.textContent);
+        ''')
+
+    def test_draft_and_unknown_outcome_survive_page_reload(self):
+        """T280-3: черновик и невыясненный исход переживают перезагрузку страницы (sessionStorage вкладки); в другой версии
+        пакета — нет."""
+        self.run_page(r'''
+          global.setTimeout = () => 0;
+          const store = {}; globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const mode = {textContent: "", style: {}};
+          els["mode-note"] = mode;
+          note = (text) => { mode.textContent = text; };
+          flash = () => {};
+          const it = item(); man.items = [it]; reset(); lostBanner = "";
+          global.fetch = async (url) => { if (url === "api/answer") throw new TypeError("Failed to fetch"); return {ok: true, status: 200, json: async () => ({answers: {}})}; };
+          api = localApi();
+          const first = cardFor(it); type(freeOf(first), "набрано до перезагрузки"); type(noteOf(first), "заметка");
+          await send(it, {option: 1}, first.querySelector(".state"));      // исход неизвестен: запись попадает в хранилище
+          persistState();                                                  // и страница уходит (pagehide)
+          // «перезагрузка»: память страницы пуста, хранилище вкладки осталось
+          cardCache.clear(); drafts.clear(); lostRecords.clear(); lostBanner = ""; mode.textContent = "";
+          if (!restoreState()) throw Error("невыясненный исход не восстановлен");
+          if (!mode.textContent.startsWith("Карточка c1: Связь с программой оборвалась")) throw Error("нет предупреждения: " + mode.textContent);
+          const reloaded = cardFor(it);
+          if (freeOf(reloaded).value !== "набрано до перезагрузки" || noteOf(reloaded).value !== "заметка") throw Error("черновик не вернулся: " + freeOf(reloaded).value);
+          // другая версия пакета — чужие черновики и предупреждения не нужны
+          cardCache.clear(); drafts.clear(); lostRecords.clear(); man.version = "v2";
+          if (restoreState() || drafts.size || lostRecords.size) throw Error("восстановлено для другой версии пакета");
+        ''')
+
+    def test_unknown_outcome_is_not_confirmed_by_new_pack_loaded_while_rereading(self):
+        """T280b-1: версия пакета отправленного ответа запоминается в момент отправки. Ответ потерян, а при перечитывании
+        загрузился новый пакет (другая версия) с тем же id и той же редакцией; его ответ с тем же вариантом не подтверждает
+        отправленное."""
+        reload_src = "async function reloadManifest(" + HTML.split("  async function reloadManifest(", 1)[1].split("\n  }\n", 1)[0] + "\n  }"
+        self.run_page(r'''
+          global.setTimeout = () => 0;
+          globalThis.reloadManifest = eval("(" + ''' + json.dumps(reload_src) + r''' + ")");
+          globalThis.header = () => {};
+          const mode = {textContent: "", style: {}};
+          els["mode-note"] = mode;
+          note = (text) => { mode.textContent = text; };
+          flash = () => {};
+          const it = item(); man.items = [it]; reset();
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url) => {
+            if (url === "api/answer") throw new TypeError("Failed to fetch");
+            if (url === "manifest.json") return reply({version: "v2", pack_rev: 0, items: [it], answer_states: {}});
+            return reply({pack_version: "v2", pack_rev: 0, answers: {c1: {id: "c1", version: "v2", kind: "option", option: 1, ts: "t2", source: "local"}}});
+          };
+          api = localApi();
+          const card1 = cardFor(it);
+          await send(it, {option: 1}, card1.querySelector(".state"));
+          if (man.version !== "v2") throw Error("новый пакет не загружен: " + man.version);
+          if (!lostRecords.has("c1")) throw Error("ответ нового пакета подтвердил отправленное: " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("нет предупреждения: " + mode.textContent);
+        ''')
+
+    def test_restored_draft_equal_to_prefill_is_kept(self):
+        """T280b-2: черновик набран человеком, страница перезагружена и восстановила его из sessionStorage; он совпал с подставленным
+        в новое поле текстом — поле тоже помечается тронутым, черновик не удаляется при сохранении состояния и остаётся, когда
+        подставленный ответ позже меняется."""
+        self.run_page(r'''
+          const store = {}; globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const it = item(); man.items = [it]; reset(); editing.add("c1"); answers = {c1: free("текст", "t1")};
+          const typed = cardFor(it);
+          type(freeOf(typed), "текст");                                    // человек набрал (в том числе то же, что подставлено)
+          persistState();
+          cardCache.clear(); drafts.clear();                               // «перезагрузка»
+          if (restoreState() !== false || !drafts.get("c1")) throw Error("черновик не восстановлен из хранилища");
+          const first = cardFor(it);
+          if (freeOf(first).value !== "текст") throw Error("поле: " + freeOf(first).value);
+          persistState();                                                  // сохранение состояния: harvest по полям карточки
+          if (!drafts.get("c1") || drafts.get("c1").free.v !== "текст") throw Error("черновик удалён сохранением состояния");
+          answers = {c1: free("чужой", "t2")};                              // подставленный ответ изменился в другой вкладке
+          const second = cardFor(it);
+          if (second === first) throw Error("карточка не пересобрана");
+          if (freeOf(second).value !== "текст") throw Error("черновик затёрт: " + JSON.stringify(freeOf(second).value));
+        ''')
+
+    def test_draft_for_earlier_revision_is_warned_and_not_sent_at_once(self):
+        """T280c-1: карточка обновилась в фоне (возврат на вкладку, повторное чтение), редакция выросла без отказа сервера:
+        набранный текст переносится, но на карточке предупреждение, а первое «Записать» (или ответ с примечанием) только
+        повторяет его; второе нажатие отправляет. Пересборка на той же редакции предупреждения не даёт; «Пропустить» не блокируется."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const posted = [];
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url, o) => {
+            if (url === "api/answer") { posted.push(JSON.parse(o.body)); return reply({accepted: [{id: "c1", answer: "да"}]}); }
+            return reply({answers: {}});
+          };
+          api = localApi();
+          const it = item(); man.items = [it]; reset();
+          const first = cardFor(it);
+          type(freeOf(first), "для первой редакции");
+          // та же редакция, ответ изменился — предупреждения нет
+          answers = {c1: {id: "c1", version: "v1", option: 0, ts: "t0", source: "local"}};
+          const same = cardFor(it);
+          if (same === first || same.querySelector(".state").textContent.includes("прежней редакции")) throw Error("предупреждение без смены редакции");
+          // редакция выросла в фоне
+          const revised = {...it, rev: 2, question: "Как теперь?"}; man.items = [revised];
+          const second = cardFor(revised);
+          if (freeOf(second).value !== "для первой редакции") throw Error("текст не перенесён: " + freeOf(second).value);
+          const st = second.querySelector(".state");
+          submit(formOf(second)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length) throw Error("первое «Записать» отправило текст прежней редакции");
+          if (!st.textContent.includes("прежней редакции")) throw Error("нет предупреждения на карточке: " + st.textContent);
+          submit(formOf(second)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length !== 1 || posted[0].text !== "для первой редакции" || posted[0].rev !== 2) throw Error("второе нажатие: " + JSON.stringify(posted));
+          // перестройка после подтверждения предупреждения не повторяет
+          answers = {c1: {id: "c1", version: "v1", kind: "free", text: "для первой редакции", ts: "t3", source: "local"}};
+          const third = cardFor(revised);
+          if (third.querySelector(".state").textContent.includes("прежней редакции")) throw Error("предупреждение повторено после подтверждения");
+          // примечание к прежней редакции: ответ вариантом блокируется один раз, «Пропустить» — нет
+          posted.length = 0; reset();
+          const n1 = cardFor(it); type(noteOf(n1), "заметка");
+          man.items = [revised]; const n2 = cardFor(revised);
+          const state2 = n2.querySelector(".state");
+          await send(revised, {kind: "skip", text: "пропущено"}, state2);
+          if (posted.length !== 1 || "human_note" in posted[0]) throw Error("пропуск заблокирован или отправил примечание: " + JSON.stringify(posted));
+          posted.length = 0;
+          await send(revised, {option: 0}, state2);
+          if (posted.length) throw Error("ответ с примечанием к прежней редакции отправлен сразу");
+          if (!state2.textContent.includes("примечание написано к прежней редакции")) throw Error("нет предупреждения о примечании: " + state2.textContent);
+          await send(revised, {option: 0}, state2);
+          if (posted.length !== 1 || posted[0].human_note !== "заметка") throw Error("повторное нажатие: " + JSON.stringify(posted));
+        ''')
+
+    def test_draft_restored_after_reload_for_newer_revision_is_warned(self):
+        """T280c-1 после перезагрузки: черновик восстановлен из sessionStorage, а карточка уже новой редакции — то же предупреждение."""
+        self.run_page(r'''
+          const store = {}; globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const it = item(); man.items = [it]; reset();
+          const first = cardFor(it); type(freeOf(first), "набрано"); persistState();
+          cardCache.clear(); drafts.clear(); restoreState();
+          const revised = {...it, rev: 2}; man.items = [revised];
+          const c = cardFor(revised);
+          if (freeOf(c).value !== "набрано") throw Error("черновик не восстановлен: " + freeOf(c).value);
+          if (!c.querySelector(".state").textContent.includes("прежней редакции")) throw Error("нет предупреждения: " + c.querySelector(".state").textContent);
+        ''')
+
+    def test_draft_without_revision_from_older_page_is_warned(self):
+        """T280d-1: черновик в sessionStorage сохранён прежней версией страницы, без редакции. Редакция, к которой он набран,
+        неизвестна: после перезагрузки текст восстанавливается, но не уходит с первого нажатия."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const posted = [];
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url, o) => {
+            if (url === "api/answer") { posted.push(JSON.parse(o.body)); return reply({accepted: [{id: "c1", answer: "да"}]}); }
+            return reply({answers: {}});
+          };
+          api = localApi();
+          const store = {"cards-page-state": JSON.stringify({ver: "v1", drafts: {c1: {ver: "v1", free: "набрано раньше"}}, lost: {}})};
+          globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const it = item({rev: 2}); man.items = [it]; reset(); restoreState();
+          const c = cardFor(it);
+          if (freeOf(c).value !== "набрано раньше") throw Error("черновик не восстановлен: " + freeOf(c).value);
+          submit(formOf(c)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length) throw Error("текст неизвестной редакции ушёл с первого нажатия");
+          submit(formOf(c)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length !== 1 || posted[0].text !== "набрано раньше") throw Error("второе нажатие: " + JSON.stringify(posted));
+        ''')
+
+    def test_first_press_does_not_confirm_draft_across_reload(self):
+        """T280d-2: после первого нажатия (предупреждение повторено, ответ не отправлен) страница уходит и перезагружается:
+        черновик по-прежнему «к прежней редакции» — предупреждение возвращается, первое нажатие снова ничего не отправляет.
+        Подтверждённая второй раз и отправленная запись — к нынешней редакции: после перезагрузки предупреждения нет."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const posted = [];
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url, o) => {
+            if (url === "api/answer") { posted.push(JSON.parse(o.body)); return reply({accepted: [{id: "c1", answer: "да"}]}); }
+            return reply({answers: {}});
+          };
+          api = localApi();
+          const store = {}; globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const it = item(); man.items = [it]; reset();
+          const first = cardFor(it); type(freeOf(first), "набрано к первой");
+          const revised = {...it, rev: 2}; man.items = [revised];
+          const second = cardFor(revised);
+          submit(formOf(second));                                         // первое нажатие: предупреждение повторено
+          persistState();                                                 // страница уходит
+          cardCache.clear(); drafts.clear(); restoreState();             // перезагрузка
+          const reloaded = cardFor(revised);
+          submit(formOf(reloaded)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length) throw Error("после перезагрузки первое нажатие отправило текст прежней редакции");
+          submit(formOf(reloaded)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length !== 1) throw Error("второе нажатие: " + JSON.stringify(posted));
+          persistState();                                                 // отправлено: черновик — к редакции 2
+          cardCache.clear(); drafts.clear(); restoreState();
+          const again = cardFor(revised);
+          if (freeOf(again).value !== "набрано к первой") throw Error("черновик потерян: " + freeOf(again).value);
+          if (again.querySelector(".state").textContent.includes("прежней редакции")) throw Error("предупреждение после подтверждённой отправки");
+        ''')
+
+    def test_each_field_keeps_its_own_revision(self):
+        """T280e-1: у своего ответа и примечания своя редакция. Примечание набрано к редакции 1; на редакции 2 поля примечания нет,
+        человек отправляет свой ответ (два нажатия) — примечанию это не подтверждение: когда поле вернётся, оно снова с предупреждением."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const posted = [];
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url, o) => {
+            if (url === "api/answer") { posted.push(JSON.parse(o.body)); return reply({accepted: [{id: "c1", answer: "да"}]}); }
+            return reply({answers: {}});
+          };
+          api = localApi();
+          const it = item(); man.items = [it]; reset();
+          const first = cardFor(it); type(freeOf(first), "свой ответ"); type(noteOf(first), "заметка к первой");
+          const noNote = {...it, rev: 2, seen_fp: undefined}; man.items = [noNote];       // на редакции 2 примечания нет
+          const second = cardFor(noNote);
+          if (noteOf(second)) throw Error("поле примечания есть");
+          submit(formOf(second)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length) throw Error("свой ответ к прежней редакции ушёл с первого нажатия");
+          submit(formOf(second)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length !== 1 || posted[0].text !== "свой ответ" || "human_note" in posted[0]) throw Error("второе нажатие: " + JSON.stringify(posted));
+          // поле примечания вернулось (редакция 2, с поправкой): невидимое прежде примечание не считается подтверждённым
+          posted.length = 0;
+          const withNote = {...it, rev: 2}; man.items = [withNote];
+          answers = {c1: {id: "c1", version: "v1", option: 1, ts: "t9", source: "local"}};      // карточка пересобирается
+          const third = cardFor(withNote);
+          if (noteOf(third).value !== "заметка к первой") throw Error("примечание не вернулось: " + noteOf(third).value);
+          await send(withNote, {option: 0}, third.querySelector(".state"));
+          if (posted.length) throw Error("примечание к прежней редакции ушло с первого нажатия");
+          await send(withNote, {option: 0}, third.querySelector(".state"));
+          if (posted.length !== 1 || posted[0].human_note !== "заметка к первой") throw Error("второе нажатие: " + JSON.stringify(posted));
+        ''')
+
+    def test_draft_paths_matrix(self):
+        """Все пути черновика (T280e-1, четвёртый круг): поля (свой ответ, примечание, оба) × что сделано со страницей (фоновое
+        обновление редакции, перезагрузка, то и другое) × что отправляется («Записать» берёт оба поля, ответ вариантом — только
+        примечание) × нажатия. Отправка, берущая устаревшее поле, с первого нажатия не уходит и уходит со второго; поле, которое
+        отправка не берёт, остаётся устаревшим и предупреждает позже."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const posted = [];
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url, o) => {
+            if (url === "api/answer") { posted.push(JSON.parse(o.body)); return reply({accepted: [{id: "c1", answer: "да"}]}); }
+            return reply({answers: {}});
+          };
+          const store = {}; globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          api = localApi();
+          const wait = () => new Promise((done) => setTimeout(done, 3));
+          for (const typed of [["free"], ["note"], ["free", "note"]])
+          for (const how of ["refresh", "reload", "both"])
+          for (const action of ["submit", "option"]) {
+            const label = typed.join("+") + " / " + how + " / " + action;
+            const it = item(); man.items = [it]; reset(); posted.length = 0;
+            const first = cardFor(it);
+            if (typed.includes("free")) type(freeOf(first), "свой");
+            if (typed.includes("note")) type(noteOf(first), "заметка");
+            const revised = {...it, rev: 2}; man.items = [revised];
+            if (how !== "refresh") { persistState(); cardCache.clear(); drafts.clear(); restoreState(); }
+            let c = cardFor(revised);                                   // редакция выросла (или страница открыта заново на ней)
+            const press = async () => {
+              if (action === "submit") { if (!freeOf(c).value) freeOf(c).value = "ответ"; submit(formOf(c)); }
+              else await send(revised, {option: 0}, c.querySelector(".state"));
+              await wait();
+            };
+            const mustWarn = action === "submit" ? typed.length > 0 : typed.includes("note");
+            await press();
+            if (mustWarn && posted.length) throw Error(label + ": устаревшее ушло с первого нажатия");
+            if (!mustWarn && posted.length !== 1) throw Error(label + ": нечего предупреждать, а не отправлено: " + posted.length);
+            if (mustWarn) { await press(); if (posted.length !== 1) throw Error(label + ": второе нажатие: " + posted.length); }
+            // поле, которое отправка не взяла, остаётся устаревшим
+            if (action === "option" && typed.includes("free")) {
+              posted.length = 0; const before = c;
+              if (cardFor(revised) !== before) c = cardFor(revised);
+              submit(formOf(c)); await wait();
+              if (posted.length) throw Error(label + ": нетронутый свой ответ стал подтверждённым");
+            }
+          }
+        ''')
+
+    def test_older_draft_format_gives_each_field_unknown_revision(self):
+        """T280f-1: в sessionStorage черновик прежней страницы (поля строками и одна общая rev, равная нынешней редакции карточки).
+        Общая rev могла быть поставлена не тому полю, поэтому каждое поле получает неизвестную редакцию: оба предупреждают."""
+        self.run_page(r'''
+          LOST_RECHECK_MS = 0; note = () => {};
+          const posted = [];
+          const reply = (b) => ({ok: true, status: 200, json: async () => b});
+          global.fetch = async (url, o) => {
+            if (url === "api/answer") { posted.push(JSON.parse(o.body)); return reply({accepted: [{id: "c1", answer: "да"}]}); }
+            return reply({answers: {}});
+          };
+          api = localApi();
+          const store = {"cards-page-state": JSON.stringify({ver: "v1", drafts: {c1: {ver: "v1", rev: 2, free: "свой", note: "заметка"}}, lost: {}})};
+          globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const it = item({rev: 2}); man.items = [it]; reset(); restoreState();
+          const c = cardFor(it);
+          if (freeOf(c).value !== "свой" || noteOf(c).value !== "заметка") throw Error("черновик не восстановлен");
+          await send(it, {option: 0}, c.querySelector(".state"));
+          if (posted.length) throw Error("примечание старого вида ушло с первого нажатия как актуальное");
+          submit(formOf(c)); await new Promise((done) => setTimeout(done, 5));
+          if (posted.length) throw Error("свой ответ старого вида ушёл с первого нажатия как актуальный");
+        ''')
+
+    def test_page_wiring(self):
+        """Запуск страницы: состояние восстанавливается до первого чтения списка, сохраняется при вводе и уходе со страницы."""
+        start = HTML.split("async function start()", 1)[1]
+        self.assertLess(start.index("restoreState();"), start.index("answers = await api.load();"))
+        self.assertIn('$("list").addEventListener("input", persistState)', HTML)
+        self.assertIn('window.addEventListener("pagehide", persistState)', HTML)
+
+
+if __name__ == "__main__":
+    unittest.main()

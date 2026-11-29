@@ -140,7 +140,7 @@ class CardStates(unittest.TestCase):
         prefix = script.split("  // ответы этой версии вопросов")[0]
         layer = "  // ответы этой версии вопросов" + script.split("  // ответы этой версии вопросов", 1)[1].split(
             "  async function cloudApi()", 1)[0]
-        reload = "  async function reloadManifest()" + html.split("  async function reloadManifest()", 1)[1].split(
+        reload = "  async function reloadManifest(" + html.split("  async function reloadManifest(", 1)[1].split(
             "\n  }\n", 1)[0] + "\n  }\n"
         stubs = r"""
           global.location = {hostname: "127.0.0.1"};

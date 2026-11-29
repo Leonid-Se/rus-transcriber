@@ -1146,7 +1146,8 @@ function watchHealth() {
 loadHealth();
 watchHealth();
 
-// Остатки после обрывов (БД-9а): блок появляется, только если они есть. Программа их не удаляет.
+// Остатки после обрывов (БД-9а): блок появляется, если они есть или поиск неполный (T267-4: нет блока — значит,
+// всё проверено и ничего не найдено). Программа их не удаляет.
 function fmtSize(bytes) {
   const units = ["Б", "КБ", "МБ", "ГБ"];
   let v = Number(bytes) || 0, i = 0;
@@ -1158,11 +1159,21 @@ async function loadLeftovers() {
   try {
     const d = await call("api/leftovers");
     box.textContent = "";
-    if (!d.count) return;
+    const skipped = d.skipped || [];
+    if (!d.count && !d.truncated && !skipped.length && !d.note) return;
     box.append(node("h3", "Остатки после обрывов"));
-    box.append(node("p", `Найдено файлов: ${d.count}, вместе ${fmtSize(d.bytes)}. Программа их не использует и ` +
-      "сама не удаляет; удалить их можете вы, когда программа закрыта. В незавершённых копиях базы — " +
-      "содержимое базы со стенограммами.", "muted"));
+    if (d.count) box.append(node("p", `Найдено файлов: ${d.count}, вместе ${fmtSize(d.bytes)}. Программа их не ` +
+      "использует и сама не удаляет; удалить их можете вы, когда программа закрыта. В незавершённых копиях " +
+      "базы — содержимое базы со стенограммами.", "muted"));
+    else box.append(node("p", "В проверенных папках остатков не найдено, но проверены не все — ниже сказано, что " +
+      "пропущено.", "muted"));
+    if (d.note) box.append(node("p", "Поиск неполный: " + d.note + ".", "warn"));
+    if (skipped.length) {
+      box.append(node("p", "Не проверены (папки нет, нет доступа или это ссылка):", "warn"));
+      const missed = node("ul");
+      skipped.forEach(item => { const li = node("li"); li.append(node("code", item.path)); missed.append(li); });
+      box.append(missed);
+    }
     const list = node("ul");
     d.items.forEach(item => {
       const li = node("li", null, item.second_name_of_database ? "warn" : "");
@@ -1171,7 +1182,7 @@ async function loadLeftovers() {
       list.append(li);
     });
     box.append(list);
-    if (d.truncated) box.append(node("p", "Просмотрены не все папки: список может быть неполным.", "muted"));
+    if (d.truncated) box.append(node("p", "Просмотрены не все папки: список может быть неполным.", "warn"));
   } catch (ex) { box.textContent = ""; box.append(node("p", "Остатки после обрывов не проверены: " + ex.message, "muted")); }
 }
 $("conflicts-refresh").onclick = () => { conflictNote(""); loadConflicts(); };

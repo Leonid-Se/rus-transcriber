@@ -82,6 +82,40 @@ class InstallationStoreTests(unittest.TestCase):
         wal = self.data / "state.sqlite3-wal"
         self.assertTrue(not wal.exists() or wal.stat().st_size == 0)
 
+    def test_check_does_not_rewrite_database_when_another_process_writes(self):
+        """T275-2: пока проверка держит читателя, другой процесс записал и закрылся. Проверка (check_only, «базу не
+        меняет») не переписывает ни основной файл, ни -wal, а подтверждённое уже в основном файле (его перенёс
+        писатель при закрытии)."""
+        import uuid
+        self.make_store()
+        self.write_config({"recording_backend": "legacy_files"})
+        real = storage.Store.current_identity
+        seen = {}
+
+        def identity_then_foreign_write(store):
+            identity = real(store)
+            writer = storage.open_store(self.db)
+            try:
+                for _ in range(3):
+                    writer.db.execute("INSERT INTO local_users VALUES (?, ?, 't', 't')", (str(uuid.uuid4()), "x" * 65536))
+            finally:
+                writer.close()                                # не последним: проверка ещё открыта
+            seen["files"] = {name: _digest(self.data / name) for name in ("state.sqlite3", "state.sqlite3-wal")}
+            return identity
+        with mock.patch.object(storage.Store, "current_identity", identity_then_foreign_write):
+            report = recordings.prepare_installation_store(check_only=True)
+        self.assertEqual((report["case"], report["ok"], report["changed"]), ("selected", True, []))
+        self.assertEqual({name: _digest(self.data / name) for name in ("state.sqlite3", "state.sqlite3-wal")},
+                         seen["files"])
+        copy = self.data.parent / "copy" / "state.sqlite3"
+        copy.parent.mkdir()
+        copy.write_bytes(self.db.read_bytes())               # копия одного основного файла
+        store = storage.open_snapshot_readonly(copy)
+        try:
+            self.assertEqual(store.db.execute("SELECT count(*) FROM local_users").fetchone()[0], 4)
+        finally:
+            store.close()
+
     def test_existing_store_not_selected_gets_selected_without_changing_it(self):
         for config in (None, {"recording_backend": "legacy_files"}, {"recording_backend": "other"},
                        {"recording_backend": 5}, {"asr_device": "CPU"}):

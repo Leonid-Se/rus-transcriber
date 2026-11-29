@@ -23,6 +23,7 @@ def workflow_list(limit=20):
 
 
 RECORDING_LIST_LIMIT = 500    # больше строк экран не показывает: говорит «показаны N из M»
+VIEW_ATTEMPTS = 3             # recording_view: столько раз читать заново, если между чтениями сохранили новое
 
 # Время последнего изменения записи: наибольшее время операций текущих ревизий текста и разбора.
 _UPDATED_AT = ("MAX(COALESCE((SELECT o.created_at FROM transcript_revisions t JOIN operations o USING(operation_id) "
@@ -167,15 +168,42 @@ def recording_view(recording_id):
     store = recordings.open_store(readonly=True)    # только чтение (query_only)
     try:
         store.current_identity()
-        if recordings.recording_head(store, recording_id) is None:
-            raise core.CoreError("Такой записи в базе нет: обновите список.")
-        header = _recording_row(store, recording_id)
-        requests = [dict(row) for row in store.db.execute(
-            "SELECT request_id, state, created_at, updated_at FROM workflow_requests WHERE recording_id=? "
-            "ORDER BY updated_at DESC, request_id", (recording_id,))]
+        # Живое чтение видит чужую запись между запросами (БД-2), а текст (Store.get_current) и привязка документа
+        # (document_binding) читаются в своих транзакциях. Поэтому сводка, запросы и номер документа читаются в одной
+        # транзакции до текста и в одной — после; ответ отдаётся, только если они не изменились, пара ревизий текста
+        # та же, что в сводке, и номер документа тот же, что у текста. Иначе между чтениями сохранили новое — читаем
+        # заново (T267-3, T275-6).
+
+        def state():
+            store.db.execute("BEGIN")
+            try:
+                if recordings.recording_head(store, recording_id) is None:
+                    raise core.CoreError("Такой записи в базе нет: обновите список.")
+                header = _recording_row(store, recording_id)
+                requests = [dict(row) for row in store.db.execute(
+                    "SELECT request_id, state, created_at, updated_at FROM workflow_requests WHERE recording_id=? "
+                    "ORDER BY updated_at DESC, request_id", (recording_id,))]
+                document = store.db.execute("SELECT max(document_revision) FROM document_outbox WHERE recording_id=?",
+                                            (recording_id,)).fetchone()[0]
+                return header, requests, document
+            finally:
+                if store.db.in_transaction:
+                    store.db.execute("ROLLBACK")
+
+        before = state()
+        for _ in range(VIEW_ATTEMPTS):
+            data = recordings.load_recording(store, recording_id)
+            data["recording_ref"] = "recording:" + recording_id
+            after = state()
+            header, requests, document = after
+            pair = (data["source_revision"], data["review_revision"])
+            if after == before and data.get("document_revision") == document and (
+                    header.get("error") or (header.get("source_revision"), header.get("review_revision")) == pair):
+                return {"recording": header, "requests": requests, "data": data}
+            before = after
+        raise core.CoreError("Запись сейчас меняется (сохраняется новая версия): обновите страницу.")
     finally:
         store.close()
-    return {"recording": header, "requests": requests, "data": core.read_recording_result(recording_id)}
 
 
 def recording_revisions(recording_id, kind):

@@ -3,7 +3,9 @@
 Ищутся только имена, которые создаёт сама программа, строго по шаблону (не по префиксу):
   * `<имя>.incomplete-<32 знака hex>` и его `-wal`/`-shm`/`-journal` — подготовленная копия базы, которую не довели
     до публикации: создание базы (`storage.initialize`), резерв (`Store.backup`), восстановление
-    (`core_conflicts.restore_from_backup`). Ищутся рядом с базой и в папке резервов `db-backups`, без вложенных папок;
+    (`core_conflicts.restore_from_backup`), автоматический резерв. Ищутся рядом с базой, в папке резервов `db-backups`
+    и в папках автоматических резервов `db-backups/auto` и `db-backups/auto/suspect` (S267-2), без других вложенных
+    папок. Промежуточные имена автоматического резерва (`.replaced-*`) не показываются: их доводит сам резерв;
   * `.rt-<32 знака hex>.tmp` — недописанный временный файл документа (`documents._write_atomic`). Ищется в
     зарегистрированных корнях документов и их вложенных папках.
 Показываются файлы старше суток (моложе могут быть в работе прямо сейчас), с размером и временем изменения; число
@@ -44,10 +46,16 @@ def _is_link(info):
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
 
 
-def _lstat(path):
+def _lstat(path, skipped=None):
+    """Сведения каталога о path или None. Файла нет — None молча (его успели убрать); другая ошибка (нет доступа и
+    подобное) записывается в skipped: поиск тогда неполный, и это показывается (T267-4)."""
     try:
         return os.lstat(path)
-    except OSError:
+    except FileNotFoundError:
+        return None
+    except OSError as ex:
+        if skipped is not None:
+            skipped.append({"path": str(path), "reason": type(ex).__name__})
         return None
 
 
@@ -77,16 +85,25 @@ class _Scan:
             self.skipped.append({"path": str(folder), "reason": type(ex).__name__})
 
     def flat(self, folder, pattern, kind):
-        info = _lstat(folder)
-        if info is None or _is_link(info) or not stat.S_ISDIR(info.st_mode):
-            return
+        """Просмотреть одну папку без вложенных. -> True, если это обычная папка (её вложенные можно смотреть).
+        Папки нет — не пропуск (папки резервов может не быть); ссылка, junction или не папка — пропуск (T275-5)."""
+        info = _lstat(folder, self.skipped)
+        if info is None:
+            return False
+        if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            self.skipped.append({"path": str(folder), "reason": "not a plain folder"})
+            return False
         for entry in self._entries(folder):
             if pattern.match(entry.name):
                 self._consider(Path(entry.path), kind)
+        return True
 
     def tree(self, root, pattern, kind):
-        info = _lstat(root)
+        before = len(self.skipped)
+        info = _lstat(root, self.skipped)
         if info is None:
+            if len(self.skipped) == before:      # корня документов нет (диск не подключён, папку перенесли)
+                self.skipped.append({"path": str(root), "reason": "not found"})
             return
         if _is_link(info) or not stat.S_ISDIR(info.st_mode):
             self.skipped.append({"path": str(root), "reason": "not a plain folder"})
@@ -95,7 +112,7 @@ class _Scan:
         while pending and not self.truncated:
             folder = pending.pop()
             for entry in self._entries(folder):
-                info = _lstat(entry.path)
+                info = _lstat(entry.path, self.skipped)
                 if info is None or _is_link(info):
                     continue
                 if stat.S_ISDIR(info.st_mode):
@@ -104,7 +121,7 @@ class _Scan:
                     self._consider(Path(entry.path), kind)
 
     def _consider(self, path, kind):
-        info = _lstat(path)
+        info = _lstat(path, self.skipped)
         if info is None or _is_link(info) or not stat.S_ISREG(info.st_mode):
             return
         item = {"path": str(path), "kind": kind, "size": info.st_size,
@@ -132,17 +149,25 @@ class _Scan:
 
 
 def find(database, roots=(), *, backups=None, now=None, min_age=MIN_AGE_SECONDS):
-    """Остатки рядом с базой database, в папке резервов (по умолчанию `<папка базы>/db-backups`) и в корнях
+    """Остатки рядом с базой database, в папке резервов (по умолчанию `<папка базы>/db-backups`) и её `auto`,
+    `auto/suspect` и в корнях
     документов roots. -> {"items", "count", "bytes", "younger", "checked", "truncated", "skipped"}."""
     database = Path(database) if database is not None else None
     now = time.time() if now is None else now
     scan = _Scan(now, min_age, database)
     checked = []
     if database is not None:
-        folders = [database.parent, Path(backups) if backups is not None else database.parent / "db-backups"]
-        for folder in folders:
+        nested = backups is None
+        backups = Path(backups) if backups is not None else database.parent / "db-backups"
+        checked.append(str(database.parent))
+        parent_plain = scan.flat(database.parent, INCOMPLETE_RE, "database_copy")
+        # вложенная папка — только если родитель обычная папка: через ссылку в родителе обход не идёт (T275-4);
+        # папка резервов по умолчанию лежит в папке базы — если та ссылка, резервы через неё не смотрятся (T275b-2)
+        folders = (backups, backups / "auto", backups / "auto" / "suspect")
+        for folder in folders if parent_plain or not nested else ():
             checked.append(str(folder))
-            scan.flat(folder, INCOMPLETE_RE, "database_copy")
+            if not scan.flat(folder, INCOMPLETE_RE, "database_copy"):
+                break
     for root in roots:
         checked.append(str(root))
         scan.tree(root, TEMP_DOCUMENT_RE, "document_temp")

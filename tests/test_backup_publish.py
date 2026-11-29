@@ -147,8 +147,9 @@ class PublishedLeftoverTests(Base):
 
 
 class SecondNameTests(Base):
-    def test_second_name_of_the_working_base_is_read_under_the_main_name(self):
-        """T264-6: просмотр «резерва», который на деле второе имя рабочей базы: видно записанное в -wal основного."""
+    def test_second_name_of_the_working_base_is_refused_without_opening(self):
+        """T264-6, T267-1: просмотр «резерва», который на деле второе имя рабочей базы, — отказ, файл не открывается
+        (решение Архитектора при слиянии №264 и №275: отказ, а не чтение под основным именем)."""
         alias = self.base / "alias.sqlite3"
         try:
             os.link(self.main, alias)
@@ -159,9 +160,14 @@ class SecondNameTests(Base):
         self.store.db.execute("INSERT INTO local_users VALUES ('00000000-0000-4000-8000-000000000099', 'в журнале', "
                               "?, ?)", (stamp, stamp))
         self.assertGreater(os.path.getsize(str(self.main) + "-wal"), 0)
-        info = core_conflicts.inspect_backup(alias)
-        self.assertIn("в журнале", [user["display_name"] for user in info["users"]])
+        with mock.patch.object(storage, "_connect", side_effect=AssertionError("файл открыт SQLite")):
+            with self.assertRaisesRegex(core.CoreError, "второе имя рабочей базы"):
+                core_conflicts.inspect_backup(alias)
         self.assertFalse(Path(str(alias) + "-wal").exists(), "у второго имени служебных файлов не появилось")
+        self.assertFalse(Path(str(alias) + "-shm").exists(), "у второго имени служебных файлов не появилось")
+        # под основным именем рабочая база читается живым чтением: видно записанное в -wal
+        info = core_conflicts.inspect_backup(self.main)
+        self.assertIn("в журнале", [user["display_name"] for user in info["users"]])
 
 
 class RemovableTests(Base):

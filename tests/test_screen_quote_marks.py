@@ -298,8 +298,8 @@ class AgentReportTests(unittest.TestCase):
                 result = core.save_selected_conspect(snapshot, text, selection)
         self.assertEqual(len(result["overlap_unchecked"]), 1)
 
-    def test_t263_5_partial_selection_keeps_the_unlinked_quote_and_says_so(self):
-        # две одинаковые цитаты, человек выбрал место только для первой: вторая остаётся в «» и не проверена
+    def test_t263_5_partial_selection_marks_the_unlinked_quote_in_the_file(self):
+        # две одинаковые цитаты, человек выбрал место только для первой: вторая без «» с пометкой (O263-4)
         text = "Итог: Спикер 1: «йота каппа лямбда мю» и ещё Спикер 1: «йота каппа лямбда мю»."
         data = overlap.agent_data()
         selection = {"1": {"recording_id": "rec", "source_revision": 1, "word_ids": overlap.IN_SPAN}}
@@ -312,9 +312,11 @@ class AgentReportTests(unittest.TestCase):
             md = Path(result["conspect_md"]).read_text(encoding="utf-8")
         self.assertEqual((result["linked"], len(result["unlinked"]), len(result["candidates"])), (1, 1, 2))
         self.assertEqual(len(result["overlap_unchecked"]), 1)       # про связанную; несвязанная названа в `unlinked`
-        self.assertIn(f"йота каппа лямбда мю ({MARK}, 00:00:06) и ещё Спикер 1: «йота каппа лямбда мю».", md)
-        summary = quotes.check(md, data)["summary"]                 # оставшаяся в «» цитата не считается проверенной
-        self.assertEqual((summary["verbatim"], summary["in_doubt"]), (0, 1))
+        self.assertIn(f"йота каппа лямбда мю ({MARK}, 00:00:06) и ещё Спикер 1: йота каппа лямбда мю "
+                      f"({conspect.UNLINKED_UNCHECKED}).", md)
+        self.assertNotIn("«", md)
+        summary = quotes.check(md, data)["summary"]                 # проверенной в «» не осталось ни одной
+        self.assertEqual((summary["verbatim"], summary["in_doubt"]), (0, 0))
 
     def test_t263_6_zero_in_doubt_does_not_mean_nothing_was_unquoted(self):
         with tempfile.TemporaryDirectory() as directory:

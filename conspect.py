@@ -401,6 +401,8 @@ def _legacy_span(data, t1, t2):
 # Метка говорящего, написанная вплотную перед цитатой («Участник 2: «…»»): часть цитаты, не текста раздела.
 _LABEL_BEFORE = re.compile(r"(Участник\s+\d+|Говорящий не определён)\s*[:—–-]\s*$")
 UNLINKED_MARKS = {"none": "не найдено в стенограмме", "several": "в разделе несколько таких мест"}
+# Пометка несвязанной цитаты конспекта агента и свёртки без quote_policy (O263-4): в файле и на экране одна
+UNLINKED_UNCHECKED = "не сверено со стенограммой"
 
 
 def link(conspect_md, data, min_score=0.75, selections=None, *, within=None, unlinked="reject", labels=False):
@@ -813,13 +815,34 @@ def render(obj, data, update_last=True, _parts=None):
             q["last"], q["last_speaker"] = cur, cur_spk
         if policy:
             return one_by_one(key, q, body, cur_spk, ids)
-        if ids and workflow.overlap_blockers(data, ids):
-            # слова цитаты в отрезке наложения без места (Н28-1, Р255-1): не «дословно и сверено»
-            rep.setdefault("overlap_unchecked", []).append(key)
-            found = [starts[wid] for wid in ids if wid in starts]
-            when = f", {_clock(min(found))}" if found else ""
-            return (f"{spk}: " if spk else "") + f"{body} (по распознаванию, не проверено{when})"
+        # Конспект агента и свёртка без quote_policy: те же помехи, что у свёртки «по одной» — нерешённые и
+        # непрослушанные места разбора и отрезки наложений без места (Н28-1, Р255-1, O263-1). Цитата старого вида
+        # без ID слов по местам не проверяется, как раньше.
+        blockers = blockers_of(q, ids) if ids else []
+        if blockers:
+            return (f"{spk}: " if spk else "") + f"{body} {doubt_mark(key, blockers, ids)}"
         return (f"{spk}: " if spk else "") + f"«{body}»"
+
+    def blockers_of(q, ids):
+        """Места разбора и отрезки наложений, из-за которых цитата не держится в кавычках (workflow.quote_blockers).
+        Места — по сохранённым и напечатанным ID (место могло сослаться на корневой ID, которого в стенограмме уже
+        нет, С255-2); отрезки наложений — только по напечатанным словам (О255-2)."""
+        stored = [wid for part in q["parts"] for wid in part.get("word_ids", [])]
+        return workflow.quote_blockers(data, list(dict.fromkeys(stored + ids)), overlap_ids=ids)
+
+    def doubt_mark(key, blockers, ids):
+        """Пометка цитаты без кавычек «(по распознаванию, не проверено|не прослушано, ЧЧ:ММ:СС)»; в отчёт —
+        overlap_unchecked (сняты из-за наложения) и review_unchecked (из-за мест разбора)."""
+        overlap = [b for b in blockers if str(b["id"]).startswith("overlap_skipped")]
+        if overlap:
+            rep.setdefault("overlap_unchecked", []).append(key)      # сигнал для conspect_render и conspect_link
+        if len(overlap) < len(blockers):
+            rep.setdefault("review_unchecked", []).append(key)
+        unheard = all(blocker["reason"] == "unheard" for blocker in blockers)
+        stats["unheard"] += unheard
+        found = [starts[wid] for wid in ids if wid in starts]
+        when = f", {_clock(min(found))}" if found else ""
+        return f"(по распознаванию, {'не прослушано' if unheard else 'не проверено'}{when})"
 
     def one_by_one(key, q, body, speaker, ids):
         """Цитата свёртки нового вида: автор от программы; кавычки — если места разбора её не задевают.
@@ -828,23 +851,25 @@ def render(obj, data, update_last=True, _parts=None):
         written = q.get("written_label")
         if written and written != author:
             rep["author_corrected"].append({"id": key, "written": written, "now": author})
-        # места разбора — по сохранённым и напечатанным ID (место могло сослаться на корневой ID, которого в
-        # стенограмме уже нет, С255-2); отрезки наложений — только по напечатанным словам (О255-2)
-        stored = [wid for part in q["parts"] for wid in part.get("word_ids", [])]
-        blockers = workflow.quote_blockers(data, list(dict.fromkeys(stored + ids)), overlap_ids=ids)
+        blockers = blockers_of(q, ids)
         if not blockers:
             stats["quoted"] += 1
             return f"{author}: «{body}»"
         stats["marked"] += 1
-        if any(str(blocker["id"]).startswith("overlap_skipped") for blocker in blockers):
-            rep.setdefault("overlap_unchecked", []).append(key)      # как у конспекта агента: сигнал для conspect_render
-        unheard = all(blocker["reason"] == "unheard" for blocker in blockers)
-        stats["unheard"] += unheard
-        found = [starts[wid] for wid in ids if wid in starts]
-        when = f", {_clock(min(found))}" if found else ""
-        return f"{author}: {body} (по распознаванию, {'не прослушано' if unheard else 'не проверено'}{when})"
+        return f"{author}: {body} {doubt_mark(key, blockers, ids)}"
 
-    body_md = SLOT.sub(sub, _strip_info(obj["template"]))         # один проход: вставленный текст не раскрывается повторно
+    def unchecked(m):
+        """Несвязанная «цитата» конспекта без quote_policy (O263-4): link оставил её в тексте как написана —
+        печатается без кавычек с пометкой; имя перед ней остаётся как написано."""
+        rep["unlinked_unchecked"] = rep.get("unlinked_unchecked", 0) + 1
+        return m.group(0)[:m.start(2) - 1 - m.start()] + f"{m.group(2)} ({UNLINKED_UNCHECKED})"
+
+    template = _strip_info(obj["template"])
+    if not policy:
+        # «цитаты», оставшиеся в шаблоне, link не связал (тот же образец quotes.QUOTE, по которому он их искал);
+        # работает и для сохранённых раньше конспектов — при следующей сборке, без переноса данных
+        template = Q.QUOTE.sub(unchecked, template)
+    body_md = SLOT.sub(sub, template)         # один проход: вставленный текст не раскрывается повторно
     header = _labels_header(obj, data, rep["analysis_needs_review"])
     # Свёртка версии 1 (без меток): workflow.py пишет «# Конспект / Создан моделью…» только в первый файл, в шаблон
     # оно не попадает. Если шаблон начинается со строки программы (текст принят из готового файла), она пересчитывается;
@@ -935,7 +960,7 @@ def _save_linked_locked(json_path, name, conspect_md):
             "analysis_needs_review": rrep["analysis_needs_review"],
             "assembly_revision": rrep["assembly_revision"], "analysis_revision": rrep["analysis_revision"],
             "external_publication": rrep["external_publication"],
-            **({"overlap_unchecked": rrep["overlap_unchecked"]} if "overlap_unchecked" in rrep else {}),
+            **{k: rrep[k] for k in ("overlap_unchecked", "review_unchecked", "unlinked_unchecked") if k in rrep},
             "check": check}
 
 

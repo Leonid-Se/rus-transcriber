@@ -700,7 +700,7 @@ def _build_write(json_path, data, sqlite_mode, pd, clips_dir, out, skipped, vers
     return rep
 
 
-def upsert_cards(json_path, cards, *, why, actor="system", only_if=None):
+def upsert_cards(json_path, cards, *, why, actor="system", only_if=None, reverted=()):
     """Заменить или дописать карточки в собранном пакете, не меняя version и не трогая ответы других карточек.
     cards — вопросы в виде build. Новая карточка дописывается в конец (rev 1). Заменённая получает rev + 1;
     прежняя редакция с её ответом уходит в history карточки, снимок отмены и отметка применения прежнего
@@ -708,12 +708,13 @@ def upsert_cards(json_path, cards, *, why, actor="system", only_if=None):
     пишет. Клип — <id>.r<rev>.mp3, прежние не затираются; нет аудио или клип не нарезался — карточка без звука.
     Одна запись состояния на вызов; pack_rev + 1, если что-то изменилось.
     only_if(store, id) — условие замены, проверяемое под замком ответов; не выполнено — id в not_due.
+    reverted — id карточек, чей внесённый ответ уже снят (ремонт привязки S24): в истории он «не применён».
     -> {"version", "pack_rev", "written", "added", "replaced", "unchanged", "skipped", "not_due"?,
         "answers_not_carried"?}"""
     import recordings
     with recordings.operation_for_document(json_path, actor):
         with _answers_lock(json_path):
-            return _upsert_cards_locked(json_path, cards, why, only_if)
+            return _upsert_cards_locked(json_path, cards, why, only_if, frozenset(reverted))
 
 
 def _pack_clips_dir(man, sqlite_mode):
@@ -743,24 +744,31 @@ def _history_row(old, answer, applied, conflicts, why):
     return row
 
 
-def _history_rows(old, answer, applied_sig, conflicts, why):
+def _history_rows(old, answer, applied_sig, conflicts, why, reverted=False):
     """Строки истории заменяемой редакции. Если поверх применённого ответа ждёт другой (pending_new, отмена,
     отрицание), применённый и ждущий — разные строки (К-15): ждущий не выдаётся за применённый, а применённый
     не теряется. Применённый ответ берётся из копии applied_answer; без копии (пакеты до неё) — только ждущий,
-    с отметкой applied_sig_only: текст применённого ответа неизвестен. -> (строки, ждущий ответ не перенесён)"""
+    с отметкой applied_sig_only: текст применённого ответа неизвестен. reverted — внесённый ответ уже снят
+    (ремонт привязки S24, T270-2): его строка — «не применён» с отметкой reverted.
+    -> (строки, ждущий ответ не перенесён)"""
     if not (applied_sig and answer and answer_is_current(answer, old) and _sig(answer) != applied_sig):
-        return [_history_row(old, answer, applied_sig is not None, conflicts, why)], False
+        row = _history_row(old, answer, applied_sig is not None and not reverted, conflicts, why)
+        if reverted and applied_sig is not None and "answer" in row:
+            row["reverted"] = True
+        return [row], False
     kept = answer.get("applied_answer")
     rows = []
     if kept and _sig(kept) == applied_sig:
-        rows.append(_history_row(old, kept, True, [], why))
+        rows.append(_history_row(old, kept, not reverted, [], why))
+        if reverted:
+            rows[-1]["reverted"] = True
     waiting = _history_row(old, answer, False, conflicts, why)
     if not rows:
         waiting["applied_sig_only"] = True
     return rows + [waiting], True
 
 
-def _put_card(store, items, index, old, new, applied, why, rep):
+def _put_card(store, items, index, old, new, applied, why, rep, reverted=False):
     """Записать карточку new в список items (общее для upsert_cards и append_cards). Новая — в конец; заменённая
     (old) уходит в history с её ответом, ответ, отметка применения и снимок отмены прежней редакции снимаются."""
     aid = new["id"]
@@ -771,7 +779,7 @@ def _put_card(store, items, index, old, new, applied, why, rep):
         return
     answers = store.setdefault("answers", {})
     conflicts = [c for c in store.get("conflicts") or [] if c.get("id") == aid]
-    rows, not_carried = _history_rows(old, answers.get(aid), applied.get(aid), conflicts, why)
+    rows, not_carried = _history_rows(old, answers.get(aid), applied.get(aid), conflicts, why, reverted)
     new["history"] = list(old.get("history") or []) + rows
     if not_carried:
         rep.setdefault("answers_not_carried", []).append({"id": aid, "rev": card_rev(old)})
@@ -1168,7 +1176,7 @@ def _undo_moves(moved):
             final.replace(tmp)
 
 
-def _upsert_cards_locked(json_path, cards, why, only_if=None):
+def _upsert_cards_locked(json_path, cards, why, only_if=None, reverted=frozenset()):
     import transcript as T
     man = manifest(json_path)
     if not man:
@@ -1219,7 +1227,7 @@ def _upsert_cards_locked(json_path, cards, why, only_if=None):
         folder = pd / clips_rel
         folder.mkdir(parents=True, exist_ok=True)
         _attach_clip(new, times, src, _free_clip_name(folder, aid, new["rev"]), pd, strict=False)
-        _put_card(store, items, index, old, new, applied, why, rep)
+        _put_card(store, items, index, old, new, applied, why, rep, aid in reverted)
     pack_rev = man.get("pack_rev", 0)
     if not rep["added"] and not rep["replaced"]:
         return {"version": man["version"], "pack_rev": pack_rev, "written": False, **rep}

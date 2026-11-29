@@ -8,9 +8,11 @@ import atexit
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -40,6 +42,29 @@ TABLE_N8 = {8: "1 2 3 4 5 6 7 8", 9: "1 3 4 5 6 7 8 9", 10: "1 3 5 6 7 8 9 10", 
 def local(day, hour, minute=0, second=0):
     """Местное время TZ -> datetime с поясом."""
     return datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=TZ)
+
+
+class SnapshotTimeoutTests(unittest.TestCase):
+    def test_locked_source_times_out_and_removes_only_staged_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.sqlite3"
+            staged = Path(tmp) / "staged.sqlite3"
+            with closing(sqlite3.connect(source)) as writer, closing(sqlite3.connect(source, timeout=0.05)) as reader:
+                writer.execute("CREATE TABLE sample (value INTEGER)")
+                writer.execute("INSERT INTO sample VALUES (17)")
+                writer.commit()
+                reader.row_factory = sqlite3.Row
+                store = storage.Store(reader)
+                writer.execute("BEGIN EXCLUSIVE")
+                try:
+                    with self.assertRaisesRegex(storage.Conflict, "deadline exceeded"):
+                        store.snapshot_into(staged, timeout=0.1)
+                    self.assertFalse(staged.exists())
+                finally:
+                    writer.rollback()
+                store.snapshot_into(staged, timeout=2)
+                with closing(sqlite3.connect(staged)) as snapshot:
+                    self.assertEqual(snapshot.execute("SELECT value FROM sample").fetchone(), (17,))
 
 
 class WorkdayTests(unittest.TestCase):

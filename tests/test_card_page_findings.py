@@ -170,13 +170,15 @@ def page(body, host="127.0.0.1"):
     html = (PROJECT / "cards.html").read_text(encoding="utf-8")
     script = html.split("<script>", 1)[1]
     head = script.split("  // ответы этой версии вопросов")[0]
+    # сообщения «неизвестно» (К29-3): send вызывает lostDrop, lostAdd, lostText и др.; блок идёт до cloudApi
+    lost = "  const LOST = " + script.split("  const LOST = ", 1)[1].split("  async function cloudApi()")[0]
     send = "  async function send(" + script.split("  async function send(", 1)[1].split("  // Отказ «вопрос обновлён»")[0]
     voice = "  function speak(it)" + script.split("  function speak(it)", 1)[1].split("  // примечание человека")[0]
     stubs = (f'global.location={{hostname:"{host}"}};\n'
              'const spoken=[]; global.speechSynthesis={cancel(){}, getVoices(){return []}, speak(u){spoken.push(u.text)}};\n'
              'global.window={speechSynthesis:global.speechSynthesis}; global.SpeechSynthesisUtterance=function(t){this.text=t};\n')
     wrapped = ("(async () => {\n" + body + "\n})().catch(e => { console.error(e && e.message || e); process.exit(1); });\n")
-    return subprocess.run([shutil.which("node")], input=stubs + head + send + voice + wrapped + "})();\n",
+    return subprocess.run([shutil.which("node")], input=stubs + head + lost + send + voice + wrapped + "})();\n",
                           capture_output=True, text=True, encoding="utf-8")
 
 

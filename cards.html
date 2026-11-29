@@ -479,17 +479,18 @@ audio{width:100%;height:36px}
   const $ = (id) => document.getElementById(id);
 
   // ---------- прослойка: localhost (ноутбук) или база страницы (облако) ----------
+  let loadSeq = 0;
   function localApi() {
     return {
       voiceMode: "record",
-      async load() { const r = await fetch("api/answers"); if (!r.ok) throw new Error(r.status); const s = await r.json();
+      async load() { const seq = ++loadSeq; const r = await fetch("api/answers"); if (!r.ok) throw new Error(r.status); const s = await r.json();
+        if (seq !== loadSeq) return answers;       // T277b-3: позже начато более новое чтение — оно и покажет состояние
         // карточки заменены или дописаны (pack_rev) или пакет пересобран (version): перечитать manifest.json
         if (s.pack_version !== undefined && (s.pack_version !== man.version || (s.pack_rev || 0) !== (man.pack_rev || 0))) await reloadManifest();
-        man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; live = pick(Object.values(s.answers || {})); return merge(); },
+        man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; live = pick(Object.values(s.answers || {}));
+        const merged = merge(); resolveLost(merged); return merged; },
       async answer(a) {
-        const r = await fetch("api/answer", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(a)});
-        const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status);
-        return reloadAfter(this, j);
+        return reloadAfter(this, await post("api/answer", a));
       },
       async event(e) {
         const r = await fetch("api/event", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(e)});
@@ -504,9 +505,7 @@ audio{width:100%;height:36px}
         return j;
       },
       async apply() {
-        const r = await fetch("api/apply", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({version: man.version})});
-        const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status);
-        return reloadAfter(this, j);
+        return reloadAfter(this, await post("api/apply", {version: man.version}));
       },
       async plan() {
         const r = await fetch("api/plan", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({version: man.version})});
@@ -525,6 +524,101 @@ audio{width:100%;height:36px}
     return j;
   }
   const RELOAD_FAILED = "Сохранено, но список ответов не обновился — обновите страницу";
+  // К29-3: сервер записывает до ответа, поэтому обрыв связи после записи оставляет результат неизвестным:
+  // это не «Не сохранилось». T277-2: ошибка сервера тоже не всегда отказ — исключение могло случиться после записи.
+  // Отказом считается только ответ с текстом, который сервер дал сам (без признака unknown и не 5xx).
+  const LOST = "Связь с программой оборвалась";
+  const FAILED = "Программа ответила ошибкой";
+  const lostError = (head) => Object.assign(new Error(head), {lost: true});
+  async function post(url, body) {
+    let r, j;
+    try { r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}); }
+    catch (e) { throw lostError(LOST); }
+    try { j = await r.json(); } catch (e) { throw lostError(r.ok ? LOST : FAILED); }
+    if (r.ok) return j;
+    // T277b-2: часть записана (сервер называет такие случаи сам) — не отказ и не «неизвестно»
+    if (typeof j.error === "string" && j.error && j.partial && r.status < 500) throw Object.assign(new Error(j.error), {partial: true});
+    if (typeof j.error === "string" && j.error && !j.unknown && r.status < 500) throw new Error(j.error);
+    throw lostError(FAILED);
+  }
+  // applied: true — «Применить», false — сохранение ответа; fresh — список ответов с сервера перечитан;
+  // head — «Связь с программой оборвалась» или «Программа ответила ошибкой». T277-4: «ответьте ещё раз» не советуем:
+  // перечитывание могло опередить запись, поэтому список перечитывается снова, пока исход не выяснится (recheckLater)
+  function lostText(applied, fresh, head) {
+    const what = applied ? "применились ли ответы" : "сохранился ли ответ";
+    const look = applied ? " состояние карточек" : ", что показано на карточке";
+    return `${head || LOST} — неизвестно, ${what}. ` + (fresh ? `Список ответов обновлён и ещё несколько секунд будет обновляться сам: посмотрите${look}.`
+      : `Обновите страницу и посмотрите${look}.`);
+  }
+  // T277b-2: записано частично («Записано в базу, но файлы не обновлены», «Ответы сохранены, но конспекты не обновлены») —
+  // текст сервера как есть, без «Не удалось применить»
+  function partialText(message, fresh) {
+    return `${String(message).replace(/[.\s]+$/, "")}. ` + (fresh ? "Список ответов обновлён: посмотрите состояние карточек."
+      : "Обновите страницу и посмотрите состояние карточек.");
+  }
+  // T277-1, T277b-1: «неизвестно» по каждой карточке — вверху страницы (карточка может уйти из «без ответа»). Предупреждение
+  // карточки снимает только её собственный исход: удачный ответ на неё или перечитанное состояние, которое подтверждает
+  // отправленное. Чужой ответ, «Применить» и ответ с отказом (rejected, stored:false) его не снимают.
+  const lostRecords = new Map();       // id карточки → {text, head, base: прежняя метка ответа, sent: отправленное, fresh}
+  let lostBanner = "";
+  function lostSync() {
+    const text = [...lostRecords].map(([id, r]) => `Карточка ${id}: ${r.text}`).join("\n");
+    const n = $("mode-note");
+    if (text) { if (n && n.style) n.style.whiteSpace = "pre-line"; note(text, "warn"); }
+    else if (lostBanner && n && n.textContent === lostBanner) note("");
+    lostBanner = text;
+  }
+  function lostAdd(it, record) { lostRecords.set(it.id, record); lostSync(); }
+  function lostDrop(id) { if (lostRecords.delete(id)) lostSync(); }
+  // подтверждает ли перечитанный ответ то, что отправляли: только точные совпадения, иначе остаётся «неизвестно»
+  function confirms(sent, got) {
+    if (!sent || !got) return false;
+    if (sent.option != null) return got.kind === "option" && got.option === sent.option;
+    if (sent.kind) return got.kind === sent.kind;
+    return got.kind === "free" && got.text === sent.text;
+  }
+  function resolveLost(list) {
+    for (const [id, r] of [...lostRecords]) {
+      const got = (list || {})[id];
+      if (got && (!r.base || got.ts !== r.base.ts) && confirms(r.sent, got)) {
+        lostRecords.delete(id); lostSync();
+        flash(id, "Ответ записан: список ответов с сервера его показывает");
+      }
+    }
+  }
+  // Повторные чтения (слово владельца 29.11: «1 с или короче»; скорость человека непредсказуема): первое чтение могло опередить
+  // запись, поэтому список перечитывается каждую LOST_RECHECK_MS, пока исход всех карточек не выяснится, не больше
+  // LOST_RECHECKS раз. Не вышло — тексты становятся «Обновите страницу…» (T277b-4), не молча. Перерисовка по таймеру
+  // не трогает DOM, если карточки те же (render), и не стирает набранное (cardFor).
+  let LOST_RECHECK_MS = 1000, LOST_RECHECKS = 5, recheckLeft = 0, recheckRunning = false;
+  let applyLost = null;                // {box, text, head}: сообщение «неизвестно» у «Применить»
+  function refreshLost(fresh) {
+    for (const [id, r] of lostRecords) {
+      const text = lostText(false, fresh, r.head);
+      if (r.text !== text) { r.text = text; flash(id, text); }
+    }
+    if (lostRecords.size) lostSync();
+    if (applyLost) {
+      const text = lostText(true, fresh, applyLost.head);
+      if (applyLost.box.textContent === applyLost.text) applyLost.box.textContent = text;
+      applyLost.text = text;
+    }
+  }
+  function recheckLater() {
+    recheckLeft = LOST_RECHECKS;
+    if (recheckRunning) return;
+    recheckRunning = true;
+    const tick = () => setTimeout(async () => {
+      let ok = true;
+      try { answers = await api.load(); render(); } catch (_) { ok = false; }
+      if (ok) refreshLost(true);
+      recheckLeft--;
+      if (!lostRecords.size && !applyLost) { recheckRunning = false; return; }       // исход всех карточек известен
+      if (recheckLeft > 0) { tick(); return; }
+      recheckRunning = false; refreshLost(false); applyLost = null;
+    }, LOST_RECHECK_MS);
+    tick();
+  }
   async function cloudApi() {
     const db = await claude.use("db");
     const assets = await claude.use("assets");
@@ -648,16 +742,20 @@ audio{width:100%;height:36px}
   async function send(it, a, stateEl) {
     stateEl.textContent = "Сохраняю…";
     editing.delete(it.id);
+    const base = answers[it.id] ? {ts: answers[it.id].ts} : null;       // метка ответа до запроса: по ней видно, что записалось
     try {
       // К-2: «Пропустить» примечание не отправляет — оно сохраняется с вариантом, своим ответом или «Оставить человеку»
       const typed = humanNote(it, stateEl), skip = a.kind === "skip", note = skip ? "" : typed;
       const r = await api.answer({id: it.id, version: man.version, rev: revOf(it), ...a, ...(note ? {human_note: note} : {})});
       const acc = (r.accepted || [])[0];
       const rejected = r.rejected && r.rejected.length;
+      if (acc && acc.stored !== false && !rejected) lostDrop(it.id);      // T277b-1: только удачный ответ на ЭТУ карточку
       render();
       // К-17: свой текст остаётся в поле; вариант или кнопку нужно выбрать заново
       // T257-4: отказ сервера важнее сбоя перечитывания — ответ не сохранён, «Сохранено» писать нельзя
       if (rejected && r.reloadFailed) flash(it.id, "Не принято: " + r.rejected[0].why + ". Список ответов не обновился — обновите страницу");
+      // К29-2: сервер сообщил, что ответ не записан, — «Сохранено» писать нельзя и при сбое перечитывания
+      else if (r.reloadFailed && acc && acc.stored === false) flash(it.id, "Не записано: " + (acc.note || "ответ не сохранён") + ". Список ответов не обновился — обновите страницу");
       else if (r.reloadFailed) flash(it.id, RELOAD_FAILED);
       else if (rejected && r.rejected[0].why === STALE) flash(it.id, a.text ? STALE_TEXT : STALE_CHOICE_TEXT);
       else if (rejected) flash(it.id, "Не принято: " + r.rejected[0].why);
@@ -667,6 +765,22 @@ audio{width:100%;height:36px}
       else if (a.kind === "revert") flash(it.id, "Отмена подготовлена: нажмите «Применить сохранённые ответы»");
       else flash(it.id, acc && acc.answer ? "Сохранено (ещё не применено): " + acc.answer : "Ответ записан");
     } catch (e) {
+      if (e.lost) {          // К29-3: ответ мог быть записан — взять список с сервера и сказать, что результат неизвестен
+        let fresh = true;
+        try { answers = await api.load(); render(); } catch (_) { fresh = false; }
+        const text = lostText(false, fresh, e.message);
+        lostAdd(it, {text, head: e.message, base, sent: a, fresh});
+        resolveLost(answers);            // перечитанный список мог уже показать наш ответ
+        if (lostRecords.has(it.id)) flash(it.id, text);
+        recheckLater();
+        return;
+      }
+      if (e.partial) {       // T277b-2: записано частично — не «Не сохранилось»
+        let fresh = true;
+        try { answers = await api.load(); render(); } catch (_) { fresh = false; }
+        flash(it.id, partialText(e.message, fresh));
+        return;
+      }
       // Н-А2: карточку могли перерисовать — сообщение в её нынешний элемент состояния, а не в снятый с экрана
       const why = "Не сохранилось: " + e.message;
       if (stateEl.isConnected) stateEl.textContent = why; else flash(it.id, why);
@@ -935,7 +1049,7 @@ audio{width:100%;height:36px}
     c.append(free);
     if (it.seen_fp) {
       const noteRow = document.createElement("div"); noteRow.className = "free";
-      const note = document.createElement("input"); note.className = "human-note";
+      const note = document.createElement("input"); note.className = "human-note"; note.id = `note-${it.id}`;
       note.placeholder = "Примечание (необязательно): записывается в историю места, когда ответ применён; в стенограмму не попадает";
       noteRow.append(note); c.append(noteRow);
     }
@@ -951,9 +1065,16 @@ audio{width:100%;height:36px}
     $("apply").textContent = applyLabel();
     $("meter").style.width = `${man.items.length ? 100 * done / man.items.length : 0}%`;
     const show = man.items.filter(it => showAll || needsAnswer(it));
-    const active = document.activeElement && document.activeElement.id;
-    list.replaceChildren(...(show.length ? show.map(cardFor) : [Object.assign(document.createElement("div"),
-      {className: "empty", textContent: emptyText()})]));
+    // фокус и позицию курсора возвращаем самому элементу (у поля примечания id нет, а замена узлов снимает фокус),
+    // а если карточка пересобрана — элементу с тем же id
+    const act = document.activeElement, active = act && act.id;
+    const caret = act && typeof act.selectionStart === "number" ? [act.selectionStart, act.selectionEnd] : null;
+    const next = show.length ? show.map(cardFor) : [Object.assign(document.createElement("div"),
+      {className: "empty", textContent: emptyText()})];
+    // те же карточки в том же порядке (перерисовка по таймеру после «неизвестно») — DOM не трогаем: фокус, курсор
+    // и набираемый текст остаются как есть
+    const cur = Array.from(list.children || []);
+    if (!(show.length && cur.length === next.length && next.every((el, i) => el === cur[i]))) list.replaceChildren(...next);
     if (cardObserver) list.querySelectorAll(".card").forEach(c => cardObserver.observe(c));
     else list.querySelectorAll(".card").forEach(c => {
       const id = c.dataset.id, key = `${id}#${c.dataset.rev}`;
@@ -963,7 +1084,11 @@ audio{width:100%;height:36px}
         if (it) sendInteraction(it, "card_rendered");
       }
     });
-    if (active && $(active)) $(active).focus();
+    const back = act && list.contains(act) ? act : (active && $(active));
+    if (back && document.activeElement !== back) {
+      back.focus();
+      if (caret && back.setSelectionRange) { try { back.setSelectionRange(caret[0], caret[1]); } catch (_) {} }
+    }
     schedulePlan();
   }
 
@@ -1018,7 +1143,9 @@ audio{width:100%;height:36px}
     el.append(tc, what, acts);
     const line = (cls, text) => { const x = document.createElement("span"); x.className = cls; x.textContent = text; el.append(x); return x; };
     if (row.context) {
-      const c = line("ctx", "в тексте будет: …" + (row.context.before ? row.context.before + " " : ""));
+      // К29-1: соседние слова — из текста до «Применить»; если их меняет другая карточка списка, строка так и говорит
+      const near = (row.near || []).length ? ` (соседние слова показаны до применения ${row.near.length > 1 ? "карточек" : "карточки"} ${row.near.join(", ")})` : "";
+      const c = line("ctx", "в тексте будет" + near + ": …" + (row.context.before ? row.context.before + " " : ""));
       const m = document.createElement("mark"); m.textContent = row.context.center || "∅"; c.append(m, (row.context.after ? " " + row.context.after : "") + "…");
     }
     (row.warnings || []).forEach(w => line("warn", "⚠ " + w));
@@ -1077,12 +1204,23 @@ audio{width:100%;height:36px}
     const planned = typeof refreshPlanNow === "function" ? await refreshPlanNow() : true;
     if (!confirm((planned ? "Применить" : "Не удалось посчитать, что изменится: списка перед «Применить» нет. Всё равно применить") +
                  " сохранённые ответы к стенограмме? Ответ, который внести не получится, останется на карточке с причиной и следующим шагом; если слова места изменились, карточка может обновиться — тогда ответ останется в её истории, ответьте на неё заново.")) return;
-    const box = $("apply-report"); box.hidden = false; box.textContent = "Применяю…"; $("apply").disabled = true;
+    const box = $("apply-report"); box.hidden = false; box.textContent = "Применяю…"; $("apply").disabled = true; applyLost = null;
     try { const rep = await api.apply(); const lines = reportLines(rep, man.items);
       box.style.whiteSpace = "pre-line";
       box.textContent = (lines.length ? lines.join("\n") : "Применять нечего: новых ответов нет. Карточки, где нужно ваше действие, — в списке «без ответа».") +
         (rep.reloadFailed ? "\nПрименено, но список ответов не обновился — обновите страницу." : ""); showAll = true; render(); }
-    catch (e) { box.textContent = "Не удалось применить: " + e.message; }
+    catch (e) {
+      if (e.lost) {          // К29-3: ответы могли быть применены — перечитать и сказать, что результат неизвестен
+        let fresh = true;
+        try { answers = await api.load(); render(); } catch (_) { fresh = false; }
+        const text = lostText(true, fresh, e.message); box.textContent = text;
+        applyLost = {box, text, head: e.message}; recheckLater();
+      } else if (e.partial) {          // T277b-2: записано частично — не «Не удалось применить»
+        let fresh = true;
+        try { answers = await api.load(); render(); } catch (_) { fresh = false; }
+        box.textContent = partialText(e.message, fresh);
+      } else box.textContent = "Не удалось применить: " + e.message;
+    }
     finally { $("apply").disabled = false; }
   };
 

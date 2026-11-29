@@ -31,6 +31,71 @@ class CardStates(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
+    def test_render_keeps_focus_and_caret_in_note_field(self):
+        """К29/№277: перерисовки по таймеру (повторные чтения списка после «неизвестно», раз в секунду) не сбивают фокус и
+        курсор в поле, где человек печатает. Те же карточки — DOM не трогается вовсе; порядок изменился или карточка
+        пересобрана — фокус и позиция курсора возвращаются самому элементу или элементу с тем же id (у примечания — note-<id>).
+        Замена узлов в заглушке снимает фокус, как в браузере."""
+        html = (Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
+        render = "  function render() {\n" + html.split("  function render() {\n", 1)[1].split("\n  }\n", 1)[0] + "\n  }\n"
+        self.assertIn("note.id = `note-${it.id}`", html)      # пересобранная карточка находит поле по id
+        script = r'''
+          const body = {tagName: "BODY"};
+          global.document = {activeElement: body, createElement: () => ({})};
+          const node = (extra) => Object.assign({children: [],
+            contains(n) { return this === n || this.children.some(c => c.contains ? c.contains(n) : c === n); }}, extra);
+          const field = (id) => node({id, tagName: "INPUT", value: "абвгд", selectionStart: 2, selectionEnd: 2,
+            focus() { document.activeElement = this; },
+            setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }});
+          const make = (id) => { const n = field(id), c = node({children: [n]}); c.note = n; return c; };
+          let replaced = 0;
+          const list = node({
+            replaceChildren(...nodes) {
+              replaced++;
+              if (this.contains(document.activeElement) && document.activeElement !== this) document.activeElement = body;
+              this.children = nodes;
+            },
+            querySelectorAll: () => ({forEach() {}})});
+          const els = {list, count: {}, apply: {}, meter: {style: {}}};
+          const $ = (id) => els[id] || list.children.map((c) => c.note).find((n) => n && n.id === id) || null;
+          const man = {items: [{id: "c1"}, {id: "c2"}]};
+          const showAll = true, cardObserver = null, visibleThisSession = new Set();
+          const needsAnswer = () => true, applyLabel = () => "", emptyText = () => "", sendInteraction = () => {}, schedulePlan = () => {};
+          const cards = {c1: make(""), c2: make("")};             // поля примечания без id, как до правки
+          let order = ["c1", "c2"];
+          const cardFor = (it) => cards[it.id];
+          man.items = [{id: "c1"}, {id: "c2"}];
+          ''' + render + r'''
+          const show = () => { man.items = order.map((id) => ({id})); };
+          show(); list.children = order.map((id) => cards[id]);
+          cards.c1.note.focus(); cards.c1.note.setSelectionRange(2, 2);
+          // 1. человек печатает, а страница каждую секунду перерисовывается: DOM не трогается, фокус и курсор на месте
+          for (let i = 0; i < 5; i++) {
+            const n = cards.c1.note; n.value += "я"; n.selectionStart = n.selectionEnd = n.selectionStart + 1;
+            render();
+            if (document.activeElement !== n) throw Error("фокус потерян при перерисовке " + i);
+            if (n.selectionStart !== 3 + i) throw Error("курсор сдвинут при перерисовке " + i + ": " + n.selectionStart);
+          }
+          if (replaced !== 0) throw Error("карточки те же, а DOM перестраивался: " + replaced);
+          // 2. изменился порядок карточек: те же узлы вставлены заново, фокус и курсор возвращаются самому элементу (id нет)
+          order = ["c2", "c1"]; show();
+          cards.c1.note.setSelectionRange(4, 4);
+          render();
+          if (replaced !== 1) throw Error("порядок изменился, а DOM не перестроен");
+          if (document.activeElement !== cards.c1.note) throw Error("фокус в примечании потерян после смены порядка");
+          if (cards.c1.note.selectionStart !== 4) throw Error("позиция курсора потеряна после смены порядка");
+          // 3. карточка пересобрана: новое поле с тем же id, текст перенесён — фокус и курсор переходят на него
+          const old = make("note-c1"); cards.c1 = old; order = ["c1", "c2"]; show(); list.children = order.map((id) => cards[id]);
+          old.note.focus(); old.note.setSelectionRange(3, 3);
+          const rebuilt = make("note-c1"); rebuilt.note.value = old.note.value; cards.c1 = rebuilt;
+          render();
+          if (document.activeElement !== rebuilt.note) throw Error("фокус не вернулся на пересобранное поле");
+          if (rebuilt.note.selectionStart !== 3) throw Error("позиция курсора не вернулась: " + rebuilt.note.selectionStart);
+        '''
+        result = subprocess.run([shutil.which("node")], input=script, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
     def test_apply_renders_with_fresh_states(self):
         # После «Применить» страница сначала забирает ответы и состояния у программы, потом рисует карточки.
         html = (Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")

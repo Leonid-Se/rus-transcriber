@@ -219,6 +219,32 @@ class ApplyPlanTests(unittest.TestCase):
                 self.assertEqual(rows["r1"]["context"], {"before": "", "center": "третье", "after": "слово"})
                 self.assertEqual((rows["r2"]["group"], rows["r2"]["kind"]), ("keep", "skip"))
 
+    def test_neighbor_changed_by_another_card_is_named(self):
+        """К29-1: соседнее слово в «в тексте будет» берётся из текста до «Применить»; если его меняет другая карточка
+        списка, строка называет её номер. Ответ одной карточки — без пометки; сам итог (центр строки) не менялся."""
+        import test_answer_outcomes as ao
+        case = ao.AnswerOutcomeCase()
+        with ao.answer_files("sqlite") as (jp, md, version):
+            case.save(jp, version, option=1)                    # r1 → «третье»
+            case.save(jp, version, aid="r2", option=0)          # r2 → «новое»
+            rows = self.plan(jp, md)
+            self.assertEqual(rows["r1"]["near"], ["r2"])
+            self.assertEqual(rows["r2"]["near"], ["r1"])
+            self.assertEqual(rows["r1"]["context"], {"before": "", "center": "третье", "after": "слово"})
+            self.assertEqual(rows["r2"]["context"], {"before": "тест", "center": "новое", "after": ""})
+            core.apply_answers_files(jp, md)                    # после «Применить» оба места — итог, а не «слово»/«тест»
+            self.assertEqual([w["w"] for s in transcript.load(jp)["segments"] for w in s["words"]], ["третье", "новое"])
+        with ao.answer_files("sqlite") as (jp, md, version):
+            case.save(jp, version, option=1)
+            rows = self.plan(jp, md)
+            self.assertNotIn("near", rows["r1"])                # соседняя карточка не меняется — оговорки нет
+            case.save(jp, version, aid="r2", kind="skip", text="пропущено")
+            self.assertNotIn("near", self.plan(jp, md)["r1"])   # пропуск текст не меняет
+
+    def test_page_names_neighbor_card_in_context_line(self):
+        self.assertIn("соседние слова показаны до применения", CARDS)
+        self.assertIn("row.near", CARDS)
+
     def test_free_answer_preview_and_changed_place(self):
         import test_answer_outcomes as ao
         case = ao.AnswerOutcomeCase()

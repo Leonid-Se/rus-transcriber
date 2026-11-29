@@ -54,6 +54,11 @@ SAFE_ERRORS = (
 )
 
 
+GENERIC_ERROR = "не удалось обработать запрос"
+# T277b-2: записано частично — сервер называет такие случаи сам; страница пишет их как есть, без «Не удалось применить»
+PARTIAL_WRITE = ("Записано в базу, но", "Ответы сохранены в БД;", "Ответы сохранены, но")
+
+
 def safe_error(ex):
     """Причина ошибки запроса по-русски для страницы: известная причина или общая фраза с кодом.
     Текст исключения, пути и ответы на страницу не попадают."""
@@ -77,7 +82,7 @@ def safe_error(ex):
         for known in SAFE_ERRORS:
             if message == known or message.startswith(known + ":"):
                 return known
-    return f"не удалось обработать запрос (код: {code})"
+    return f"{GENERIC_ERROR} (код: {code})"
 
 
 class ExclusiveHTTPServer(ThreadingHTTPServer):
@@ -161,8 +166,8 @@ PLAN_RETRY = ("blocked_preflight", "apply_conflict", "source_conflict", "not_fou
 CONTEXT_WORDS = 3
 
 
-def _context(data, item, center):
-    """«в тексте будет»: по CONTEXT_WORDS слов нынешней стенограммы до и после места, между ними — center."""
+def _window(data, item):
+    """Слова нынешней стенограммы вокруг места: (CONTEXT_WORDS до, CONTEXT_WORDS после) словами-словарями или None."""
     import transcript as T
     times = T._place_time(item)
     if times is None:
@@ -171,9 +176,18 @@ def _context(data, item, center):
     words = sorted((w for seg in data.get("segments") or [] for w in seg.get("words") or []
                     if isinstance(w.get("s"), (int, float))), key=lambda w: w["s"])
     own = set(item.get("word_ids") or []) if not T.is_gap_place(item) else set()
-    before = [w["w"] for w in words if w["s"] < t1 - 0.005 and w.get("word_id") not in own][-CONTEXT_WORDS:]
-    after = [w["w"] for w in words if w["s"] >= t2 - 0.005 and w["s"] > t1 and w.get("word_id") not in own][:CONTEXT_WORDS]
-    return {"before": " ".join(before), "center": center, "after": " ".join(after)}
+    before = [w for w in words if w["s"] < t1 - 0.005 and w.get("word_id") not in own][-CONTEXT_WORDS:]
+    after = [w for w in words if w["s"] >= t2 - 0.005 and w["s"] > t1 and w.get("word_id") not in own][:CONTEXT_WORDS]
+    return before, after
+
+
+def _context(data, item, center):
+    """«в тексте будет»: по CONTEXT_WORDS слов нынешней стенограммы до и после места, между ними — center."""
+    window = _window(data, item)
+    if window is None:
+        return None
+    before, after = window
+    return {"before": " ".join(w["w"] for w in before), "center": center, "after": " ".join(w["w"] for w in after)}
 
 
 def _words(data, place):
@@ -244,6 +258,12 @@ def apply_plan(json_path, markdown):
         for aid in conflict["cards"]:
             partners.setdefault(aid, set()).update(c for c in conflict["cards"] if c != aid)
     rows = []
+    windows = {}        # К29-1: id слов вокруг места у каждой строки «в тексте будет»
+
+    def context(aid, view, spot, center):
+        window = _window(view, spot)
+        windows[aid] = {w.get("word_id") for part in window or () for w in part} - {None}
+        return _context(view, spot, center)
     for aid in waiting:
         answer = store["answers"][aid]
         place = places.get(aid) or items[aid]
@@ -283,7 +303,7 @@ def apply_plan(json_path, markdown):
             if failed and undone and not in_store:
                 # файловый режим: снятый прежний ответ назад не возвращается — в тексте будет восстановленное место
                 rows.append({**row, "group": "change", "was_now": f"{_words(data, place)} → {_words(view, spot)}",
-                             "context": _context(view, spot, _words(view, spot))})
+                             "context": context(aid, view, spot, _words(view, spot))})
                 continue
             if failed:                                # программа не впишет ответ сама: место останется человеку
                 rows.append({**row, "group": "blocked", "why": human[0] if human else
@@ -297,7 +317,7 @@ def apply_plan(json_path, markdown):
                 was_now = f"{_words(data, place)} → {_words(view, spot)}"
             center = was_now.split(" → ", 1)[1] if " → " in was_now else free[aid].get("text", "")
             rows.append({**row, "group": "change", "was_now": was_now, "warnings": one.get("warnings") or [],
-                         "context": _context(view, spot, center)})
+                         "context": context(aid, view, spot, center)})
             continue
         decision = next((d for d in decisions if d.get("id") == aid), None)
         if decision is None and aid in drep.get("pending_new", []):
@@ -317,7 +337,7 @@ def apply_plan(json_path, markdown):
             was = " ".join(w.get("w", "") for w in P._place_words(data, place))
             now = " ".join(w.get("w", "") for w in P._place_words(after, back))
             rows.append({**row, "group": "change", "was_now": f"{was} → {now}",
-                         "context": _context(after, back, now)})
+                         "context": context(aid, after, back, now)})
             continue
         if decision is None and aid in refused:     # T257b-4: выбор человека не принят — не «оставили прежнее»
             rows.append({**row, "group": "blocked", "why": refused[aid]})
@@ -326,7 +346,15 @@ def apply_plan(json_path, markdown):
             rows.append({**row, "group": "keep", "kind": "kept"})
             continue
         center = decision.get("text") or _words(view, spot)
-        rows.append({**row, "group": "change", "context": _context(view, spot, center)})
+        rows.append({**row, "group": "change", "context": context(aid, view, spot, center)})
+    # К29-1: соседние слова строки взяты из текста до «Применить»; если их место меняет другая карточка списка,
+    # строка называет её номер — страница не обещает «в тексте будет» без оговорки
+    mine = {r["id"]: set((places.get(r["id"]) or items.get(r["id"]) or {}).get("word_ids") or []) for r in rows if r["group"] == "change"}
+    for r in rows:
+        if r["group"] == "change" and r.get("context"):
+            near = [o for o in mine if o != r["id"] and mine[o] & windows.get(r["id"], set())]
+            if near:
+                r["near"] = near
     return {"rows": rows}
 
 
@@ -600,7 +628,11 @@ def main():
                     return self._send(200, {"heard": text, "match": P.match(text, item)})
             except Exception as ex:
                 print(f"[page] ошибка запроса: {type(ex).__name__}", file=sys.stderr, flush=True)
-                return self._send(400, {"error": safe_error(ex)})
+                error = safe_error(ex)
+                # T277-2: общая фраза — исключение могло случиться и после записи; страница скажет «неизвестно»
+                flag = {"unknown": True} if error.startswith(GENERIC_ERROR) else (
+                    {"partial": True} if error.startswith(PARTIAL_WRITE) else {})
+                return self._send(400, {"error": error, **flag})
             self._send(404, {"error": "не найдено"})
 
     srv, port = bind_free_port(a.port, H)

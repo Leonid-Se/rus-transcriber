@@ -68,6 +68,7 @@ OUTCOME_REASONS = {
     "apply_conflict": ("не применён: слова этого места изменились после того, как собрали карточку, "
                        "или их уже исправила другая правка"),
     "blocked_preflight": "не применён: ответ затрагивает те же слова, что и ответ другой карточки",
+    # общий текст отказа по привязке перенесённого места — ANCHOR_CONFLICT_WHY ниже (S24, T265b-2)
     "undo_conflict": "отмена не выполнена: место изменилось после ответа или этот ответ нельзя отменить",
     "source_conflict": ("не применён: стенограмма изменилась после того, как собрали карточки, "
                         "или карточки от другой записи"),
@@ -86,6 +87,19 @@ OUTCOME_REASONS = {
     "not_heard": ("не применён: место не прослушано целиком — проиграйте отрезок места до конца (можно частями, "
                   "перемотка не в счёт) и выберите кнопку прослушивания снова"),
 }
+# S24, T265b-2: у отказа по ошибочной привязке места из переноса (уточнение legacy_anchors.ANCHOR_MISMATCH/
+# ANCHOR_REBUILD начинается с ANCHOR_DETAIL_PREFIX) первая строка — не «слова изменились»: слов никто не менял
+ANCHOR_DETAIL_PREFIX = "это место перенесено из старых файлов с ошибкой"
+ANCHOR_CONFLICT_WHY = "не применён: карточка этого места указывает не на те слова"
+
+
+def outcome_why(outcome, details):
+    """Первая строка исхода: OUTCOME_REASONS, у отказа по привязке перенесённого места — ANCHOR_CONFLICT_WHY."""
+    if outcome == "apply_conflict" and any(str(x).startswith(ANCHOR_DETAIL_PREFIX) for x in details or ()):
+        return ANCHOR_CONFLICT_WHY
+    return OUTCOME_REASONS[outcome]
+
+
 # Уточнение к применённому ответу, у которого нет снимка для отмены (например, изменение слишком большое).
 # В-1: страница у такого ответа кнопок не показывает — только эту строку с шагом; {n} — номер карточки.
 UNDO_UNAVAILABLE = ("Этот ответ со страницы не отменить и не заменить: изменение было слишком большим. "
@@ -958,6 +972,13 @@ def answer_guard(json_path, md, aid, answer):
         current = recordings.load_recording(store, rid)
         why = answer_revision_conflicts(current, man, state, source_snapshot(store, rid, man.get("source_revision")),
                                         sqlite=True, sources=item_sources(store, rid, man)).get(aid)
+        if not why and _applied_map(state).get(aid) != _sig(state["answers"][aid]) and \
+                answer_touches_words(answer, item):
+            import legacy_anchors        # S24: место из переноса с неверной привязкой — как в «Применить»
+            why = legacy_anchors.card_conflicts(legacy_anchors.migration_mismatches(store, rid), current,
+                                                {aid: item}).get(aid)
+            if why:
+                return why
     finally:
         store.close()
     if why:
@@ -1695,6 +1716,21 @@ def _sig(a):
     return [a.get("kind"), a.get("option"), (a.get("text") or "").strip() if a.get("kind") == "free" else None]
 
 
+def answer_touches_words(answer, item):
+    """Ложится ли ответ на слова места. Нет: «Оставить человеку», пропуск, «повторить», отмена внесённого и вариант,
+    решение которого — только status human (S24: такие ответы защита привязки не держит, O265-6)."""
+    kind = (answer or {}).get("kind")
+    if kind in ("human", "skip", "repeat", "revert"):
+        return False
+    if kind in ("option", "recommended"):
+        options = (item or {}).get("options") or []
+        n = answer.get("option") if kind == "option" else (item or {}).get("recommended")
+        decision = (options[n].get("decision") or {}) if isinstance(n, int) and 0 <= n < len(options) else {}
+        if decision.get("status") == "human" and not ({"text", "speaker", "word_ids"} & set(decision)):
+            return False
+    return True
+
+
 def over_applied(answer, applied_sig):
     """Правило замены применённого ответа (одно на сохранение, применение и страницу). -> None, если
     применённого ответа на месте нет; «applied» — это он и есть; «revert» — отменить его; «kept_previous» —
@@ -2329,6 +2365,8 @@ def answer_states_of(store, man, outcome_details=True):
             out[aid]["keep"] = {"ts": accepted.get("ts"), "source": accepted.get("source"), "accepted": True}
         if details:
             out[aid]["detail"] = " — ".join(details)
+            why = outcome_why(state, details)        # О265c-1: и у ответа поверх внесённого — по привязке
+            out[aid]["why"] = previous_kept_text(why) if out[aid].get("previous_kept") else why
     return out
 
 

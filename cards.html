@@ -362,7 +362,11 @@ audio{width:100%;height:36px}
     stateOf(it, a) === "saved" && kindOf(a) === "human" ? "оставлено человеку — ещё не применено" :   // К-9
     stateOf(it, a) === "pending_new" && undoOf(it) === false ? PENDING_NO_UNDO_STATUS :              // В-1
     replaceRefused(it, a) ? REPLACE_REFUSED_STATUS :                                                 // К-В3
+    stateOf(it, a) === "apply_conflict" && whyOf(it) === ANCHOR_WHY ? ANCHOR_STATUS :                // С265c-2
     STATUS[stateOf(it, a)] || "не применён";
+  // S24: отказ по ошибочной привязке места из переноса старых файлов — слов никто не менял (review_pack.outcome_why)
+  const ANCHOR_WHY = "не применён: карточка этого места указывает не на те слова";   // = review_pack.ANCHOR_CONFLICT_WHY
+  const ANCHOR_STATUS = "не применён — карточка указывает не на те слова";
   const CONFLICT_TEXT = "ответы ноутбука и облака расходились — проверьте";
   const PENDING_NO_UNDO_STATUS = "новый ответ — не внесётся";
   // К-В3: отказ замены приходит исходом undo_conflict, но человек не отменял ответ, а менял его. К-В4: новый ответ

@@ -550,6 +550,57 @@ class LiveReaderUpperLevel(unittest.TestCase):
         self.assertFalse((self.base / "куда.sqlite3").exists())
 
 
+
+    def test_live_validation_uses_one_snapshot(self):
+        """Б29-2: событие, подтверждённое другим соединением между запросами проверки, не даёт ложного отказа."""
+        class Proxy:
+            def __init__(self, inner):
+                self._inner, self.done = inner, False
+
+            def execute(self, sql, *args):
+                if not self.done and "SELECT count(*) FROM review_events" in sql:
+                    self.done = True
+                    writer = storage.open_store(self_db)
+                    try:
+                        writer.append_review_event(self_first, {"kind": "listen", "synthetic": True}, str(uuid.uuid4()),
+                                                   recordings.operation_context(writer, "human"))
+                    finally:
+                        writer.close()
+                return self._inner.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+        self_db, self_first = self.db, self.first
+        real = storage._connect_live_readonly
+        with mock.patch.object(storage, "_connect_live_readonly", lambda path: Proxy(real(path))):
+            self.assertEqual(storage.validate_copy(self.db, live=True)["integrity"], "ok")
+
+    def test_live_validation_closes_connection_when_snapshot_fails(self):
+        """T279-2: отказ при открытии снимка не оставляет соединение открытым."""
+        closed = []
+
+        class Failing:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *args):
+                if sql == "BEGIN":
+                    raise sqlite3.OperationalError("synthetic")
+                return self._inner.execute(sql, *args)
+
+            def close(self):
+                closed.append(True)
+                self._inner.close()
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+        real = storage._connect_live_readonly
+        with mock.patch.object(storage, "_connect_live_readonly", lambda path: Failing(real(path))):
+            with self.assertRaises(storage.StorageError):
+                storage.validate_copy(self.db, live=True)
+        self.assertEqual(closed, [True])
+
+
 @unittest.skipUnless(os.name == "nt", "замена существующей базы при восстановлении пока только в Windows")
 class RestoreAfterLiveReader(unittest.TestCase):
     """Пустые -wal и -shm у закрытой базы оставляют обрыв процесса и живое чтение (mode=ro).

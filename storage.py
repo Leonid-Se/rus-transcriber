@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -718,7 +719,14 @@ def initialize(path, *, initial_display_name=None):
     except BaseException:
         _remove_unpublished(staged)       # свой незаконченный файл; каждый повтор иначе оставлял бы ещё один
         raise
-    staged.unlink()
+    left = {}
+    _drop_published_staging(staged, left)      # Б29-1: база уже опубликована и проверена; имя не удалилось — не отказ
+    if left:
+        try:
+            print("[storage] база создана, но временное имя не удалилось (его держит другая программа): это второе имя "
+                  "той же базы, не открывайте его, удалите после закрытия программы", file=sys.stderr)
+        except (OSError, ValueError, UnicodeError):
+            pass                              # предупреждение необязательно: база уже опубликована
     return open_store(path)
 
 
@@ -925,10 +933,12 @@ def validate_copy(path, *, allow_damaged_copies=False, live=False):
     копия правки не отказ, а список damaged_copies в отчёте. Любое другое нарушение — отказ, как прежде.
     live — режим чтения (БД-2): False — файл никто не пишет (своя подготовленная копия, резерв), чтение без
     следов; True — файл может писать открытое соединение (живая база или копия, открытая на запись): живое
-    чтение, запись запрещена (_connect_live_readonly).
+    чтение, запись запрещена (_connect_live_readonly); живое чтение выполняется одним снимком базы (Б29-2).
     """
     db = _connect_live_readonly(path) if live else _connect_snapshot_readonly(path)
     try:
+        if live:
+            db.execute("BEGIN")             # все запросы проверки — из одного момента, снимок берётся при первом чтении
         _check_schema(db)
         if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise StorageError("integrity check failed")

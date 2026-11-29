@@ -102,6 +102,55 @@ class PublishTests(Base):
         self.assertEqual(self.leftovers(self.base), [])
 
 
+class InitializeLeftoverTests(unittest.TestCase):
+    """Б29-1: база создана и проверена, а временное имя не удалилось (его держит другая программа)."""
+
+    def test_initialize_returns_store_and_leaves_one_second_name(self):
+        self.run_initialize(sys_stderr=None)
+
+    def test_broken_stderr_does_not_fail_published_database(self):
+        """T279-1: закрытый или неисправный stderr — не отказ уже созданной базы."""
+        class BrokenStderr:
+            def write(self, text):
+                raise OSError("stderr closed")
+
+            def flush(self):
+                raise ValueError("I/O operation on closed file")
+        self.run_initialize(sys_stderr=BrokenStderr())
+
+    def run_initialize(self, sys_stderr):
+        base = Path(tempfile.mkdtemp(prefix="init-left-", dir=_TMP))
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        db = base / "state.sqlite3"
+        patcher = mock.patch.object(paths, "STATE_DB", db)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        linked = {"done": False}
+        real_link, real_unlink = os.link, Path.unlink
+
+        def link(src, dst, *args, **kwargs):
+            real_link(src, dst, *args, **kwargs)
+            linked["done"] = True
+
+        def unlink(path, *args, **kwargs):
+            if linked["done"] and ".incomplete-" in path.name and not path.name.endswith(("-wal", "-shm")):
+                raise PermissionError(32, "held by another program")
+            return real_unlink(path, *args, **kwargs)
+        err = sys_stderr if sys_stderr is not None else mock.MagicMock()
+        with mock.patch.object(storage.os, "link", side_effect=link),                 mock.patch.object(Path, "unlink", autospec=True, side_effect=unlink),                 mock.patch.object(sys, "stderr", err):
+            store = storage.initialize(db, initial_display_name="Тест")
+        self.addCleanup(store.close)
+        self.assertIsNotNone(store.db.execute("SELECT count(*) FROM sqlite_master").fetchone())
+        if sys_stderr is None:
+            self.assertIn("временное имя не удалилось", "".join(c.args[0] for c in err.write.call_args_list))
+        second = [p for p in base.iterdir() if ".incomplete-" in p.name]
+        self.assertEqual(len(second), 1)
+        self.assertTrue(os.path.samefile(second[0], db))
+        self.assertEqual(storage.validate_copy(db, live=True)["integrity"], "ok")
+        report = core.leftovers_report()
+        self.assertEqual([item["path"] for item in report["items"]], [str(second[0])])
+
+
 class PublishedLeftoverTests(Base):
     """T264-4: резерв опубликован, а временное имя не удалилось (файл держит другая программа)."""
 

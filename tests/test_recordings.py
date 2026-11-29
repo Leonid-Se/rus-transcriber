@@ -1192,8 +1192,7 @@ class BackendSelectionTests(unittest.TestCase):
             db = root / "state.sqlite3"
             document = root / "unregistered.transcript.json"
             document.write_text("{}", encoding="utf-8")
-            with mock.patch.object(settings, "recording_backend", return_value="sqlite"), \
-                    mock.patch.object(settings.paths, "STATE_DB", db):
+            with mock.patch.object(settings.paths, "STATE_DB", db):      # У-2б: база — умолчание, без подмены
                 with self.assertRaises(storage.StorageError):
                     recordings.open_for_document(document)
                 store = recordings.initialize_store(db)
@@ -1469,7 +1468,7 @@ class BackendSelectionTests(unittest.TestCase):
                     mock.patch.object(settings.paths, "DATA_DIR", root):
                 with self.assertRaises(storage.StorageError):
                     settings.set_recording_backend("sqlite")
-                self.assertEqual(settings.recording_backend(), "legacy_files")
+                self.assertFalse(config.exists())        # отказ ничего не записал (умолчание — уже sqlite, У-2б)
                 store = recordings.initialize_store(db_path, display_name="Синтетический")
                 store.close()
                 settings.set_recording_backend("sqlite")

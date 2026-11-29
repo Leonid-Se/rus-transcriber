@@ -105,40 +105,37 @@ def document_backend_hint(document_path):
         return None
 
 
+# S281: одна подсказка для всех мест, где базы нет (отказ open_for_document, экран, db-init при created):
+# записи прежнего файлового режима рядом с аудио в базу не переносятся, но читаются.
+LEGACY_FILES_HINT = ("старые файлы записей (прежний файловый режим) в базу не переносятся; их можно прочитать: "
+                     "read_legacy_files (rt.py legacy-read)")
+
+
 def open_for_document(document_path, path=None, readonly=False):
-    """Открыть Store только если путь зарегистрирован как текущая цель SQLite-записи."""
-    import settings
-    sqlite_selected = settings.recording_backend() == "sqlite"
+    """Открыть Store записи, чей документ лежит по document_path.
+
+    Записи хранятся только в базе (У-2б): базы нет или она не открывается — StorageError; путь не записан в
+    базе — Conflict (для старой стенограммы — с подсказкой переадресации find_migrated). Файловой ветки нет."""
     if path is None:
         import paths
         path = paths.STATE_DB
     hint = document_backend_hint(document_path)
     if not Path(path).is_file():
-        if hint == "sqlite" or sqlite_selected:
-            raise storage.StorageError("SQLite database is missing for this recording")
-        return None, None
-    try:
-        store = open_store(path, readonly=readonly)
-    except storage.StorageError:
-        if hint == "sqlite" or sqlite_selected:
-            raise
-        return None, None
+        raise storage.StorageError("SQLite database is missing for this recording; " + LEGACY_FILES_HINT)
+    store = open_store(path, readonly=readonly)
     try:
         binding = resolve_document(store, document_path)
         if binding is None:
             message = "SQLite document is not registered in the active store"
-            if sqlite_selected and hint != "sqlite":
-                # старая стенограмма после переключения на базу (М-2): подсказать перенесённую запись или
-                # причину, почему её нет; запись по старому пути не подменяется — от пути зависят папка
-                # разбора и файлы рядом с аудио
+            if hint != "sqlite":
+                # старая стенограмма файлового режима (М-2): подсказать перенесённую запись или причину, почему её
+                # нет; запись по старому пути не подменяется — от пути зависят папка разбора и файлы рядом с аудио
                 try:
                     message += "; " + find_migrated(store, document_path)["hint"]
                 except (OSError, ValueError, KeyError, sqlite3.Error, storage.StorageError):
                     pass
             store.close()
-            if hint == "sqlite" or sqlite_selected:
-                raise storage.Conflict(message)
-            return None, None
+            raise storage.Conflict(message)
         store.current_identity()  # fail closed for inactive/ambiguous restored stores
         return store, binding
     except BaseException:
@@ -381,13 +378,12 @@ def materialize_recording(store, recording_id):
 
 
 def read_review_pack_state(document_path):
-    """Прочитать ответы/события review-пакета из SQLite; None означает legacy_files."""
+    """Прочитать ответы/события review-пакета из SQLite. Базы нет или запись не в ней — StorageError/Conflict
+    (open_for_document): файлового режима больше нет (У-2б)."""
     draft = answer_draft_for(document_path)
     if draft is not None:
         return copy.deepcopy(draft["state"])
     store, binding = open_for_document(document_path)
-    if store is None:
-        return None
     try:
         current = store.get_current(binding["recording_id"])
         review = current["review"]["payload"]
@@ -1118,10 +1114,10 @@ def prepare_installation_store(check_only=False):
     if not _config_readable():
         return done("error", False, f"База записей не готова: {paths.CONFIG_FILE} не читается. Исправьте файл (в нём и "
                     "выбор теста скорости) и запустите `rt.py db-init` снова. Ничего не изменено.")
-    try:
-        selected = settings.recording_backend() == "sqlite"
-    except ValueError:
-        selected = False                  # неверное значение — будет заменено выбором базы
+    # «база выбрана?» — по самому ключу config.json, не по recording_backend(): умолчание теперь sqlite (У-2б), и
+    # новая установка без ключа иначе выглядела бы потерей базы. Явное "sqlite" без файла — потеря; нет ключа,
+    # "legacy_files" или неверное значение — база создаётся (или выбирается) и ключ пишется явно.
+    selected = settings.load_overrides().get("recording_backend") == "sqlite"
     created = False
     if db.exists():
         try:
@@ -1142,7 +1138,7 @@ def prepare_installation_store(check_only=False):
                         "Восстановите базу из резерва (`rt.py db-restore`). Новая пустая база не создаётся, "
                         "чтобы не скрыть потерю; настройки не изменены.")
         if check_only:
-            return done("created", True, f"Будет создана база записей: {db}.")
+            return done("created", True, f"Будет создана база записей: {db}. Примечание: {LEGACY_FILES_HINT}.")
         try:
             initialize_store(db, display_name="").close()
         except (OSError, ValueError, sqlite3.Error, storage.StorageError) as ex:
@@ -1154,10 +1150,12 @@ def prepare_installation_store(check_only=False):
     try:
         if not SQLITE_RUNTIME_READY:
             raise RuntimeError("SQLite backend is unavailable until all recording writers are routed")
-        settings.update(recording_backend="sqlite")
+        # explicit: ключ пишется, хотя совпадает с умолчанием, — по нему db-init отличает потерю базы от новой установки
+        settings.update(explicit=("recording_backend",), recording_backend="sqlite")
     except (OSError, ValueError, RuntimeError, sqlite3.Error, storage.StorageError) as ex:
         return failed(f"база {db} есть, но выбрать её не удалось; запустите `rt.py db-init` снова", ex)
     result["changed"].append("config.json")
     if created:
-        return done("created", True, f"База записей создана: {db}. Записи будут храниться в базе.")
+        return done("created", True, f"База записей создана: {db}. Записи будут храниться в базе. "
+                    f"Примечание: {LEGACY_FILES_HINT}.")
     return done("selected", True, f"База записей есть: {db}. Выбрано хранение записей в ней; база не изменена.")

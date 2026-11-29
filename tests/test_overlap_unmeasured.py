@@ -29,6 +29,7 @@ if "paths" not in sys.modules:
     os.environ["RUS_TRANSCRIBER_DATA"] = _TMP
 
 import conspect  # noqa: E402
+import db_record as DB  # noqa: E402  (У-2б: запись — в базе, не файлом без базы)
 import core  # noqa: E402
 import quotes  # noqa: E402
 import transcript  # noqa: E402
@@ -403,10 +404,9 @@ class AgentConspectTests(unittest.TestCase):
     def test_read_transcript_json_summary_is_checked_and_capped(self):
         """Р255-5: JSON read_transcript — поле проверено (испорченные отрезки отброшены) и сокращено."""
         spans = [[float(k), k + 0.5] for k in range(12)] + [[3.0, "x"]]
-        data = dict(agent_data(spans), segments=[])
+        data = {k: v for k, v in agent_data(spans).items() if k not in ("recording_id", "source_revision")}
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "t.json"
-            path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            path, _, _ = DB.new_record(self, data, folder, "t")
             summary = json.loads(core._text_only({"json": str(path)}, "json"))["asr_summary"]
         self.assertEqual(summary["overlap_unmeasured_skipped"],
                          {"share": 0.35, "sec": 7.0, "spans": spans[:10], "spans_more": 2})
@@ -789,20 +789,18 @@ class SplitWordQuoteTests(unittest.TestCase):
         self.assertIn("Цитат: 1 в кавычках, 0 без проверки", pmd)
 
     def test_end_to_end_words_link_edit_render(self):
-        """Сквозной путь на файлах: стенограмма → conspect.save_linked (ссылка) → transcript.edit_span
+        """Сквозной путь: стенограмма в базе → conspect.save_linked (ссылка) → transcript.edit_span
         (агент разбивает слово) → conspect.rerender (сборка) — обе разновидности конспекта и check_quotes."""
         with tempfile.TemporaryDirectory(dir=_TMP) as folder:
-            jp = Path(folder) / "s.transcript.json"
-            md_path = Path(folder) / "s.md"
-            data = split_data()
-            transcript.save(data, jp, md_path)
+            data = {k: v for k, v in split_data().items() if k not in ("recording_id", "source_revision")}
+            jp, md_path, _ = DB.new_record(self, data, folder, "s")
             saved = conspect.save_linked(jp, "Агент", self.TEXT)
             self.assertEqual(saved["linked"], 1)
             self.assertIn("Спикер 1: «оригинал»", Path(saved["conspect_md"]).read_text(encoding="utf-8"))
             policy_obj = json.loads(Path(saved["conspect_json"]).read_text(encoding="utf-8"))
             policy_obj.update(name="Свёртка", quote_policy=1)
             pj, pm = conspect.path_for(jp, "Свёртка")
-            pj.write_text(json.dumps(policy_obj, ensure_ascii=False), encoding="utf-8")
+            conspect.write_files(jp, [(pj, json.dumps(policy_obj, ensure_ascii=False).encode("utf-8"))], create=True)
             transcript.edit_span(jp, md_path, 4.7, 5.0, "альфа бета", by="claude")
             now = transcript.load(jp)
             self.assertEqual([w["w"] for w in now["segments"][0]["words"]], ["начало", "альфа", "бета", "конец"])

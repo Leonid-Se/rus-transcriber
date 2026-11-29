@@ -15,8 +15,10 @@ from pathlib import Path
 import test_overlap_unmeasured as overlap  # первым: задаёт временную папку данных до импорта программы
 
 import conspect  # noqa: E402
+import db_record as DB  # noqa: E402  (У-2б: запись — в базе, не файлом без базы)
 import core_screen  # noqa: E402
 import quotes  # noqa: E402
+import transcript  # noqa: E402
 
 MARK = "по распознаванию, не проверено"
 UNCHECKED = "не сверено со стенограммой"
@@ -35,17 +37,25 @@ class AgentConspectMarksTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
-        self.jp = Path(self.dir.name) / "demo.transcript.json"
+        self.jp = None
+
+    def put(self, data):
+        """Стенограмма `data` — запись в базе теста: первая — новой записью, следующие — новой ревизией."""
+        if self.jp is None:
+            plain = {k: v for k, v in data.items() if k not in ("recording_id", "source_revision")}
+            self.jp, _, _ = DB.new_record(self, plain, self.dir.name, "demo")
+        else:
+            DB.put(self.jp, data)
 
     def save(self, data, text=TEXT):
-        self.jp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self.put(data)
         report = conspect.save_linked(self.jp, "агент", text)
         return report, Path(report["conspect_md"]).read_text(encoding="utf-8")
 
     def screen(self, data):
-        payload = json.loads(Path(str(self.jp).replace(".transcript.json", ".агент.conspect.json"))
-                             .read_text(encoding="utf-8"))
-        _, sections = core_screen._conspect_screen_text(payload, lambda: data)
+        payload = json.loads(conspect.path_for(self.jp, "агент")[0].read_text(encoding="utf-8"))
+        # экран читает стенограмму записи из базы (ID записи и ревизия — её, а не синтетических данных)
+        _, sections = core_screen._conspect_screen_text(payload, lambda: transcript.load(self.jp))
         return "\n\n".join(item["text"] for item in sections)
 
     # ---------- O263-1 ----------
@@ -67,7 +77,7 @@ class AgentConspectMarksTests(unittest.TestCase):
         data = data_with([OPEN_THETA])
         self.save(data)
         data["review"][0]["status"] = "resolved"
-        self.jp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        self.put(data)
         again = conspect.rerender(self.jp, "агент")["агент"]
         md = Path(again["conspect_md"]).read_text(encoding="utf-8")
         self.assertIn("Спикер 1: «тета йота каппа»", md)

@@ -1,4 +1,11 @@
-"""Синтетические проверки журнала записи конспекта."""
+"""Синтетические проверки журнала записи конспекта.
+
+У-2б: записи хранятся только в базе. Тесты файлового журнала пары файлов конспекта (`conspect._write_files_raw`,
+`recover_pending`) и файлового создания результата worker (`transcript.save_new`) проверяют код, недостижимый
+после выключателя: пропускаются с причиной и удаляются в У-3а вместе с этим кодом. Тесты, смысл которых есть и в
+базе (сборка и подтверждение после смены источника, гонки переименования и создания конспекта), идут на записи
+в базе."""
+import os
 import subprocess
 import sys
 import json
@@ -10,11 +17,31 @@ from unittest.mock import patch
 
 import conspect
 import core
+import paths
+import recordings
 import review_pack
+import storage
 import transcript
+import db_record as DB  # У-2б: стенограмма — запись в базе
+
+FILE_JOURNAL = ("У-2б: файловый журнал пары файлов конспекта — только файловый режим, после выключателя код "
+                "недостижим; удалить в У-3а вместе с conspect._write_files_raw/recover_pending")
+
+
+def shared_store(test, directory):
+    """База теста, которую видят и дочерние процессы: папка данных `directory/data` (её `state.sqlite3`)
+    в этом процессе (подмена paths.STATE_DB) и в дочерних (RUS_TRANSCRIBER_DATA). -> окружение дочерних."""
+    data = Path(directory) / "data"
+    data.mkdir()
+    patcher = patch.object(paths, "STATE_DB", data / "state.sqlite3")
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
+                PYTHONIOENCODING="utf-8")
 
 
 class ConspectRecovery(unittest.TestCase):
+    @unittest.skip(FILE_JOURNAL)
     def test_interrupted_replacements_can_be_rolled_back(self):
         for fail_at in (1, 2, 3):
             with self.subTest(fail_at=fail_at), tempfile.TemporaryDirectory() as directory:
@@ -40,6 +67,7 @@ class ConspectRecovery(unittest.TestCase):
                 self.assertEqual(cj.read_bytes(), b"old-json")
                 self.assertEqual(cm.read_bytes(), b"old-markdown")
 
+    @unittest.skip(FILE_JOURNAL)
     def test_creation_interrupted_after_first_file_is_rolled_back(self):
         with tempfile.TemporaryDirectory() as directory:
             jp = Path(directory) / "demo.transcript.json"
@@ -59,6 +87,7 @@ class ConspectRecovery(unittest.TestCase):
             self.assertFalse(cj.exists())
             self.assertFalse(cm.exists())
 
+    @unittest.skip(FILE_JOURNAL)
     def test_abrupt_process_exit_leaves_recoverable_journal(self):
         with tempfile.TemporaryDirectory() as directory:
             jp = Path(directory) / "demo.transcript.json"
@@ -88,6 +117,7 @@ with conspect.write_lock(jp):
             self.assertEqual(cj.read_bytes(), b"old-json")
             self.assertEqual(cm.read_bytes(), b"old-markdown")
 
+    @unittest.skip(FILE_JOURNAL)
     def test_external_change_blocks_recovery_without_modifying_files(self):
         with tempfile.TemporaryDirectory() as directory:
             jp = Path(directory) / "demo.transcript.json"
@@ -125,6 +155,7 @@ with conspect.write_lock(jp):
             self.assertEqual(cm.read_bytes(), b"old-markdown")
             self.assertEqual(journal.read_bytes(), b"not json")
 
+    @unittest.skip(FILE_JOURNAL)
     def test_interrupted_recovery_is_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             jp = Path(directory) / "demo.transcript.json"
@@ -149,6 +180,7 @@ with conspect.write_lock(jp):
             self.assertEqual(cj.read_bytes(), b"old-json")
             self.assertEqual(cm.read_bytes(), b"old-markdown")
 
+    @unittest.skip(FILE_JOURNAL)
     def test_next_public_write_recovers_before_creating(self):
         with tempfile.TemporaryDirectory() as directory:
             jp = Path(directory) / "demo.transcript.json"
@@ -194,19 +226,17 @@ with conspect.write_lock(jp):
 
     def test_saved_assembly_and_human_analysis_diverge_after_source_change(self):
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            data = {"recording_id": "synthetic", "source_revision": 1, "segments": [], "review": []}
-            jp.write_text(json.dumps(data), encoding="utf-8")
+            data = {"segments": [], "review": []}
+            jp, _, _ = DB.new_record(self, data, directory, "demo")
             created = conspect.save_linked(jp, "demo", "Конспект")
             self.assertEqual(created["assembly_revision"], 1)
             self.assertIsNone(created["analysis_revision"])
             with patch.object(core, "_done_json", return_value={"json": str(jp)}):
                 snapshot = core.describe_conspect_confirmation("demo", "demo")
                 core.confirm_conspect_analysis(snapshot)
-            data["source_revision"] = 2
-            jp.write_text(json.dumps(data), encoding="utf-8")
+            DB.put(jp, {**data, "speakers": ["Анна"]})          # новая ревизия источника (было source_revision = 2)
             report = conspect.rerender(jp, "demo")["demo"]
-            saved = json.loads(Path(created["conspect_json"]).read_text(encoding="utf-8"))
+            saved = recordings.conspect_for_document(jp, "demo")["payload"]
             self.assertEqual(saved["assembly_revision"], 2)
             self.assertEqual(saved["analysis_revision"], 1)
             self.assertTrue(report["analysis_needs_review"])
@@ -229,40 +259,42 @@ with conspect.write_lock(jp):
             self.assertIn("acquired", stdout)
 
     def test_concurrent_creators_do_not_overwrite_one_another(self):
+        """Два процесса создают конспект с одним названием: в базе один создаёт, второй получает отказ «уже есть»."""
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
+            env = shared_store(self, directory)
+            jp, _, _ = DB.new_record(self, {"segments": [], "review": []}, directory, "demo")
             cj, cm = conspect.path_for(jp, "demo")
             script = """
 import sys
-from pathlib import Path
 import conspect
-jp, cj, cm = map(Path, sys.argv[1:4])
-value = sys.argv[4].encode()
+import storage
 try:
-    with conspect.write_lock(jp):
-        conspect.recover_pending(jp)
-        conspect.write_files(jp, [(cj, value), (cm, value)], create=True)
-except FileExistsError:
-    sys.exit(3)
+    conspect.save_linked(sys.argv[1], "demo", sys.argv[2])
+except storage.Conflict as ex:
+    print(ex, file=sys.stderr)
+    sys.exit(3 if "already exists" in str(ex) else 4)
 """
-            processes = [subprocess.Popen([sys.executable, "-B", "-c", script, str(jp), str(cj),
-                                            str(cm), value], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                         for value in ("one", "two")]
-            results = [p.communicate(timeout=10) for p in processes]
+            processes = [subprocess.Popen([sys.executable, "-B", "-c", script, str(jp), value],
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                           encoding="utf-8", env=env)
+                         for value in ("один", "два")]
+            results = [p.communicate(timeout=60) for p in processes]
             self.assertEqual(sorted(p.returncode for p in processes), [0, 3], results)
-            self.assertIn(cj.read_bytes(), (b"one", b"two"))
-            self.assertEqual(cj.read_bytes(), cm.read_bytes())
+            saved = recordings.conspect_for_document(jp, "demo")
+            self.assertEqual(saved["revision"], 1)
+            self.assertIn(saved["payload"]["template"], ("один", "два"))
+            self.assertEqual(cj.read_bytes(), saved["json"])
+            self.assertEqual(cm.read_bytes(), saved["md"])
 
     def test_concurrent_transcript_renames_preserve_both_changes(self):
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            md = Path(directory) / "demo.transcript.md"
-            data = {"file": "synthetic.wav", "duration": "00:03", "recording_id": "synthetic",
-                    "source_revision": 1, "speakers": ["А", "Б"],
+            env = shared_store(self, directory)
+            data = {"duration": "00:03", "speakers": ["А", "Б"],
                     "speaker_labels": ["А", "Б"], "segments": [
                         {"speaker": "А", "label": "А", "start": 0, "end": 1, "text": "альфа"},
                         {"speaker": "Б", "label": "Б", "start": 2, "end": 3, "text": "бета"}]}
-            jp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            jp, md, _ = DB.new_record(self, data, directory, "demo")
+            first_revision = transcript.load(jp)["source_revision"]
             script = """
 import sys
 import transcript
@@ -271,16 +303,17 @@ transcript.rename(sys.argv[1], sys.argv[2], {sys.argv[3]: sys.argv[4]})
 """
             with conspect.write_lock(jp):
                 processes = [subprocess.Popen([sys.executable, "-B", "-c", script, str(jp), str(md), a, b],
-                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                               encoding="utf-8", env=env)
                              for a, b in (("А", "Анна"), ("Б", "Борис"))]
                 for process in processes:
                     self.assertEqual(process.stdout.readline().strip(), "ready")
-            results = [process.communicate(timeout=10) for process in processes]
+            results = [process.communicate(timeout=60) for process in processes]
             for process, (_, stderr) in zip(processes, results):
                 self.assertEqual(process.returncode, 0, stderr)
-            result = json.loads(jp.read_text(encoding="utf-8"))
+            result = transcript.load(jp)                  # запись в базе, не выгрузка
             self.assertEqual([s["speaker"] for s in result["segments"]], ["Анна", "Борис"])
-            self.assertEqual(result["source_revision"], 3)
+            self.assertEqual(result["source_revision"], first_revision + 2)
 
     def test_free_answer_planning_keeps_recording_locked(self):
         import freeform
@@ -339,6 +372,9 @@ transcript.rename(sys.argv[1], sys.argv[2], {sys.argv[3]: sys.argv[4]})
             with self.assertRaises(FileExistsError):
                 transcript.ensure_new_result(jp, md)
 
+    @unittest.skip("У-2б: файловое создание результата worker (transcript.save_new) недостижимо; в базе результат "
+                   "пишет recordings.commit_worker_result, занятые пути отказывает (test_recordings, "
+                   "collision_paths → Conflict); удалить в У-3а")
     def test_two_worker_writers_do_not_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
             jp = Path(directory) / "demo.transcript.json"

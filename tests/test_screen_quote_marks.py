@@ -6,7 +6,6 @@
 Ответы conspect_link и conspect_link_selected сообщают о снятых кавычках ключом overlap_unchecked, как conspect_render.
 """
 import copy
-import json
 import tempfile
 import unittest
 import uuid
@@ -23,6 +22,8 @@ import storage
 import test_p3_workflow as p3
 import test_quotes_one_by_one as base
 import test_overlap_unmeasured as overlap
+import db_record as DB  # У-2б: запись агента — в базе, не файлом без базы
+import transcript
 import workflow
 
 SKIPPED = {"share": 0.35, "sec": 3.0, "spans": [[5.0, 8.0]]}      # слова «согласен с этим» (5–7 с) — внутри
@@ -266,11 +267,21 @@ class AgentReportTests(unittest.TestCase):
     TEXT = "Итог: Спикер 1: «тета йота каппа»."      # фраза одна на запись: связывается без выбора
     PHRASE = "тета йота каппа"
 
+    def record(self, directory, spans=overlap.SPANS):
+        """Запись overlap.agent_data в базе теста (У-2б): (стенограмма, её данные с ID записи и ревизией базы)."""
+        source = {k: v for k, v in overlap.agent_data(spans).items() if k not in ("recording_id", "source_revision")}
+        jp, _, _ = DB.new_record(self, source, directory, "demo")
+        return jp, transcript.load(jp)
+
+    @staticmethod
+    def selection(data):
+        return {"1": {"recording_id": data["recording_id"], "source_revision": data["source_revision"],
+                      "word_ids": overlap.IN_SPAN}}
+
     def test_conspect_link_reports_overlap_unchecked(self):
         for spans, expected in ((overlap.SPANS, 1), (None, 0)):
             with self.subTest(spans=spans), tempfile.TemporaryDirectory() as directory:
-                jp = Path(directory) / "demo.transcript.json"
-                jp.write_text(json.dumps(overlap.agent_data(spans)), encoding="utf-8")
+                jp, _ = self.record(directory, spans)
                 report = conspect.save_linked(jp, "агент", self.TEXT)
                 md = Path(report["conspect_md"]).read_text(encoding="utf-8")
                 if expected:
@@ -288,11 +299,9 @@ class AgentReportTests(unittest.TestCase):
 
     def test_conspect_link_selected_reports_overlap_unchecked(self):
         text = overlap.AgentConspectTests.TEXT        # фраза дважды: место выбирает человек
-        data = overlap.agent_data()
-        selection = {"1": {"recording_id": "rec", "source_revision": 1, "word_ids": overlap.IN_SPAN}}
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            jp.write_text(json.dumps(data), encoding="utf-8")
+            jp, data = self.record(directory)
+            selection = self.selection(data)
             with mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
                 snapshot, _ = core.prepare_selected_conspect("demo", "selected", text, selection)
                 result = core.save_selected_conspect(snapshot, text, selection)
@@ -301,11 +310,9 @@ class AgentReportTests(unittest.TestCase):
     def test_t263_5_partial_selection_marks_the_unlinked_quote_in_the_file(self):
         # две одинаковые цитаты, человек выбрал место только для первой: вторая без «» с пометкой (O263-4)
         text = "Итог: Спикер 1: «йота каппа лямбда мю» и ещё Спикер 1: «йота каппа лямбда мю»."
-        data = overlap.agent_data()
-        selection = {"1": {"recording_id": "rec", "source_revision": 1, "word_ids": overlap.IN_SPAN}}
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            jp.write_text(json.dumps(data), encoding="utf-8")
+            jp, data = self.record(directory)
+            selection = self.selection(data)
             with mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
                 snapshot, _ = core.prepare_selected_conspect("demo", "selected", text, selection)
                 result = core.save_selected_conspect(snapshot, text, selection)
@@ -320,8 +327,7 @@ class AgentReportTests(unittest.TestCase):
 
     def test_t263_6_zero_in_doubt_does_not_mean_nothing_was_unquoted(self):
         with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            jp.write_text(json.dumps(overlap.agent_data()), encoding="utf-8")
+            jp, _ = self.record(directory)
             report = conspect.save_linked(jp, "агент", self.TEXT)
         self.assertEqual(report["check"]["in_doubt"], 0)
         self.assertEqual(len(report["overlap_unchecked"]), 1)

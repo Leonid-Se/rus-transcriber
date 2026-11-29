@@ -2198,6 +2198,9 @@ def settings_info():
               "recording_backend": settings.recording_backend(), "groups": paths.list_groups(),
               # объём гипотез моделей (те же числа, что у очистки без отбора): записи с гипотезами, прогоны, байты
               "hypotheses": _hypotheses_summary()}
+    backend_warning = settings.recording_backend_warning()   # У-2б, В-1 а: legacy_files читается как sqlite
+    if backend_warning:
+        result["recording_backend_warning"] = backend_warning
     try:    # БД-8а: папка данных или резервов в облаке или на сетевом диске — предупреждение, не отказ
         import cloudpaths
         found = cloudpaths.data_dir_warnings(paths.DATA_DIR)

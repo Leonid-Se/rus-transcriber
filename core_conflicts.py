@@ -303,10 +303,9 @@ def list_all_conflicts():
     except ValueError:
         backend = None
     if not Path(paths.STATE_DB).is_file():
-        reason = ("Базы записей ещё нет: конфликтов нет, показывать нечего.")
-        if backend != "sqlite":
-            reason += (" Программа сейчас хранит записи в файлах вне базы: такие файлы она перезаписывает "
-                       "без вопроса и затирает вашу правку молча, защиты этого раздела для них нет.")
+        # S281-1: признак — «базы нет»; файлового режима записи после У-2б нет, старые файлы только читаются
+        reason = ("Базы записей ещё нет: конфликтов нет, показывать нечего. Записи прежнего файлового режима "
+                  "здесь не видны: " + recordings.LEGACY_FILES_HINT + ".")
         return {"available": False, "items": [], "reason": reason, "backend": backend}
     store = recordings.open_store()
     try:

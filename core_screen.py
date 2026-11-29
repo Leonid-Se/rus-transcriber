@@ -132,10 +132,9 @@ def recording_list():
     except ValueError:
         backend = None
     if not Path(paths.STATE_DB).is_file():
-        reason = "Базы записей ещё нет: показывать нечего."
-        if backend != "sqlite":
-            reason += (" Программа сейчас хранит записи в файлах вне базы: такие записи здесь не видны. "
-                       "В базу они не переносятся; их файлы можно прочитать: rt.py legacy-read.")
+        # S281-1: признак — «базы нет», не recording_backend() (он после У-2б всегда sqlite)
+        reason = ("Базы записей ещё нет: показывать нечего. Записи прежнего файлового режима здесь не видны: "
+                  + recordings.LEGACY_FILES_HINT + ".")
         return {"available": False, "items": [], "total": 0, "truncated": False, "reason": reason,
                 "backend": backend}
     store = recordings.open_store(readonly=True)    # только чтение (query_only)

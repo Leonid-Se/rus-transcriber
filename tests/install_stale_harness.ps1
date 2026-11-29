@@ -256,6 +256,23 @@ Set-ItemProperty -LiteralPath (At "ro_stale.py") -Name IsReadOnly -Value $false
 $r = Install $q2
 Check "N2 next run: removed, exit 0" ($r.code -eq 0 -and -not (Has "ro_stale.py"))
 
+# Имя вложенного каталога не доказывает, что его создал установщик.
+foreach ($sub in @("tools", "tests", "examples")) {
+    Put $prog "$sub/$sub/user.txt" "user file"
+    Put $prog "$sub/__pycache__/user.txt" "user file"
+}
+$folderSource = New-Source "user-folders" @("cards.html", "tools/check.py", "tests/test_new.py", "examples/example.json")
+$r = Install $folderSource
+Check "user folders: update succeeds" ($r.code -eq 0)
+Put $prog "tools/blocked-dir" "user file blocks creation of a directory"
+$blockedSource = New-Source "user-folders-copy-error" @("cards.html", "tools/blocked-dir/new.py")
+$r = Install $blockedSource
+Check "user folders: failed copy reports exit code 2" ($r.code -eq 2)
+foreach ($sub in @("tools", "tests", "examples")) {
+    Check "user folders: $sub/$sub kept" (Has "$sub/$sub/user.txt")
+    Check "user folders: $sub/__pycache__ kept" (Has "$sub/__pycache__/user.txt")
+}
+
 $results | Format-Table -AutoSize | Out-String -Width 200
 $global:Diags | Select-Object -First 4
 if ($global:Diag) { $global:Diag }

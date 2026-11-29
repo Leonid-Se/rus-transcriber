@@ -108,11 +108,23 @@ def answers_payload(json_path):
     store["card_conditions"] = P.card_conditions(json_path, man)
     # По ним страница узнаёт, что карточки заменены или дописаны, и перечитывает manifest.json.
     store["pack_version"], store["pack_rev"] = man.get("version"), man.get("pack_rev", 0)
+    store["transcript_mark"] = transcript_mark(json_path)
     if "_expected_versions" in store:
         # SQLite (Х1): события карточек странице не нужны, а у таблицы событий нет предела 2000
         store.pop("interaction_events", None)
         store.pop("interaction_events_dropped", None)
     return store
+
+
+def transcript_mark(json_path):
+    """T257-5: метка нынешней стенограммы для страницы — сменилась, значит список перед «Применить» устарел
+    (правка агента или человека вне карточек меняет его, не меняя ответов)."""
+    import transcript as T
+    try:
+        data = T.load(json_path)
+    except (OSError, ValueError):
+        return None
+    return [data.get("source_revision"), data.get("review_revision"), len(data.get("edits") or [])]
 
 
 def preview_answer(json_path, markdown, aid, text):
@@ -130,7 +142,192 @@ def preview_answer(json_path, markdown, aid, text):
     conflicts = [c for c in P.preflight_answers(json_path, markdown, decisions, free) if aid in c["cards"]]
     if conflicts:
         return {"cards": [], "preflight_conflicts": conflicts}
-    return P.apply_free(json_path, markdown, {aid: free[aid]}, dry_run=True)
+    result = P.apply_free(json_path, markdown, {aid: free[aid]}, dry_run=True)
+    one = (result.get("cards") or [{}])[0]
+    if one.get("was_now") and " → " in one["was_now"]:     # Н-9, п. 5: три слова до и после места
+        import transcript as T
+        data = T.load(json_path)
+        place = next((r for r in data.get("review") or [] if r.get("id") == aid), None)
+        if place is not None:
+            result["context"] = _context(data, place, one["was_now"].split(" → ", 1)[1])
+    return result
+
+
+PLAN_WAITING = ("saved", "pending_new", "revert_pending", "skipped")
+# T257-2: ответ не вписался прошлым «Применить», но следующее «Применить» попробует снова (он в decisions или
+# free_answers) — в списке он тоже нужен; отрицание и подсказка стенограмму не меняют и строки не получают
+PLAN_RETRY = ("blocked_preflight", "apply_conflict", "source_conflict", "not_found", "not_applied",
+              "listen_mismatch", "pause_refused", "undo_conflict", "not_heard")
+CONTEXT_WORDS = 3
+
+
+def _context(data, item, center):
+    """«в тексте будет»: по CONTEXT_WORDS слов нынешней стенограммы до и после места, между ними — center."""
+    import transcript as T
+    times = T._place_time(item)
+    if times is None:
+        return None
+    t1, t2 = times
+    words = sorted((w for seg in data.get("segments") or [] for w in seg.get("words") or []
+                    if isinstance(w.get("s"), (int, float))), key=lambda w: w["s"])
+    own = set(item.get("word_ids") or []) if not T.is_gap_place(item) else set()
+    before = [w["w"] for w in words if w["s"] < t1 - 0.005 and w.get("word_id") not in own][-CONTEXT_WORDS:]
+    after = [w["w"] for w in words if w["s"] >= t2 - 0.005 and w["s"] > t1 and w.get("word_id") not in own][:CONTEXT_WORDS]
+    return {"before": " ".join(before), "center": center, "after": " ".join(after)}
+
+
+def _words(data, place):
+    """Слова места текстом; у пропуска — слова паузы (transcript.place_words), а не word_ids пакета."""
+    import transcript as T
+    if T.is_gap_place(place or {}):
+        found = T.place_words(data, place)
+        by_id = {w.get("word_id"): w for seg in data.get("segments") or [] for w in seg.get("words") or []}
+        return " ".join(by_id[i].get("w", "") for i in (found[0] if found else []) if i in by_id)
+    return " ".join(w.get("w", "") for w in P._place_words(data, place))
+
+
+def _free_dry(json_path, markdown, aid, answer, restored, store, man, in_store):
+    """Свободный ответ без записи: на нынешней стенограмме или (restored, T257b-1) — на месте после снятия
+    прежнего ответа. Восстановленный текст подставляется черновиком ответов (recordings.answer_draft): его же
+    читают transcript.load и пакет; в файловом режиме — состояние пакета из файлов в том же виде."""
+    if restored is None:
+        return P.apply_free(json_path, markdown, {aid: answer}, dry_run=True)
+    import recordings
+    state = recordings.read_review_pack_state(json_path) if in_store else \
+        {**store, "manifest": man, "version": store.get("version", 0)}
+    with recordings.answer_draft(json_path, restored, state, {}):
+        return P.apply_free(json_path, markdown, {aid: answer}, dry_run=True)
+
+
+def apply_plan(json_path, markdown):
+    """Н-9, PR В (эскиз 7, слово владельца 28.11): список перед «Применить» — что изменится, что останется как
+    было, что не впишется. Без записи; те же проверки, что у «Применить» и предпросмотра (answer_guard,
+    preflight_answers, apply_free с dry_run). -> {"rows": [{id, group, …}]}; group: change | keep | refresh |
+    blocked. refresh — слова места изменились: после «Применить» по месту будет новая редакция карточки
+    (core.refresh_unapplicable_cards, только хранение в базе); blocked — нужно действие человека (ответ за словами места, ответы двух
+    карточек на одни слова: не впишется ни один)."""
+    import transcript as T
+    man = P.manifest(json_path) or {}
+    items = {it.get("id"): it for it in man.get("items") or []}
+    store = P.answers_state(json_path, {"answers": {}})
+    states = P.answer_states_of(store, man)
+    applied = P._applied_map(store)
+    free = P.free_answers(json_path)
+    decisions, drep = P.decisions(json_path)
+    retry = {d.get("id") for d in decisions} | set(free)
+    replace = set(drep.get("replace") or [])
+    numbers = {it.get("id"): n for n, it in enumerate(man.get("items") or [], 1)}
+    # T257b-4: решения нет не по выбору человека, а по отказу проверки decisions — та же причина, что даст «Применить»
+    refused = {aid: (drep.get("source_conflict_why") or {}).get(aid) or drep.get("source_conflict")
+               or P.OUTCOME_REASONS["source_conflict"] for aid in drep.get("source_conflict_ids") or []}
+    refused.update({aid: P.OUTCOME_REASONS["not_heard"] for aid in drep.get("not_heard") or []})
+    refused.update({u.get("id"): u.get("why") or P.OUTCOME_REASONS["undo_conflict"]
+                    for u in drep.get("undo_conflicts") or [] if u.get("id")})
+    retry |= set(refused)                   # T257c-1: повторный отказ — в списке с причиной, а не пропадает
+
+    def listed(aid):
+        state = (states.get(aid) or {}).get("state")
+        if aid not in store.get("answers", {}):
+            return False
+        if state == "skipped":      # пропуск, уже прошедший «Применить», в списке не нужен: отметка та же
+            return applied.get(aid) != P._sig(store["answers"][aid])
+        return state in PLAN_WAITING or (state in PLAN_RETRY and aid in retry)
+    waiting = [it["id"] for it in man.get("items") or [] if listed(it["id"])]
+    if not waiting:
+        return {"rows": []}
+    data = T.load(json_path)
+    places = {r.get("id"): r for r in data.get("review") or []}
+    import recordings
+    in_store = recordings.read_review_pack_state(json_path) is not None     # файловый режим: дособирает агент
+    partners = {}
+    for conflict in P.preflight_answers(json_path, markdown, decisions, free):
+        for aid in conflict["cards"]:
+            partners.setdefault(aid, set()).update(c for c in conflict["cards"] if c != aid)
+    rows = []
+    for aid in waiting:
+        answer = store["answers"][aid]
+        place = places.get(aid) or items[aid]
+        row = {"id": aid}
+        if answer.get("kind") == "skip":
+            rows.append({**row, "group": "keep", "kind": "skip"})
+            continue
+        guard = P.answer_guard(json_path, markdown, aid, answer) if answer.get("kind") != "revert" else None
+        if not guard and aid in replace and in_store and answer.get("kind") == "free" and P.free_outside_card(
+                json_path, markdown, items[aid], places.get(aid) or {}, data, aid, answer, replacing=True):
+            guard = P.FREE_OUTSIDE              # T257b-1: как в «Применить» — замена проверяется до снятия прежнего
+        if guard:
+            renew = False
+            if guard != P.FREE_OUTSIDE and aid in places and in_store:   # будет ли новая редакция (append_cards)
+                q = {k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note")
+                     if items[aid].get(k) is not None}
+                new, _ = P._card(T, data, places[aid], {**q, "id": aid})
+                renew = new is not None and not P._same_question(items[aid], new)
+            rows.append({**row, "group": "refresh" if renew else "blocked", "why": guard})
+            continue
+        if aid in partners:
+            rows.append({**row, "group": "blocked", "partners": sorted(partners[aid])})
+            continue
+        view, spot, undone = data, place, None
+        if aid in replace:
+            # T257b-1: «Применить» сначала снимает прежний ответ по снимку, новый вносит в восстановленное место
+            undone = T.undo_preview(json_path, aid, (store.get("undo_snapshots") or {}).get(aid))
+            if not undone.get("reverted"):
+                rows.append({**row, "group": "blocked", "why": P.REPLACE_REFUSED.format(n=numbers.get(aid, "?"))})
+                continue
+            view = {**data, "segments": undone["segments"], "review": undone["review"]}
+            spot = next((r for r in undone["review"] if r.get("id") == aid), place)
+        if aid in free:
+            dry = _free_dry(json_path, markdown, aid, free[aid], view if undone else None, store, man, in_store)
+            human = [h["why"] for h in dry.get("left_to_human") or [] if h.get("id") == aid]
+            failed = bool(human or dry.get("not_found") or (undone and aid not in (dry.get("successful_ids") or [])))
+            if failed and undone and not in_store:
+                # файловый режим: снятый прежний ответ назад не возвращается — в тексте будет восстановленное место
+                rows.append({**row, "group": "change", "was_now": f"{_words(data, place)} → {_words(view, spot)}",
+                             "context": _context(view, spot, _words(view, spot))})
+                continue
+            if failed:                                # программа не впишет ответ сама: место останется человеку
+                rows.append({**row, "group": "blocked", "why": human[0] if human else
+                             "слова этой карточки не найдены в нынешнем тексте" if dry.get("not_found") else
+                             P.OUTCOME_REASONS["not_applied"]})
+                continue
+            one = (dry.get("cards") or [{}])[0]
+            was_now = one.get("was_now") or ""
+            if not was_now and aid in (dry.get("confirm_as_is") or []):
+                # T257c-2: ответ совпал со словами места — они остаются, место закрывается «как есть»
+                was_now = f"{_words(data, place)} → {_words(view, spot)}"
+            center = was_now.split(" → ", 1)[1] if " → " in was_now else free[aid].get("text", "")
+            rows.append({**row, "group": "change", "was_now": was_now, "warnings": one.get("warnings") or [],
+                         "context": _context(view, spot, center)})
+            continue
+        decision = next((d for d in decisions if d.get("id") == aid), None)
+        if decision is None and aid in drep.get("pending_new", []):
+            # T257-3: новый выбор поверх внесённого, а снимка для снятия прежнего нет — не впишется
+            rows.append({**row, "group": "blocked", "why": P.OUTCOME_REASONS["pending_new"]})
+            continue
+        if decision is not None and "_undo_snapshot" in decision:
+            # T257-6: отмена — удастся ли восстановление сейчас и что будет в тексте после неё
+            undo = T.undo_preview(json_path, aid, decision["_undo_snapshot"])
+            if not undo.get("reverted"):
+                why = undo.get("conflict") or ""
+                rows.append({**row, "group": "blocked", "why": P.UNDO_LATER_EDIT
+                             if decision["_undo_snapshot"] and why.startswith("нет снимка или после ответа") else why})
+                continue
+            after = {**data, "segments": undo["segments"], "review": undo["review"]}
+            back = next((r for r in undo["review"] if r.get("id") == aid), place)
+            was = " ".join(w.get("w", "") for w in P._place_words(data, place))
+            now = " ".join(w.get("w", "") for w in P._place_words(after, back))
+            rows.append({**row, "group": "change", "was_now": f"{was} → {now}",
+                         "context": _context(after, back, now)})
+            continue
+        if decision is None and aid in refused:     # T257b-4: выбор человека не принят — не «оставили прежнее»
+            rows.append({**row, "group": "blocked", "why": refused[aid]})
+            continue
+        if decision is None:                      # ответ не меняет стенограмму (отрицание, «оставить как есть»)
+            rows.append({**row, "group": "keep", "kind": "kept"})
+            continue
+        center = decision.get("text") or _words(view, spot)
+        rows.append({**row, "group": "change", "context": _context(view, spot, center)})
+    return {"rows": rows}
 
 
 def legacy_clip(json_path, rel):
@@ -316,7 +513,7 @@ def main():
             u = self._path(post=True)
             if u is None:
                 return
-            if u not in ("api/answer", "api/voice", "api/apply", "api/preview", "api/event"):
+            if u not in ("api/answer", "api/voice", "api/apply", "api/preview", "api/plan", "api/event"):
                 return self._refuse(404, {"error": "не найдено"})
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             types = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/wav": "wav"}
@@ -347,6 +544,14 @@ def main():
                     with lock:
                         result = preview_answer(a.json_path, a.markdown, obj["id"], obj["text"])
                     return self._send(200, result)
+                if u == "api/plan":                 # Н-9, PR В: список перед «Применить», без записи
+                    obj = json.loads(body.decode("utf-8"))
+                    if not isinstance(obj, dict) or obj.get("version") != (P.manifest(a.json_path) or {}).get("version"):
+                        return self._send(400, {"error": "версия пакета изменилась"})
+                    if not a.markdown:
+                        return self._send(400, {"error": "путь к Markdown не указан; запустите страницу через review-page"})
+                    with lock:
+                        return self._send(200, apply_plan(a.json_path, a.markdown))
                 if u == "api/apply":
                     obj = json.loads(body.decode("utf-8"))
                     if not isinstance(obj, dict) or obj.get("version") != (P.manifest(a.json_path) or {}).get("version"):
@@ -356,6 +561,8 @@ def main():
                     import core
                     with lock:
                         rep = core.apply_answers_files(a.json_path, a.markdown)
+                        # Н-9, PR В: слова места изменились — по месту сразу новая редакция карточки
+                        rep = core.refresh_unapplicable_cards(a.json_path, rep)
                     return self._send(200, rep)
                 if u == "api/answer":
                     ans = json.loads(body.decode("utf-8"))

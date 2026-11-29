@@ -394,7 +394,8 @@ def _contradiction_options(T, data, it):
     opts = [{"label": f"Оставить подтверждённое: «{confirmed.get('text', '')}» ({_who(T, confirmed)})",
              "decision": {"contradiction": "keep"}}]
     for p in proposals[-(2 if raw_needed else 3):]:
-        opts.append({"label": f"Принять новое: «{p['text']}» ({_who(T, p)})",
+        opts.append({"label": f"Принять новое: «{p['text']}» ({_who(T, p)}" +
+                          (f"; причина: {p['note']}" if p.get("note") else "") + ")",
                      "decision": {"text": p["text"], "contradiction": "accept", "proposal": p["key"],
                                   **({"speaker": p["speaker"]} if p.get("speaker") else {})}})
     if raw_needed:
@@ -1068,14 +1069,16 @@ def _append_plan(T, data, man, store, cards, only=None, stale=frozenset()):
     return plan, skipped
 
 
-def append_cards(json_path, cards, *, actor="model"):
+def append_cards(json_path, cards, *, actor="model", only=None):
     """Дописать порцию карточек в собранный пакет записи в базе (PR 17а): version прежняя, ответы, отметки
     применения, снимки отмены и события прежних карточек остаются. Место, у которого карточка уже есть, —
     skipped «уже в пакете», кроме карточек с неприменимым ответом (APPEND_REFRESH: новая редакция, как в
     upsert_cards) и ожидающих противоречий (дописываются сами, как в build). Клипы режутся до замка во временные
     <id>.<uuid>.part.mp3; под замком ответов карточка строится заново и сверяется с заготовкой: не совпала —
     skipped «место изменилось». Ревизия разбора не сравнивается. storage.Conflict («Применить» записало
-    стенограмму) — фаза под замком повторяется один раз. -> отчёт upsert_cards; None — пакет другой записи."""
+    стенограмму) — фаза под замком повторяется один раз. only — дописывать только эти карточки, без ожидающих
+    противоречий (T257-1: обновление после «Применить» трогает лишь места неудавшихся ответов).
+    -> отчёт upsert_cards; None — пакет другой записи."""
     import recordings
     import storage
     import transcript as T
@@ -1091,7 +1094,7 @@ def append_cards(json_path, cards, *, actor="model"):
     clips_rel = _pack_clips_dir(man, True)
     folder = pd / clips_rel
     src = Path(data.get("file") or "")
-    plan, skipped = _append_plan(T, data, man, answers_state(json_path), cards,
+    plan, skipped = _append_plan(T, data, man, answers_state(json_path), cards, only=only,
                                  stale=source_unavailable_ids(man, transcript_revisions(json_path)))
     parts = []
     try:
@@ -2009,7 +2012,12 @@ def _apply_free_locked(json_path, md_path, free, dry_run=False):
                "relabel": 0, "replace": 0, "insert": 0}
     items = {r["id"]: r for r in data.get("review") or []}
     confirmed, confirm_refusals = [], {}
-    if not dry_run:
+    if dry_run:
+        # T257c-2: ответ совпал со словами паузы — «Применить» закроет открытое место тем же путём, что «как есть»;
+        # без записи этот шаг не выполняется, отказ вложенного «как есть» не предсказывается
+        confirmed = [r["id"] for r in reports if r.get("confirm_as_is") and r["id"] not in blocked
+                     and r["id"] in items and T.place_unresolved(items[r["id"]])]
+    else:
         # ответ совпал со словами, уже стоящими в паузе: открытое место закрывается тем же путём, что «как есть»
         now_places = {r["id"]: r for r in T.load(json_path).get("review") or []}
         still_open = {rid for rid, r in now_places.items() if T.place_unresolved(r)}
@@ -2057,8 +2065,11 @@ def _apply_free_locked(json_path, md_path, free, dry_run=False):
             "cards": [{"id": r["id"], "answer": r["answer"], "kind": r["kind"],
                        "was_now": rep["cards"].get(r["id"], {}).get("before", "") + " → " +
                        rep["cards"].get(r["id"], {}).get("after", "") if r["id"] in rep["cards"] else None,
-                       "applied": r["applied"], "inserted": r["inserted"], "typos": r["typos"]} for r in reports],
+                       "applied": r["applied"], "inserted": r["inserted"], "typos": r["typos"],
+                       **({"warnings": r["warnings"], "warnings_done": r.get("warnings_done") or r["warnings"]}
+                          if r.get("warnings") else {})} for r in reports],
             "closed_via": closed, "conflicts": conflicts, "left_to_human": human, "hints": sorted(hint_ids),
+            **({"confirm_as_is": confirmed} if dry_run else {}),
             "successful_ids": [r["id"] for r in reports if (r["id"] in rep["cards"] or r["id"] in confirmed)
                                and r["id"] not in rep["failed"] and r["id"] not in conflict_ids
                                and not r.get("human")

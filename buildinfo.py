@@ -23,6 +23,9 @@ ROOT_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 DOC_FILES = (
     "docs/model-download-certificate.md", "docs/2026-11-17-p3-workflow-handoff.md",
     "docs/2026-11-17-p4-opencode-openai-handoff.md", "docs/2026-11-17-p5-screen-handoff.md",
+    "docs/guide-install.md", "docs/guide-usage.md", "docs/guide-processing.md", "docs/guide-cards.md",
+    "docs/guide-voices.md", "docs/guide-data.md", "docs/guide-settings.md", "docs/guide-tests.md",
+    "docs/guide-mcp-clients.md",
 )
 SUPPORT_DIRS = ("tools", "tests", "examples")
 SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")

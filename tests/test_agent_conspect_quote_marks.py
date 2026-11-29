@@ -153,7 +153,7 @@ class AgentConspectMarksTests(unittest.TestCase):
 
     def test_documents_name_the_marks_and_keys(self):
         import server
-        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+        readme = (Path(__file__).resolve().parent.parent / "docs" / "guide-usage.md").read_text(encoding="utf-8")
         for text in (server.conspect_link.__doc__, readme):
             self.assertIn(UNCHECKED, text)
             self.assertIn("review_unchecked", text)

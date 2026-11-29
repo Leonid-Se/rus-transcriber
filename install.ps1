@@ -923,6 +923,15 @@ if ($Source -ne $Target) {
     Copy-Checked (Join-Path $Source "docs\2026-11-17-p3-workflow-handoff.md") (Join-Path $docsTarget "2026-11-17-p3-workflow-handoff.md")
     Copy-Checked (Join-Path $Source "docs\2026-11-17-p4-opencode-openai-handoff.md") (Join-Path $docsTarget "2026-11-17-p4-opencode-openai-handoff.md")
     Copy-Checked (Join-Path $Source "docs\2026-11-17-p5-screen-handoff.md") (Join-Path $docsTarget "2026-11-17-p5-screen-handoff.md")
+    Copy-Checked (Join-Path $Source "docs\guide-install.md") (Join-Path $docsTarget "guide-install.md")
+    Copy-Checked (Join-Path $Source "docs\guide-usage.md") (Join-Path $docsTarget "guide-usage.md")
+    Copy-Checked (Join-Path $Source "docs\guide-processing.md") (Join-Path $docsTarget "guide-processing.md")
+    Copy-Checked (Join-Path $Source "docs\guide-cards.md") (Join-Path $docsTarget "guide-cards.md")
+    Copy-Checked (Join-Path $Source "docs\guide-voices.md") (Join-Path $docsTarget "guide-voices.md")
+    Copy-Checked (Join-Path $Source "docs\guide-data.md") (Join-Path $docsTarget "guide-data.md")
+    Copy-Checked (Join-Path $Source "docs\guide-settings.md") (Join-Path $docsTarget "guide-settings.md")
+    Copy-Checked (Join-Path $Source "docs\guide-tests.md") (Join-Path $docsTarget "guide-tests.md")
+    Copy-Checked (Join-Path $Source "docs\guide-mcp-clients.md") (Join-Path $docsTarget "guide-mcp-clients.md")
     # tools — проверка качества и check_repo.py; tests — для самопроверки (self_check);
     # examples — вымышленный пример группы. Это копии комплекта программы: файлы комплекта
     # перезаписываются поверх. Папки целиком установщик не удаляет: лишнее убирается только
@@ -1150,7 +1159,7 @@ if ($Token) {
 } elseif ($savedToken) {
     Write-Host "  пропущено: останется сохранённый токен из настроек приложения ИИ-агента" -ForegroundColor DarkGray
 } else {
-    Write-Host "  пропущено: допишите HF_TOKEN в настройки приложения ИИ-агента позже (см. README)" -ForegroundColor Yellow
+    Write-Host "  пропущено: допишите HF_TOKEN в настройки приложения ИИ-агента позже (см. docs/guide-install.md, шаг 2)" -ForegroundColor Yellow
 }
 }
 

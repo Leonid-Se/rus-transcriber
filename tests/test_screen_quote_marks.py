@@ -337,7 +337,7 @@ class AgentReportTests(unittest.TestCase):
         for tool in (server.conspect_link, server.conspect_link_selected):
             self.assertIn("overlap_unchecked", tool.__doc__)
             self.assertIn("unlinked", tool.__doc__)
-        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
+        readme = (Path(__file__).resolve().parent.parent / "docs" / "guide-usage.md").read_text(encoding="utf-8")
         self.assertIn("не прослушано", readme)
         self.assertIn("in_doubt", readme)
 

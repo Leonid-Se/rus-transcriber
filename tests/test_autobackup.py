@@ -44,6 +44,46 @@ def local(day, hour, minute=0, second=0):
     return datetime(day.year, day.month, day.day, hour, minute, second, tzinfo=TZ)
 
 
+class FailureStatusLockTests(unittest.TestCase):
+    def test_failure_leaves_mirror_status_intact_while_another_operation_holds_lock(self):
+        import automirror
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            failure, mirror = autobackup.Folder(path), autobackup.Folder(path)
+            mirror.prepare()
+            self.assertTrue(mirror.try_lock())
+            try:
+                automirror._save(mirror, {"last_success": "synthetic"})
+                with mock.patch.object(failure, "load_status", wraps=failure.load_status) as read:
+                    failure.record_failure("unverified")
+                    read.assert_not_called()
+                self.assertEqual(mirror.load_status(), {"mirror": {"last_success": "synthetic"}})
+            finally:
+                mirror.unlock()
+            failure.record_failure("unverified")
+            status = mirror.load_status()
+            self.assertEqual(status["mirror"], {"last_success": "synthetic"})
+            self.assertEqual(status["last_failure"]["kind"], "unverified")
+            self.assertTrue(mirror.try_lock())
+            mirror.unlock()
+
+    def test_recording_failure_does_not_release_callers_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.sqlite3"
+            folder, other = autobackup.Folder(path), autobackup.Folder(path)
+            folder.prepare()
+            self.assertTrue(folder.try_lock())
+            try:
+                folder.record_failure("suspect")
+                self.assertEqual(folder.load_status()["last_failure"]["kind"], "suspect")
+                acquired = other.try_lock()
+                other.unlock()
+                self.assertFalse(acquired)
+            finally:
+                folder.unlock()
+
+
 class SnapshotTimeoutTests(unittest.TestCase):
     def test_locked_source_times_out_and_removes_only_staged_file(self):
         with tempfile.TemporaryDirectory() as tmp:

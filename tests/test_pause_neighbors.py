@@ -482,12 +482,12 @@ class PauseSqliteGuardTests(PauseCase):
         data = pause_result()
         manifest = {"items": [{"id": "r1", "t1": 1.0, "t2": 2.0, "reasons": ["missed"]}]}
         state = {"answers": {"r1": {"kind": "option", "option": 0}}}
-        self.assertEqual(core._answer_revision_conflicts(data, manifest, state, copy.deepcopy(data), sqlite=True), {})
+        self.assertEqual(core._answer_revision_conflicts(data, manifest, state, copy.deepcopy(data)), {})
         changed = copy.deepcopy(data)
         changed["segments"][0]["words"].insert(1, word("w4", "ага", 1.4, 1.6))
-        self.assertIn("r1", core._answer_revision_conflicts(changed, manifest, state, data, sqlite=True))
+        self.assertIn("r1", core._answer_revision_conflicts(changed, manifest, state, data))
         bad = {"items": [{"id": "r1", "t1": None, "t2": 2.0, "reasons": ["missed"]}]}
-        self.assertIn("r1", core._answer_revision_conflicts(data, bad, state, copy.deepcopy(data), sqlite=True))
+        self.assertIn("r1", core._answer_revision_conflicts(data, bad, state, copy.deepcopy(data)))
 
 
 class ListeningFingerprintTests(PauseCase):

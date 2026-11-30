@@ -35,7 +35,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 
 PAD_BEFORE = 3.5     # клип начинается за 3,5 с до места (было 1,5)
@@ -188,6 +188,7 @@ REBUILD_GROUPS = {
                                "source_conflict", "not_found", "not_applied", "undo_conflict", "listen_mismatch",
                                "not_heard"}),
 }
+LEGACY_TRIED_ANSWER_STATES = REBUILD_GROUPS["waiting"] | REBUILD_GROUPS["unapplicable"]
 # что сделать человеку с ждущим ответом, чтобы пересборка стала возможной
 REBUILD_EXIT = {
     "saved": "нажмите «Применить сохранённые ответы»",
@@ -646,29 +647,24 @@ def build(json_path, items, base_url_note=None):
     Заменить или дописать карточки, не меняя version и не теряя ответов, — upsert_cards.
     При хранении в базе (PR 17-Б): есть ответы, ждущие «Применить», — RebuildRefused; проверка и запись идут под
     замком ответов, клипы режутся до него в свою папку, при отказе или ошибке она удаляется. В отчёте —
-    unapplicable и undo_lost (rebuild_check). Файловый режим — прежний, без проверки."""
+    unapplicable и undo_lost (rebuild_check)."""
     import transcript as T
     data = T.load(json_path)
-    import recordings
-    sqlite_mode = recordings.read_review_pack_state(json_path) is not None
     src = Path(data.get("file") or "")
     if not src.exists():
         raise RuntimeError(f"исходная запись не найдена: {src}")
     review = {it["id"]: it for it in data.get("review") or []}
     pd = pack_dir(json_path)
-    clips_dir = pd / "clips"
-    if sqlite_mode:
-        clips_dir = clips_dir / uuid.uuid4().hex
+    clips_dir = pd / "clips" / uuid.uuid4().hex
     clips_dir.mkdir(parents=True, exist_ok=True)
     try:
-        return _build_pack(json_path, items, T, data, sqlite_mode, src, review, pd, clips_dir)
+        return _build_pack(json_path, items, T, data, src, review, pd, clips_dir)
     except BaseException:
-        if sqlite_mode:                # папка только этой сборки: клипы открытого пакета лежат в своей
-            shutil.rmtree(clips_dir, ignore_errors=True)
+        shutil.rmtree(clips_dir, ignore_errors=True)
         raise
 
 
-def _build_pack(json_path, items, T, data, sqlite_mode, src, review, pd, clips_dir):
+def _build_pack(json_path, items, T, data, src, review, pd, clips_dir):
     out, skipped = [], []
     listed = {q.get("id") for q in items}
     items = list(items) + [{"id": i["id"]} for i in data.get("review") or []
@@ -682,29 +678,10 @@ def _build_pack(json_path, items, T, data, sqlite_mode, src, review, pd, clips_d
         if manifest_item is None:
             skipped.append({"id": it["id"], "why": times})
             continue
-        clip = clips_dir / (f"{len(out)}.mp3" if sqlite_mode else f"{it['id']}.mp3")
+        clip = clips_dir / f"{len(out)}.mp3"
         out.append(_attach_clip(manifest_item, times, src, clip, pd, strict=True))
     body = json.dumps(out, ensure_ascii=False, sort_keys=True)
     version = time.strftime("%Y%m%d%H%M%S-") + hashlib.sha1(body.encode()).hexdigest()[:6]
-    if not sqlite_mode:
-        # прежние вопросы — часть истории ответов: manifest сохраняется рядом с архивом ответов,
-        # а фрагменты, на которые ссылаются сохранённые манифесты (и истории их карточек), не удаляются
-        old = _read(pd / "manifest.json", None)
-        if isinstance(old, dict) and old.get("version") and old.get("version") != version:
-            archived = pd / f"manifest.{old['version']}.json"
-            if not archived.exists():
-                _write(archived, old)
-        keep = {f"{r['id']}.mp3" for r in out}
-        for kept in pd.glob("manifest.*.json"):
-            for row in (_read(kept, {}) or {}).get("items") or []:
-                if not isinstance(row, dict):
-                    continue
-                for ref in [row] + [h for h in row.get("history") or [] if isinstance(h, dict)]:
-                    if ref.get("clip"):
-                        keep.add(Path(ref["clip"]).name)
-        for f in clips_dir.glob("*.mp3"):
-            if f.name not in keep:
-                f.unlink()
     man = {"version": version, "pack_rev": 0, "job_json": str(json_path), "audio": src.name,
            "audio_sha256": data.get("audio_sha256"),
            "recording_id": data.get("recording_id"), "source_revision": data.get("source_revision"),
@@ -712,24 +689,21 @@ def _build_pack(json_path, items, T, data, sqlite_mode, src, review, pd, clips_d
            "clips_dir": clips_dir.relative_to(pd).as_posix(), "items": out}
     # в базе состояние пакета читается, проверяется и пишется под замком ответов: ответ, сохранённый страницей
     # после ранней проверки, виден здесь (PR 17-Б); порядок замков — ответы, затем запись, как у upsert_cards
-    with _answers_lock(json_path) if sqlite_mode else nullcontext():
-        return _build_write(json_path, data, sqlite_mode, pd, clips_dir, out, skipped, version, man)
+    with _answers_lock(json_path):
+        return _build_write(json_path, data, pd, clips_dir, out, skipped, version, man)
 
 
-def _build_write(json_path, data, sqlite_mode, pd, clips_dir, out, skipped, version, man):
+def _build_write(json_path, data, pd, clips_dir, out, skipped, version, man):
     ans = _read_answers(json_path, {})
-    guard = rebuild_check(ans, ans.get("manifest") or {}) if sqlite_mode else None
-    if guard and guard["waiting"]:
+    guard = rebuild_check(ans, ans.get("manifest") or {})
+    if guard["waiting"]:
         raise RebuildRefused(guard["waiting"])
-    if sqlite_mode and ans.get("_expected_versions") != {
+    if ans.get("_expected_versions") != {
             "source_revision": data.get("source_revision"),
             "review_revision": data.get("review_revision")}:
         import storage
         raise storage.Conflict("recording changed while building review pack")
     if ans.get("version") != version:          # прежние ответы — к прежним вопросам; храним для истории
-        if (not sqlite_mode and
-                (ans.get("answers") or ans.get("interaction_events") or ans.get("application_events"))):
-            _write(pd / f"answers.{ans.get('version', 'old')}.json", ans)
         expected_versions = ans.get("_expected_versions")
         # прослушанные отрезки — факт о звуке записи, не о вопросах: переходят в новый пакет (раздел 10)
         heard = _heard_carried(ans, man)
@@ -739,13 +713,10 @@ def _build_write(json_path, data, sqlite_mode, pd, clips_dir, out, skipped, vers
     ans["version"] = version
     ans["manifest"] = man
     _write_answers(json_path, ans)
-    if not sqlite_mode:
-        _write(pd / "manifest.json", man)
     shutil.copyfile(HERE / "cards.html", pd / "cards.html")
     rep = {"pack": str(pd), "version": version, "items": len(out), "skipped": skipped,
            "clips_bytes": sum(f.stat().st_size for f in clips_dir.glob("*.mp3"))}
-    if guard is not None:
-        rep.update(unapplicable=guard["unapplicable"], undo_lost=guard["undo_lost"])
+    rep.update(unapplicable=guard["unapplicable"], undo_lost=guard["undo_lost"])
     return rep
 
 
@@ -766,14 +737,14 @@ def upsert_cards(json_path, cards, *, why, actor="system", only_if=None, reverte
             return _upsert_cards_locked(json_path, cards, why, only_if, frozenset(reverted))
 
 
-def _pack_clips_dir(man, sqlite_mode):
+def _pack_clips_dir(man):
     """Папка клипов пакета относительно папки пакета: из manifest, у пакетов до PR 13а — по клипам карточек."""
     if man.get("clips_dir"):
         return man["clips_dir"]
     for it in man.get("items") or []:
         if it.get("clip"):
             return Path(it["clip"]).parent.as_posix()
-    return "clips/" + uuid.uuid4().hex if sqlite_mode else "clips"
+    return "clips/" + uuid.uuid4().hex
 
 
 def _free_clip_name(folder, aid, rev):
@@ -846,8 +817,6 @@ def _put_card(store, items, index, old, new, applied, why, rep, reverted=False):
 # пакет — до APPEND_LIMIT карточек (В-5). Только при хранении записей в базе (указание владельца a1093cd).
 APPEND_LIMIT = 200
 APPEND_REFRESH = frozenset({"apply_conflict", "source_conflict", "not_found", "not_applied", "listen_mismatch"})
-APPEND_FILES_REFUSAL = ("Дописывание карточек доступно только при хранении записей в базе; "
-                        "полная пересборка — rebuild=true")
 APPEND_CHANGED = "место изменилось во время сборки, повторите порцию"
 
 
@@ -878,7 +847,34 @@ def source_unavailable_ids(man, revisions):
             if card_source_revision(it, man) not in revisions}
 
 
-def answer_revision_conflicts(current, manifest, state, source, *, sqlite, sources=None):
+def _select_card_words(data, ids):
+    rows = [(word, segment.get("speaker"))
+            for segment in (data or {}).get("segments") or []
+            for word in segment.get("words") or []]
+    positions = [i for i, (word, _) in enumerate(rows) if word.get("word_id") in ids]
+    if (len(set(ids)) != len(ids) or len(positions) != len(ids) or not positions or
+            positions != list(range(positions[0], positions[0] + len(ids))) or
+            [rows[i][0].get("word_id") for i in positions] != ids):
+        return None
+    return [rows[i] for i in positions]
+
+def legacy_answer_revision_conflicts(current, manifest, state):
+    """Проверить сохранённые ID слов при чтении пакета старого формата."""
+    import transcript
+    applied = _applied_map(state)
+    answers = state.get("answers") or {}
+    conflicts = {}
+    for item in manifest.get("items") or []:
+        aid = item.get("id")
+        ids = item.get("word_ids")
+        if (ids and not transcript.is_gap_place(item) and aid not in applied
+                and answer_is_current(answers.get(aid), item)
+                and _select_card_words(current, ids) is None):
+            conflicts[aid] = WORDS_CHANGED
+    return conflicts
+
+
+def answer_revision_conflicts(current, manifest, state, source, *, sources=None):
     """Карточки, ответ которых «Применить» не внесёт: слова места изменились после сборки карточки или её версии
     стенограммы нет в базе. -> {id: причина}. Перенесено из core без изменений логики (КН-14: та же проверка
     в «Предпросмотре»)."""
@@ -890,17 +886,6 @@ def answer_revision_conflicts(current, manifest, state, source, *, sqlite, sourc
     def snapshot(word, speaker):
         return (word.get("word_id"), word.get("w"), word.get("edited"),
                 word.get("provenance") or {}, speaker)
-
-    def select(data, ids):
-        rows = [(word, segment.get("speaker"))
-                for segment in (data or {}).get("segments") or []
-                for word in segment.get("words") or []]
-        positions = [i for i, (word, _) in enumerate(rows) if word.get("word_id") in ids]
-        if (len(set(ids)) != len(ids) or len(positions) != len(ids) or not positions or
-                positions != list(range(positions[0], positions[0] + len(ids))) or
-                [rows[i][0].get("word_id") for i in positions] != ids):
-            return None
-        return [snapshot(*rows[i]) for i in positions]
 
     def select_by_time(data, item):
         # Тем же правилом, что и ответ: _find_span по началу слова с допуском 0,01 с.
@@ -930,26 +915,27 @@ def answer_revision_conflicts(current, manifest, state, source, *, sqlite, sourc
             continue
         # Карточка, заменённая или дописанная позже сборки пакета, сверяется с ревизией, по которой собрана.
         revision = card_source_revision(item, manifest)
-        if sqlite and revision != manifest.get("source_revision"):
+        if revision != manifest.get("source_revision"):
             source = (sources or {}).get(revision)
         else:
             source = base_source
-        if sqlite and source is None:
+        if source is None:
             conflicts[aid] = SOURCE_UNAVAILABLE
             continue
         if not ids:
             # Старый вид карточки: ответ ищет место по времени. Сравниваем ровно те
             # слова, которые он перезапишет, включая говорящего и все измерения provenance.
-            if sqlite and (gap or "word_ids" not in item):
+            if gap or "word_ids" not in item:
                 pick = select_pause if gap else select_by_time
                 actual = pick(current, item)
                 original = pick(source, item)
                 if actual is None or original is None or actual != original:
                     conflicts[aid] = WORDS_CHANGED
             continue
-        actual = select(current, ids)
-        original = select(source, ids) if sqlite else actual
-        if actual is None or original is None or actual != original:
+        actual = _select_card_words(current, ids)
+        original = _select_card_words(source, ids)
+        if (actual is None or original is None
+                or [snapshot(*row) for row in actual] != [snapshot(*row) for row in original]):
             conflicts[aid] = WORDS_CHANGED
     return conflicts
 
@@ -1013,7 +999,6 @@ def answer_guard(json_path, md, aid, answer):
     ответ за пределами слов карточки (free_outside_card, только при хранении в базе — как в «Применить»).
     Только чтение. Ответ поверх внесённого не проверяется (так и в «Применить»: его держит правило over_applied)."""
     import recordings
-    import transcript
     man = manifest(json_path) or {}
     items = {it.get("id"): it for it in man.get("items") or []}
     item = items.get(aid)
@@ -1021,14 +1006,11 @@ def answer_guard(json_path, md, aid, answer):
         return None
     state = dict(answers_state(json_path, {"answers": {}}), answers={aid: dict(answer, rev=card_rev(item))})
     store, binding = recordings.open_for_document(json_path, readonly=True)
-    if store is None:
-        why = answer_revision_conflicts(transcript.load(json_path), man, state, None, sqlite=False).get(aid)
-        return with_next_step(why, _place(transcript.load(json_path), aid), _card_number(man, aid)) if why else None
     try:
         rid = binding["recording_id"]
         current = recordings.load_recording(store, rid)
         why = answer_revision_conflicts(current, man, state, source_snapshot(store, rid, man.get("source_revision")),
-                                        sqlite=True, sources=item_sources(store, rid, man)).get(aid)
+                                        sources=item_sources(store, rid, man)).get(aid)
         if not why and _applied_map(state).get(aid) != _sig(state["answers"][aid]) and \
                 answer_touches_words(answer, item):
             import legacy_anchors        # S24: место из переноса с неверной привязкой — как в «Применить»
@@ -1130,8 +1112,6 @@ def append_cards(json_path, cards, *, actor="model", only=None):
     import recordings
     import storage
     import transcript as T
-    if recordings.read_review_pack_state(json_path) is None:
-        raise RuntimeError(APPEND_FILES_REFUSAL)
     man = manifest(json_path)
     if not man:
         raise RuntimeError("пакет разбора не собран: сначала build_review_pack")
@@ -1139,7 +1119,7 @@ def append_cards(json_path, cards, *, actor="model", only=None):
     if man.get("recording_id") and man["recording_id"] != data.get("recording_id"):
         return None
     pd = pack_dir(json_path)
-    clips_rel = _pack_clips_dir(man, True)
+    clips_rel = _pack_clips_dir(man)
     folder = pd / clips_rel
     src = Path(data.get("file") or "")
     plan, skipped = _append_plan(T, data, man, answers_state(json_path), cards, only=only,
@@ -1236,13 +1216,12 @@ def _upsert_cards_locked(json_path, cards, why, only_if=None, reverted=frozenset
     if man.get("recording_id") and man["recording_id"] != data.get("recording_id"):
         raise RuntimeError("пакет относится к другой стенограмме")
     store = _read_answers(json_path, {"version": man["version"], "answers": {}, "conflicts": [], "rejected": []})
-    sqlite_mode = "_expected_versions" in store
-    if sqlite_mode and store["_expected_versions"] != {"source_revision": data.get("source_revision"),
+    if store["_expected_versions"] != {"source_revision": data.get("source_revision"),
                                                         "review_revision": data.get("review_revision")}:
         import storage
         raise storage.Conflict("recording changed while updating review pack")
     pd = pack_dir(json_path)
-    clips_rel = _pack_clips_dir(man, sqlite_mode)
+    clips_rel = _pack_clips_dir(man)
     src = Path(data.get("file") or "")
     review = {it["id"]: it for it in data.get("review") or []}
     items = list(man.get("items") or [])
@@ -1284,12 +1263,6 @@ def _upsert_cards_locked(json_path, cards, why, only_if=None, reverted=frozenset
         return {"version": man["version"], "pack_rev": pack_rev, "written": False, **rep}
     man = dict(man, items=items, pack_rev=pack_rev + 1, clips_dir=clips_rel, updated=_now())
     store["manifest"] = man
-    if not sqlite_mode:
-        # manifest первым: при сбое между записями прежний ответ уже в истории карточки, а оставшийся
-        # в answers.json ответ прежней редакции не применяется (answer_is_current)
-        _write(pd / "manifest.json", man)
-        if not (pd / "cards.html").exists():
-            shutil.copyfile(HERE / "cards.html", pd / "cards.html")
     _write_answers(json_path, store)
     return {"version": man["version"], "pack_rev": man["pack_rev"], "written": True, **rep}
 
@@ -1372,19 +1345,15 @@ def _automation_diagnostic(data, item):
 def manifest(json_path):
     import recordings
     state = recordings.read_review_pack_state(json_path)
-    if state is not None:
-        return state.get("manifest")
-    return _read(pack_dir(json_path) / "manifest.json", None)
+    return state.get("manifest")
 
 
 def _read_answers(json_path, default):
     import recordings
     state = recordings.read_review_pack_state(json_path)
-    if state is not None:
-        if state.get("version") is None:
-            return {**default, "_expected_versions": state["_expected_versions"]}
-        return state
-    return _read(pack_dir(json_path) / "answers.json", default)
+    if state.get("version") is None:
+        return {**default, "_expected_versions": state["_expected_versions"]}
+    return state
 
 
 def answers_state(json_path, default=None):
@@ -1393,10 +1362,7 @@ def answers_state(json_path, default=None):
 
 def _write_answers(json_path, state):
     import recordings
-    result = recordings.write_review_pack_state(json_path, state)
-    if result is not None:
-        return result
-    return _write(pack_dir(json_path) / "answers.json", state)
+    return recordings.write_review_pack_state(json_path, state)
 
 
 def add_interaction_event(json_path, aid, version, event_type, session, rev=None):

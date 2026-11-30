@@ -310,7 +310,7 @@ class Risky(Base):
                 item.pop("source_revision", None)
                 item.pop("rev", None)
             review_pack._write_answers(jp, store)
-            old_dir = review_pack._pack_clips_dir(store["manifest"], True)
+            old_dir = review_pack._pack_clips_dir(store["manifest"])
             rep = self.append(jp)
             self.assertEqual((rep["version"], rep["pack_rev"], [r["id"] for r in rep["added"]]),
                              (version, 1, ["r3", "r4"]))

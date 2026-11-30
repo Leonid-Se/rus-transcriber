@@ -185,7 +185,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
         changed["segments"][0]["words"][:2] = reversed(changed["segments"][0]["words"][:2])
         cases.append(changed)
         for changed in cases:
-            self.assertIn("r1", core._answer_revision_conflicts(changed, manifest, state, source, sqlite=True))
+            self.assertIn("r1", core._answer_revision_conflicts(changed, manifest, state, source))
 
     def test_legacy_card_without_ids_blocks_late_edits(self):
         cases = [

@@ -1,10 +1,7 @@
 """Синтетические проверки журнала записи конспекта.
 
-У-2б: записи хранятся только в базе. Тесты файлового журнала пары файлов конспекта (`conspect._write_files_raw`,
-`recover_pending`) и файлового создания результата worker (`transcript.save_new`) проверяют код, недостижимый
-после выключателя: пропускаются с причиной и удаляются в У-3а вместе с этим кодом. Тесты, смысл которых есть и в
-базе (сборка и подтверждение после смены источника, гонки переименования и создания конспекта), идут на записи
-в базе."""
+Сценарии прямой файловой записи пропускаются после перехода на SQLite. Сборка и подтверждение после смены
+источника, гонки переименования и создания конспекта проверяются на записи в базе."""
 import os
 import subprocess
 import sys
@@ -24,8 +21,7 @@ import storage
 import transcript
 import db_record as DB  # У-2б: стенограмма — запись в базе
 
-FILE_JOURNAL = ("У-2б: файловый журнал пары файлов конспекта — только файловый режим, после выключателя код "
-                "недостижим; удалить в У-3а вместе с conspect._write_files_raw/recover_pending")
+FILE_JOURNAL = "Сценарий прямой файловой записи конспекта из прежнего режима"
 
 
 def shared_store(test, directory):
@@ -357,45 +353,3 @@ transcript.rename(sys.argv[1], sys.argv[2], {sys.argv[3]: sys.argv[4]})
             self.assertFalse(second.is_alive())
             self.assertFalse(errors)
             self.assertTrue(acquired.is_set())
-
-    def test_worker_creation_refuses_existing_or_newly_created_result(self):
-        with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            md = Path(directory) / "demo.transcript.md"
-            data = {"file": "demo.wav", "duration": "00:01", "speakers": [], "segments": []}
-            transcript.ensure_new_result(jp, md)
-            md.write_bytes(b"existing markdown")
-            with self.assertRaises(FileExistsError):
-                transcript.save_new(data, jp, md)
-            self.assertFalse(jp.exists())
-            self.assertEqual(md.read_bytes(), b"existing markdown")
-            with self.assertRaises(FileExistsError):
-                transcript.ensure_new_result(jp, md)
-
-    @unittest.skip("У-2б: файловое создание результата worker (transcript.save_new) недостижимо; в базе результат "
-                   "пишет recordings.commit_worker_result, занятые пути отказывает (test_recordings, "
-                   "collision_paths → Conflict); удалить в У-3а")
-    def test_two_worker_writers_do_not_overwrite(self):
-        with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            md = Path(directory) / "demo.transcript.md"
-            script = """
-import sys
-import transcript
-data = {'file': sys.argv[3], 'duration': '00:01', 'speakers': [], 'segments': []}
-try:
-    transcript.ensure_new_result(sys.argv[1], sys.argv[2])
-    print('ready', flush=True)
-    transcript.save_new(data, sys.argv[1], sys.argv[2])
-except FileExistsError:
-    sys.exit(3)
-"""
-            with conspect.write_lock(jp):
-                processes = [subprocess.Popen([sys.executable, "-B", "-c", script, str(jp), str(md), name],
-                                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                             for name in ("one.wav", "two.wav")]
-            results = [p.communicate(timeout=10) for p in processes]
-            self.assertEqual(sorted(p.returncode for p in processes), [0, 3], results)
-            saved = json.loads(jp.read_text(encoding="utf-8"))
-            self.assertIn(saved["file"], ("one.wav", "two.wav"))
-            self.assertIn(saved["file"], md.read_text(encoding="utf-8"))

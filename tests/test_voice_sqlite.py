@@ -763,6 +763,18 @@ class VoiceConfirmationText(unittest.TestCase):
 class LegacyFilesBaseline(unittest.TestCase):
     """Прежнее поведение на файлах, которое перестройка на слой источников не должна менять."""
 
+    def test_only_word_level_speaker_confirmation_counts_as_human(self):
+        data = {"segments": [{"speaker": "Анна", "words": [
+            word(0.0, 1.0, by="human"),
+            word(1.0, 2.0, **by("human")),
+        ]}]}
+        report = {}
+        spans = voices._spans(data, False, report)
+        self.assertEqual(spans, [("Анна", 1.0, 2.0, True)])
+        self.assertEqual(report["legacy_human_without_speaker"], 1)
+        self.assertIn("без пословной отметки говорящего",
+                      voices.SELECTION_REASONS["legacy_human_without_speaker"])
+
     def test_learn_keys_parts_by_audio_and_sources_by_transcript_then_skips_repeat(self):
         with tempfile.TemporaryDirectory(prefix="voice-files-") as directory:
             root = Path(directory)

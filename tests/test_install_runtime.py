@@ -63,6 +63,8 @@ def make_fixtures(folder):
             for dirpath, dirnames, filenames in os.walk(BASE / top):
                 dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
                 for fn in filenames:
+                    if fn.endswith("-orig"):  # у частного runtime рядом с sqlite3.dll лежит её исходная копия (её создаёт сборка)
+                        continue
                     f = Path(dirpath) / fn
                     z.write(f, "tools/" + f.relative_to(BASE).as_posix())
     sqlite_zip = folder / "sqlite-fixture.zip"
@@ -109,8 +111,15 @@ class PinnedValuesTests(unittest.TestCase):
 
     def read_repo_file(self, name):
         path = ROOT / name
-        if not (ROOT / ".git").exists() and not path.exists():
-            self.skipTest(f"{name} не входит в комплект установки")
+        if not (ROOT / ".git").exists():
+            # Установленная копия: файл мог остаться от прежних установок (папка была рабочей копией) и не
+            # обновляться; сверять его с новыми значениями можно, только если он входит в поставку (build-info.json)
+            try:
+                shipped = set(json.loads((ROOT / "build-info.json").read_text(encoding="utf-8"))["files"])
+            except (OSError, ValueError, KeyError, TypeError):
+                shipped = set()
+            if name not in shipped or not path.exists():
+                self.skipTest(f"{name} не входит в комплект установки")
         return path.read_text(encoding="utf-8")
 
     def test_table_has_all_keys(self):

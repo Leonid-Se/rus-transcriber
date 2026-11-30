@@ -7,9 +7,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 import check_repo  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import selfcheck  # noqa: E402
 
 
 class T(unittest.TestCase):
@@ -52,6 +55,45 @@ class T(unittest.TestCase):
                 check_repo.ROOT = old
         self.assertFalse(is_git)
         self.assertEqual(files, ["server.py"])
+
+    def _program_copy_with_service_dirs(self, base):
+        """Папка программы без git: исходник и служебные папки с файлами, которые иначе считались бы нарушением."""
+        root = Path(base) / "program"
+        (root / "tools").mkdir(parents=True)
+        shutil.copy2(Path(check_repo.__file__), root / "tools" / "check_repo.py")
+        (root / "server.py").write_text("x = 1", encoding="utf-8")
+        for rel in ("runtime/config.json", "runtime/Lib/site-packages/pkg/config.json", "runtime.new/config.json",
+                    "runtime.bak-20261130-1/config.json", ".venv.bak-20261130-1/Lib/site-packages/pkg/config.json",
+                    ".venv.failed-20261130-1/config.json"):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x", encoding="utf-8")
+        user_path = "C:" + chr(92) + "Users" + chr(92) + "somebody" + chr(92) + "file"
+        (root / "runtime" / "notes.txt").write_text(user_path, encoding="utf-8")
+        (root / ".venv.bak-20261130-1" / "notes.txt").write_text(user_path, encoding="utf-8")
+        return root
+
+    def test_service_dirs_of_program_are_not_violations(self):
+        """runtime (частный Python и SQLite) и резервы .venv.bak-* ручного перехода не файлы исходников:
+        check_repo и самопроверка не считают их нарушением."""
+        with tempfile.TemporaryDirectory() as d,                 mock.patch.dict(os.environ, {"RUS_TRANSCRIBER_DATA": str(Path(d) / "data")}):
+            root = self._program_copy_with_service_dirs(d)
+            problems, _, is_git = check_repo.check(root=root)
+            self.assertFalse(is_git)
+            self.assertEqual(problems, [])
+            with mock.patch.object(selfcheck, "HERE", root):
+                report = selfcheck.run_check_repo()
+            self.assertTrue(report["ok"], report)
+            self.assertEqual(report["violations"], 0)
+
+    def test_service_dir_names_are_skipped_only_at_program_root(self):
+        """Папка runtime глубже корня — обычная папка: личные данные в ней по-прежнему нарушение."""
+        with tempfile.TemporaryDirectory() as d,                 mock.patch.dict(os.environ, {"RUS_TRANSCRIBER_DATA": str(Path(d) / "data")}):
+            root = self._program_copy_with_service_dirs(d)
+            (root / "tools" / "runtime").mkdir()
+            (root / "tools" / "runtime" / "config.json").write_text("x", encoding="utf-8")
+            problems, _, _ = check_repo.check(root=root)
+        self.assertEqual([w for w, _ in problems], ["tools/runtime/config.json"])
 
     def test_default_group_name_is_not_a_forbidden_word(self):
         """Общая группа «default» есть в любой установке, личных данных в этом имени нет."""

@@ -130,7 +130,7 @@ class BuildTests(unittest.TestCase):
         step = text[text.index('Step "4/11"'):text.index('Step "5/11"')]
         self.assertNotRegex(step, r'@\(\s*"[A-Za-z0-9_]+\.py"', "hard-coded root file list is back")
         listing = step.index('(Join-Path $Source "buildinfo.py") --source $Source --target $Target --list-root')
-        self.assertLess(step.index("$manifestPython = $basePyExe"), listing)
+        self.assertLess(step.index("$manifestPython = $runtimePy"), listing)
         checked = step[listing:step.index("foreach ($f in $rootFiles)")]
         self.assertIn("$LASTEXITCODE -ne 0", checked)
         self.assertIn("-not $rootFiles.Count", checked)

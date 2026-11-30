@@ -450,7 +450,7 @@ class TestSqliteVersion(unittest.TestCase):
                 sys.modules["paths"] = paths_module
             with mock.patch("sqlite3.sqlite_version", version), \
                     mock.patch.object(cloudpaths, "data_dir_warnings", return_value=list(warnings)):
-                return selfcheck.run(tests=False, repo=False, morph=False)
+                return selfcheck.run(tests=False, repo=False, morph=False, runtime=False)
 
     def test_old_sqlite_warns_without_failing(self):
         r = self._run("3.49.1")

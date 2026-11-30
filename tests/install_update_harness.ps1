@@ -23,7 +23,7 @@ $tokens = $null; $errs = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errs)
 Check "installer parses" (-not $errs)
 $wanted = @("Get-ProgramProcesses", "Split-ProgramProcesses", "Get-ServerVersion", "Get-SourceState",
-            "Get-OnnxPlan", "Get-TokenMode", "Compare-PipFreeze", "Get-ExtraFilesMode", "Get-ExtraFilesAnswer")
+            "Get-OnnxPlan", "Get-TokenMode", "Get-ExtraFilesMode", "Get-ExtraFilesAnswer")
 $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) |
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
@@ -54,15 +54,6 @@ Check "extra: empty answer keeps" ((Get-ExtraFilesAnswer "") -eq "Keep" -and (Ge
 Check "extra: n and other answers keep" ((Get-ExtraFilesAnswer "n") -eq "Keep" -and (Get-ExtraFilesAnswer "н") -eq "Keep" -and (Get-ExtraFilesAnswer "q") -eq "Keep")
 Check "extra: only the whole word y, yes, д, да deletes" ((Get-ExtraFilesAnswer "y") -eq "Delete" -and (Get-ExtraFilesAnswer "Y") -eq "Delete" -and (Get-ExtraFilesAnswer "yes") -eq "Delete" -and (Get-ExtraFilesAnswer "д") -eq "Delete" -and (Get-ExtraFilesAnswer "да") -eq "Delete" -and (Get-ExtraFilesAnswer " Да ") -eq "Delete")
 Check "extra: words that only start with y or д keep" ((Get-ExtraFilesAnswer "yellow") -eq "Keep" -and (Get-ExtraFilesAnswer "yep") -eq "Keep" -and (Get-ExtraFilesAnswer "дальше") -eq "Keep" -and (Get-ExtraFilesAnswer "действуй") -eq "Keep" -and (Get-ExtraFilesAnswer "y n") -eq "Keep")
-
-# сравнение списков пакетов
-$before = @("numpy==2.3.5", "torch==2.15.0+cpu", "gigaam @ https://example.invalid/main.zip#sha256=aa", "old_pkg==1.0")
-$after = @("numpy==2.3.6", "torch==2.15.0+cpu", "gigaam @ https://example.invalid/main.zip#sha256=aa", "new-pkg==2.0")
-$c = Compare-PipFreeze $before $after
-Check "freeze: no changes" ((Compare-PipFreeze $before $before).Count -eq 0)
-Check "freeze: three changes" ($c.Count -eq 3)
-Check "freeze: version change" (@($c | Where-Object { $_ -like "изменён: numpy==2.3.5 -> numpy==2.3.6" }).Count -eq 1)
-Check "freeze: added and removed" ((@($c | Where-Object { $_ -like "добавлен: new-pkg*" }).Count -eq 1) -and (@($c | Where-Object { $_ -like "удалён: old_pkg*" }).Count -eq 1))
 
 # процессы: задачи отделяются от сервера
 $s = Split-ProgramProcesses @([pscustomobject]@{ Name = "python.exe"; CommandLine = "python C:\p\worker.py job" },

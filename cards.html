@@ -81,7 +81,8 @@ audio{width:100%;height:36px}
 .btn.rec-on{background:#c0392b;color:#fff;border-color:#c0392b}
 .free{display:flex;gap:8px;flex-wrap:wrap}
 .free input{flex:1 1 220px;min-width:0;font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg)}
-.state{font-size:.86rem;color:var(--muted);min-height:1.2em}
+.state,.voice-draft{font-size:.86rem;color:var(--muted)}
+.state{min-height:1.2em}
 .state b{color:var(--ok);font-weight:600}
 .last{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;padding:8px 12px;border-radius:8px;background:color-mix(in srgb,var(--ok) 12%,var(--surface));border:1px solid color-mix(in srgb,var(--ok) 35%,var(--line))}
 .last .k{font:500 .72rem var(--f-mono);text-transform:uppercase;letter-spacing:.06em;color:var(--ok)}
@@ -744,26 +745,67 @@ audio{width:100%;height:36px}
   }
   // Результат голосового ответа (api/voice): «повтори» — вопрос звучит заново, ответ не сохраняется (К-12);
   // иначе — услышанное, предполагаемый ответ и «Подтвердить».
-  function voiceResult(it, r, state) {
+  function voiceResult(it, r, state, ver = man.version) {
     const p = voiceProposal(r, it);
+    if (ver !== man.version) return p;
+    const hit = cardCache.get(it.id);
+    const current = man.items.find(item => item.id === it.id);
+    if (hit && hit.ver === ver) state = hit.el.querySelector(".state");
+    pendingConfirmation.delete(state.parentElement);
     if (p.repeat) { speak(it); state.textContent = REPEAT_TEXT; return p; }
-    state.replaceChildren(document.createTextNode(`Услышано: «${r.heard || ""}». Предполагаемый ответ: ${p.text}. `));
-    const edit = document.createElement("input"); edit.value = r.heard || ""; edit.setAttribute("aria-label", "Исправить распознанный текст");
-    const confirm = document.createElement("button"); confirm.type = "button"; confirm.textContent = "Подтвердить";
-    confirm.onclick = () => { if (edit.value.trim()) send(it, {text: edit.value.trim(), heard: true}, state); };
-    const repeat = document.createElement("button"); repeat.type = "button"; repeat.textContent = "Повторить";
-    repeat.onclick = () => { state.textContent = "Запишите ответ заново."; };
-    state.append(edit, confirm, repeat);
+    const saved = drafts.get(it.id);
+    const d = saved && saved.ver === ver ? saved : {ver};
+    d.voice = {v: r.heard || "", heard: r.heard || "", proposal: p.text, rev: revOf(it)};
+    drafts.set(it.id, d);
+    showVoiceDraft(current || it, state, d.voice);
+    state.textContent = d.voice.rev === revOf(current || it) ? "" : STALE_VOICE_TEXT;
     return p;
+  }
+  function showVoiceDraft(it, state, voice) {
+    const c = state.parentElement, box = c.querySelector(".voice-draft");
+    if (!box) return;
+    const ver = man.version;
+    const summary = document.createElement("span");
+    summary.textContent = voice.rev === revOf(it)
+      ? `Услышано: «${voice.heard}». Предполагаемый ответ: ${voice.proposal}. ` : `Услышано для прежнего вопроса: «${voice.heard}». `;
+    const edit = document.createElement("input"); edit.id = `voice-edit-${it.id}`; edit.value = voice.v;
+    edit.dataset.rev = String(voice.rev); edit.setAttribute("aria-label", "Исправить распознанный текст");
+    edit.addEventListener("input", () => { voice.v = edit.value; pendingConfirmation.delete(c); });
+    const confirm = document.createElement("button"); confirm.type = "button"; confirm.textContent = "Подтвердить";
+    confirm.onclick = () => {
+      voice.v = edit.value;
+      if (voice.v.trim()) return send(it, {text: voice.v.trim(), heard: true}, state, ["voice", "note"], voice);
+    };
+    const repeat = document.createElement("button"); repeat.type = "button"; repeat.textContent = "Повторить";
+    repeat.onclick = () => {
+      pendingConfirmation.delete(c);
+      dropVoiceDraft(it.id, ver, voice);
+      state.textContent = "Запишите ответ заново.";
+    };
+    box.replaceChildren(summary, edit, confirm, repeat);
+    box.hidden = false;
+  }
+  function dropVoiceDraft(id, ver, voice) {
+    const d = drafts.get(id), hit = cardCache.get(id);
+    if (!d || d.ver !== ver || d.voice !== voice) return;
+    delete d.voice;
+    const box = hit && hit.ver === ver && hit.el.querySelector(".voice-draft");
+    if (box) { box.replaceChildren(); box.hidden = true; }
   }
   // примечание человека — только на карточке противоречия (PR 13б, В-3); ответом оно не разбирается
   function humanNote(it, stateEl) {
     const el = it.seen_fp && stateEl.parentElement && stateEl.parentElement.querySelector(".human-note");
     return el ? el.value.trim() : "";
   }
-  async function send(it, a, stateEl) {
-    // T280c-1: примечание набрано к прежней редакции вопроса — сначала предупреждение (кроме «Пропустить»: оно примечание не отправляет)
-    if (a.kind !== "skip" && humanNote(it, stateEl) && staleBlocks(stateEl.parentElement, stateEl, ["note"])) return;
+  const savingVoice = new WeakSet();
+  async function send(it, a, stateEl, keys = a.kind === "skip" ? [] : ["note"], voice) {
+    if (voice && savingVoice.has(voice)) return;
+    const cardEl = stateEl.parentElement;
+    const fields = keys.map(k => [k, cardEl && cardEl.querySelector(DRAFT_FIELDS[k])]).filter(([, f]) => f);
+    if (staleBlocks(cardEl, stateEl, fields, a)) return;
+    const sentFields = fields.map(([, f]) => [f, f.value, f.dataset?.rev]);
+    const voiceText = voice && voice.v;
+    if (voice) savingVoice.add(voice);
     stateEl.textContent = "Сохраняю…";
     editing.delete(it.id);
     const base = answers[it.id] ? {ts: answers[it.id].ts} : null;       // метка ответа до запроса: по ней видно, что записалось
@@ -776,7 +818,15 @@ audio{width:100%;height:36px}
       const r = await api.answer({id: it.id, version: man.version, rev: revOf(it), ...a, ...(note ? {human_note: note} : {})});
       const acc = (r.accepted || [])[0];
       const rejected = r.rejected && r.rejected.length;
-      if (acc && acc.stored !== false && !rejected) lostDrop(it.id);      // T277b-1: только удачный ответ на ЭТУ карточку
+      if (!rejected && (!acc || acc.stored !== false)) {
+        for (const [f, value, rev] of sentFields) {
+          if (rev !== undefined && value && f.value === value && f.dataset.rev === rev) f.dataset.rev = cardEl.dataset.rev;
+        }
+        if (acc) {
+          if (voice && voice.v === voiceText) dropVoiceDraft(it.id, sentVer, voice);
+          lostDrop(it.id);      // T277b-1: только удачный ответ на ЭТУ карточку
+        }
+      }
       render();
       // К-17: свой текст остаётся в поле; вариант или кнопку нужно выбрать заново
       // T257-4: отказ сервера важнее сбоя перечитывания — ответ не сохранён, «Сохранено» писать нельзя
@@ -784,7 +834,7 @@ audio{width:100%;height:36px}
       // К29-2: сервер сообщил, что ответ не записан, — «Сохранено» писать нельзя и при сбое перечитывания
       else if (r.reloadFailed && acc && acc.stored === false) flash(it.id, "Не записано: " + (acc.note || "ответ не сохранён") + ". Список ответов не обновился — обновите страницу");
       else if (r.reloadFailed) flash(it.id, RELOAD_FAILED);
-      else if (rejected && r.rejected[0].why === STALE) flash(it.id, a.text ? STALE_TEXT : STALE_CHOICE_TEXT);
+      else if (rejected && r.rejected[0].why === STALE) flash(it.id, staleAnswerText(it.id, voice ? "voice" : keys.includes("free") && "free", sentVer));
       else if (rejected) flash(it.id, "Не принято: " + r.rejected[0].why);
       else if (skip && typed) flash(it.id, SKIP_NOTE_TEXT);
       else if (acc && acc.note) flash(it.id, "Не записано: " + acc.note);
@@ -811,10 +861,16 @@ audio{width:100%;height:36px}
       // Н-А2: карточку могли перерисовать — сообщение в её нынешний элемент состояния, а не в снятый с экрана
       const why = "Не сохранилось: " + e.message;
       if (stateEl.isConnected) stateEl.textContent = why; else flash(it.id, why);
-    }
+    } finally { if (voice) savingVoice.delete(voice); }
   }
   const STALE_TEXT = "Не принято: вопрос обновлён — карточка показана заново, ваш текст остался в поле";
   const STALE_CHOICE_TEXT = "Не принято: вопрос обновлён — карточка показана заново, выберите ответ ещё раз";
+  const STALE_NO_FIELD = "Не принято: вопрос обновлён — карточка показана заново";
+  function staleAnswerText(id, key, ver) {
+    if (!key) return STALE_CHOICE_TEXT;
+    const field = ver === man.version && document.querySelector(`[data-id="${id}"] ${DRAFT_FIELDS[key]}`);
+    return field && field.value.trim() ? STALE_TEXT : STALE_NO_FIELD;
+  }
   const STALE_LOAD_FAILED = "Не принято: вопрос обновлён, а новую редакцию загрузить не удалось — обновите страницу";
   const RETURN_FAILED = "Не удалось обновить карточки после возврата на вкладку — обновите страницу";
   const SKIP_NOTE_TEXT = "Пропущено. Примечание не записано: оно сохраняется с выбором варианта, своим ответом или «Оставить человеку»";
@@ -822,9 +878,10 @@ audio{width:100%;height:36px}
   // карточка не перерисовывается и не называется «показанной заново» (И1).
   async function staleShown(e, it, text) {
     if (!e || e.message !== STALE) return false;
+    const ver = man.version;
     try { answers = await api.load(); } catch (_) { flash(it.id, STALE_LOAD_FAILED); return true; }
     render();
-    flash(it.id, text || STALE_TEXT);
+    flash(it.id, text || staleAnswerText(it.id, "free", ver));
     return true;
   }
   // Возврат на вкладку: карточки могли замениться. Неудача — предупреждение вверху, а не молчание (И1);
@@ -869,9 +926,9 @@ audio{width:100%;height:36px}
   // он не пропадает, пока поля на карточке нет (она стала неприменимой), и не переходит к другому месту после пересборки
   // пакета (ключ — id и версия пакета). Новая редакция того же места черновик получает: «ваш текст остался в поле» (К-17).
   // T280e-1: у каждого поля своя редакция, к которой оно набрано ({v: текст, rev}); она меняется только у поля, которое
-  // человек видел и подтвердил (набрал заново или отправил вторым нажатием), и больше ни у какого другого.
-  const drafts = new Map();           // id → {ver: версия пакета, free?: {v, rev}, note?: {v, rev}}
-  const DRAFT_FIELDS = {free: ".free input", note: ".human-note"};
+  // человек видел и подтвердил отправкой вторым нажатием, и больше ни у какого другого.
+  const drafts = new Map();           // id → {ver, free?: {v, rev}, note?: {v, rev}, voice?: {v, rev, heard, proposal}}
+  const DRAFT_FIELDS = {free: ".free input", note: ".human-note", voice: ".voice-draft input"};
   // тронуто человеком: был ввод (dataset.touched), «Записать» с тем же текстом или значение отличается от подставленного страницей
   const touchedField = (f) => (f.dataset || {}).touched === "1" || f.value !== ((f.dataset || {}).prefill || "");
   // редакция поля: число; undefined — неизвестна (черновик прежней версии страницы); не поставлена — поле набрано на этой карточке
@@ -886,44 +943,52 @@ audio{width:100%;height:36px}
     let d = drafts.get(id);
     if (d && d.ver !== ver) d = null;
     for (const [key, sel] of Object.entries(DRAFT_FIELDS)) {
+      if (key === "voice") continue;   // голосовой черновик обновляется при вводе и не зависит от элемента карточки
       const f = el && el.querySelector(sel);
       if (!f) continue;                 // поля на карточке нет — его черновик и редакция остаются как были
       if (touchedField(f)) { d = d || {ver}; d[key] = {v: f.value, rev: fieldRev(f, rev)}; }
       else if (d) delete d[key];
     }
-    if (d && (d.free !== undefined || d.note !== undefined)) drafts.set(id, d); else drafts.delete(id);
+    if (d && (d.free !== undefined || d.note !== undefined || d.voice)) drafts.set(id, d); else drafts.delete(id);
   }
   // T280c-1: черновик набран к другой редакции вопроса (карточка обновилась в фоне — возврат на вкладку, повторное чтение):
   // на карточке предупреждение, и первое нажатие, которое отправило бы такое поле, только повторяет его; отправляет второе
   const STALE_DRAFT_TEXT = "Вопрос обновлён, пока вы набирали: текст в поле написан к прежней редакции вопроса. Прочитайте новый вопрос, проверьте текст и нажмите «Записать» ещё раз";
   const STALE_NOTE_TEXT = "Вопрос обновлён, пока вы набирали: примечание написано к прежней редакции вопроса. Прочитайте новый вопрос, проверьте примечание и повторите отправку";
   const STALE_BOTH_TEXT = "Вопрос обновлён, пока вы набирали: текст в поле и примечание написаны к прежней редакции вопроса. Прочитайте новый вопрос, проверьте их и нажмите «Записать» ещё раз";
-  const staleText = (keys) => keys.length > 1 ? STALE_BOTH_TEXT : keys[0] === "note" ? STALE_NOTE_TEXT : STALE_DRAFT_TEXT;
+  const STALE_VOICE_TEXT = "Вопрос обновлён: голосовой ответ дан на прежний вопрос. Прочитайте новый вопрос, проверьте текст и нажмите «Подтвердить» ещё раз";
+  function staleText(keys) {
+    if (keys.includes("voice")) {
+      const typed = keys.filter(key => key !== "voice");
+      return typed.length ? `${STALE_VOICE_TEXT}. ${staleText(typed)}` : STALE_VOICE_TEXT;
+    }
+    return keys.length > 1 ? STALE_BOTH_TEXT : keys[0] === "note" ? STALE_NOTE_TEXT : STALE_DRAFT_TEXT;
+  }
   // поле с текстом, набранным к другой (или неизвестной) редакции, чем показанная на карточке
   function staleField(cardEl, f) {
     if (!f || !f.value || !f.value.trim() || !f.dataset || f.dataset.rev === undefined) return false;
     return f.dataset.rev === "" || Number(f.dataset.rev) !== Number(cardEl.dataset.rev);
   }
-  // Отправка собирается взять поля keys («free» — своё слово, «note» — примечание). Если среди них есть устаревшие и их ещё
-  // не предупреждали — предупреждение вместо отправки (поля помечаются, что первое нажатие сделано); при отправке вторым
-  // нажатием отправленные поля становятся набранными к нынешней редакции. Поля, которые отправка не берёт, не меняются.
-  function staleBlocks(cardEl, stateEl, keys) {
-    if (!cardEl || !cardEl.dataset || !cardEl.querySelector) return false;
-    const fields = keys.map((k) => [k, cardEl.querySelector(DRAFT_FIELDS[k])]).filter(([, f]) => f);
-    const fresh = fields.filter(([, f]) => staleField(cardEl, f) && f.dataset.armed !== "1");
-    if (fresh.length) {
-      for (const [, f] of fields) if (staleField(cardEl, f)) f.dataset.armed = "1";
-      stateEl.textContent = staleText(fields.filter(([, f]) => staleField(cardEl, f)).map(([k]) => k));
-      return true;
-    }
-    for (const [, f] of fields) if (f.dataset && f.dataset.rev !== undefined && f.value) { f.dataset.rev = cardEl.dataset.rev; delete f.dataset.armed; }
-    return false;
+  // Первое нажатие относится только к этому ответу с этими полями на показанной карточке.
+  const pendingConfirmation = new WeakMap();
+  function staleBlocks(cardEl, stateEl, fields, answer) {
+    if (!cardEl) return false;
+    const previous = pendingConfirmation.get(cardEl);
+    pendingConfirmation.delete(cardEl);
+    const stale = fields.filter(([, f]) => staleField(cardEl, f)).map(([key]) => key);
+    if (!stale.length) return false;
+    const key = JSON.stringify([cardEl.dataset.rev, answer, fields.map(([k, f]) => [k, f.value, f.dataset.rev])]);
+    if (key === previous) return false;
+    pendingConfirmation.set(cardEl, key);
+    stateEl.textContent = staleText(stale);
+    return true;
   }
   function applyDraft(id, el, it) {
     const d = drafts.get(id);
     if (!d || d.ver !== man.version) return;
     const stale = [];
     for (const [key, sel] of Object.entries(DRAFT_FIELDS)) {
+      if (key === "voice") continue;
       const f = el.querySelector(sel), df = draftField(d, key);
       if (!f || !df) continue;
       if (f.value !== df.v) f.value = df.v;      // T280b-2: тронутым помечается и совпавший с подставленным текстом
@@ -934,8 +999,12 @@ audio{width:100%;height:36px}
         if (staleField(el, f)) stale.push(key);
       }
     }
-    const st = stale.length && el.querySelector(".state");
-    if (st) st.textContent = staleText(stale);
+    const state = el.querySelector(".state");
+    if (d.voice && el.querySelector(".voice-draft")) {
+      showVoiceDraft(it, state, d.voice);
+      if (staleField(el, el.querySelector(DRAFT_FIELDS.voice))) stale.push("voice");
+    }
+    if (stale.length) state.textContent = staleText(stale);
   }
   function cardFor(it) {
     const sig = cardSig(it), hit = cardCache.get(it.id);
@@ -1121,6 +1190,8 @@ audio{width:100%;height:36px}
       let rec = null, chunks = [];
       const b = mk("Ответить голосом", async () => {
         if (rec) { rec.stop(); return; }
+        pendingConfirmation.delete(c);
+        const ver = man.version;
         try {
           const stream = await navigator.mediaDevices.getUserMedia({audio: true});
           rec = new MediaRecorder(stream); chunks = [];
@@ -1129,7 +1200,7 @@ audio{width:100%;height:36px}
             stream.getTracks().forEach(t => t.stop()); b.classList.remove("rec-on"); b.textContent = "Ответить голосом";
             const blob = new Blob(chunks, {type: rec.mimeType || "audio/webm"}); rec = null;
             state.textContent = "Распознаю ответ…";
-            try { voiceResult(it, await api.voice(it, blob), state); }
+            try { voiceResult(it, await api.voice(it, blob), state, ver); }
             catch (e) { if (!(await staleShown(e, it, STALE_CHOICE_TEXT))) state.textContent = "Не получилось: " + e.message; }
           };
           rec.start(); b.classList.add("rec-on"); b.textContent = "Стоп";
@@ -1154,7 +1225,7 @@ audio{width:100%;height:36px}
     const ok = document.createElement("button"); ok.className = "btn"; ok.type = "submit"; ok.textContent = "Записать";
     if (a && kindOf(a) === "free" && editing.has(it.id)) inp.value = a.text || "";   // «Изменить ответ» — с прежним текстом
     inp.dataset.prefill = inp.value;           // T277c-3: что подставила сама страница; набранное человеком — всё, что отличается
-    inp.addEventListener("input", () => { inp.dataset.touched = "1"; inp.dataset.rev = c.dataset.rev; delete inp.dataset.armed; });
+    inp.addEventListener("input", () => { inp.dataset.touched = "1"; if (inp.dataset.rev === undefined) inp.dataset.rev = c.dataset.rev; pendingConfirmation.delete(c); });
     free.append(inp, ok);
     if (gap) { const h = document.createElement("div"); h.className = "sub gap-hint"; h.textContent = GAP_HINT; free.append(h); }
     if (LOCAL && api.preview) {
@@ -1168,18 +1239,19 @@ audio{width:100%;height:36px}
     // T280-4: «Записать» с тем же подставленным текстом — тоже его ответ: после пересборки он остаётся в поле
     free.onsubmit = (e) => {
       e.preventDefault();
-      if (!inp.value.trim() || staleBlocks(c, state, ["free", "note"])) return;
-      inp.dataset.touched = "1"; send(it, {text: inp.value.trim()}, state);
+      if (!inp.value.trim()) return;
+      inp.dataset.touched = "1"; send(it, {text: inp.value.trim()}, state, ["free", "note"]);
     };
     c.append(free);
     if (it.seen_fp) {
       const noteRow = document.createElement("div"); noteRow.className = "free";
       const note = document.createElement("input"); note.className = "human-note"; note.id = `note-${it.id}`;
-      note.addEventListener("input", () => { note.dataset.touched = "1"; note.dataset.rev = c.dataset.rev; delete note.dataset.armed; });
+      note.addEventListener("input", () => { note.dataset.touched = "1"; if (note.dataset.rev === undefined) note.dataset.rev = c.dataset.rev; pendingConfirmation.delete(c); });
       note.placeholder = "Примечание (необязательно): записывается в историю места, когда ответ применён; в стенограмму не попадает";
       noteRow.append(note); c.append(noteRow);
     }
-    c.append(state);
+    const voice = document.createElement("div"); voice.className = "voice-draft"; voice.hidden = true;
+    c.append(voice, state);
     return c;
   }
 
@@ -1321,6 +1393,8 @@ audio{width:100%;height:36px}
     if (!r.ok) throw new Error("manifest.json не найден");
     const fresh = await r.json();
     if (current && !current()) return;          // T277c-2: чтение списка устарело, пока ждали manifest.json
+    if (typeof fresh?.version !== "string" || !fresh.version || !Array.isArray(fresh.items))
+      throw new Error("Пакет разбора не загрузился");
     man = fresh; header();
   }
 
@@ -1354,11 +1428,8 @@ audio{width:100%;height:36px}
 
   async function start() {
     try {
-      const r = await fetch("manifest.json", {cache: "no-store"});
-      if (!r.ok) throw new Error("manifest.json не найден");
-      man = await r.json();
+      await reloadManifest();
     } catch (e) { $("sub").textContent = "Пакет разбора не найден: " + e.message; return; }
-    header();
     answers = merge();
     if (man.applied) { showAll = true; $("f-all").setAttribute("aria-pressed", "true"); $("f-open").setAttribute("aria-pressed", "false");
       note(`Ответы применены к стенограмме ${when(man.applied_at)}.` + (man.clips_removed ? " Клипы удалены." : "")

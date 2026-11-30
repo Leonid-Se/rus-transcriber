@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import test_pause_buttons_short_answers as six  # noqa: E402
 from test_pause_buttons_short_answers import files  # noqa: E402
+from test_cards_drafts import DOM, page as draft_page  # noqa: E402
 
 core = six.core
 review_pack = six.review_pack
@@ -165,39 +166,52 @@ class PageLabels(unittest.TestCase):
         ''')
 
     def test_stale_refusal_text_and_note_carried(self):
-        """К-17: отказ «вопрос обновлён» — для варианта «выберите ответ ещё раз», для своего текста — прежний;
-        набранное примечание переходит в новую редакцию карточки."""
-        self.run_page(r'''
-          const it = {id: "r1", rev: 2, options: [{label: "x"}]};
-          man = {version: "v1", answer_states: {}};
-          api = {async answer() { return {rejected: [{why: STALE}]}; }};
-          global.humanNote = () => ""; global.render = () => {};
-          await send(it, {option: 0}, {textContent: ""});
-          if (states.r1.textContent !== STALE_CHOICE_TEXT) throw Error(states.r1.textContent);
-          await send(it, {text: "те"}, {textContent: ""});
-          if (states.r1.textContent !== STALE_TEXT) throw Error(states.r1.textContent);
-          // cardFor: прежняя редакция с набранным текстом и примечанием → новая редакция
-          const el = () => { const f = {".free input": {value: ""}, ".human-note": {value: ""}}; return {querySelector: s => f[s]}; };
-          global.card = el;
-          const one = cardFor(it);
-          one.querySelector(".free input").value = "свой"; one.querySelector(".human-note").value = "сверил";
-          it.rev = 3;
-          const two = cardFor(it);
-          if (two === one || two.querySelector(".human-note").value !== "сверил" || two.querySelector(".free input").value !== "свой")
-            throw Error("примечание не перенесено");
+        """К-17: вариант нужно выбрать заново, а свой ответ и примечание остаются в полях новой редакции."""
+        result = draft_page(DOM + r'''
+          const it = item(), revised = {...it, rev: 2};
+          api.answer = async () => { man.items = [revised]; return {rejected: [{why: STALE}]}; };
+          man.items = [it]; render();
+          await send(it, {option: 0}, stateOfCard(cardFor(it)));
+          if (stateOfCard(cardFor(revised)).textContent !== STALE_CHOICE_TEXT) throw Error("нет отказа для варианта");
+
+          man.items = [it]; render();
+          const first = cardFor(it);
+          type(freeOf(first), "свой"); type(noteOf(first), "сверил");
+          submit(formOf(first));
+          await new Promise(done => setImmediate(done));
+          const second = cardFor(revised);
+          if (second === first || freeOf(second).value !== "свой" || noteOf(second).value !== "сверил")
+            throw Error("свой ответ или примечание не перенеслись в новую редакцию");
+          if (stateOfCard(second).textContent !== STALE_TEXT) throw Error(stateOfCard(second).textContent);
         ''')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_stale_when_new_revision_does_not_load(self):
-        """И1: новая редакция не загрузилась — карточка не перерисовывается и не названа «показанной заново»."""
-        self.run_page(r'''
-          const it = {id: "r1"}; let drawn = 0;
+        """И1: сбой HTTP или пустой пакет оставляет прежнюю карточку; после удачного чтения показана новая."""
+        html = (PROJECT / "cards.html").read_text(encoding="utf-8")
+        reload_src = "async function reloadManifest(" + html.split("  async function reloadManifest(", 1)[1].split(
+            "\n  }\n", 1)[0] + "\n  }\n"
+        self.run_page("globalThis.reloadManifest = (" + reload_src + ");\n" + r'''
+          const it = {id: "r1", rev: 1}, old = {version: "v1", pack_rev: 0, items: [it]};
+          const fresh = {version: "v1", pack_rev: 1, items: [{...it, rev: 2}]};
+          man = old;
+          let drawn = 0;
+          const header = () => {};
           global.render = () => { drawn++; };
-          api = {async load() { throw new Error("503"); }};
-          if (!(await staleShown(new Error(STALE), it))) throw Error("отказ не узнан");
-          if (states.r1.textContent !== STALE_LOAD_FAILED || drawn) throw Error(states.r1.textContent + " " + drawn);
-          api = {async load() { return {}; }};
+          api = localApi();
+          const response = (data, status = 200) => ({ok: status === 200, status, json: async () => data});
+          let manifest = response(null, 503);
+          global.fetch = async url => url === "manifest.json" ? manifest : response({pack_version: "v1", pack_rev: 1});
+          for (const failure of [manifest, response(null)]) {
+            manifest = failure;
+            if (!(await staleShown(new Error(STALE), it))) throw Error("отказ не узнан");
+            if (states.r1.textContent !== STALE_LOAD_FAILED || drawn || man !== old)
+              throw Error("при сбое должна остаться прежняя карточка: " + states.r1.textContent);
+          }
+          manifest = response(fresh);
           await staleShown(new Error(STALE), it, STALE_CHOICE_TEXT);
-          if (states.r1.textContent !== STALE_CHOICE_TEXT || drawn !== 1) throw Error(states.r1.textContent + " " + drawn);
+          if (states.r1.textContent !== STALE_CHOICE_TEXT || drawn !== 1 || man !== fresh)
+            throw Error("новая редакция не показана: " + states.r1.textContent);
           if (await staleShown(new Error("сеть"), it)) throw Error("чужой отказ");
         ''')
 

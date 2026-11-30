@@ -13,14 +13,27 @@ from test_cards_ui_buttons import page
 HTML = (pathlib.Path(__file__).resolve().parent.parent / "cards.html").read_text(encoding="utf-8")
 RENDER_SRC = "function render() {\n" + HTML.split("  function render() {\n", 1)[1].split("\n  }\n", 1)[0] + "\n  }\n"
 CARD_SRC = "function card(it) {" + HTML.split("  function card(it) {", 1)[1].split("\n  function render() {", 1)[0].rstrip() + "\n"
+MANIFEST_SRC = "function header() {" + HTML.split("  function header() {", 1)[1].split('\n  $("f-open").onclick', 1)[0]
 
 DOM = r'''
   const matches = (n, part) => part.startsWith(".") ? (" " + (n.className || "") + " ").includes(" " + part.slice(1) + " ") : n.tag === part;
   const walk = (n, f) => { for (const c of n.children) { if (f(c)) return c; const r = walk(c, f); if (r) return r; } return null; };
   const mk = (tag) => {
-    const n = {tag, className: "", children: [], dataset: {}, style: {}, attrs: {}, listeners: {}, parentElement: null, textContent: "", value: ""};
-    n.append = (...xs) => { for (const x of xs) { if (typeof x === "string") continue; x.parentElement = n; n.children.push(x); } };
-    n.replaceChildren = (...xs) => { n.children = []; n.append(...xs); };
+    const n = {tag, className: "", children: [], dataset: {}, style: {}, attrs: {}, listeners: {}, parentElement: null, value: ""};
+    let text = "";
+    n.append = (...xs) => { for (const x of xs) {
+      if (typeof x === "string") continue;
+      if (x.parentElement) x.parentElement.children = x.parentElement.children.filter(child => child !== x);
+      x.parentElement = n; n.children.push(x);
+    } };
+    n.replaceChildren = (...xs) => {
+      for (const child of n.children) child.parentElement = null;
+      n.children = []; text = ""; n.append(...xs);
+    };
+    Object.defineProperty(n, "textContent", {
+      get() { return text + n.children.map(child => child.textContent).join(""); },
+      set(value) { n.replaceChildren(); text = String(value); }
+    });
     n.setAttribute = (k, v) => { n.attrs[k] = v; };
     n.addEventListener = (type, f) => { (n.listeners[type] = n.listeners[type] || []).push(f); };
     n.classList = {add: (c) => { n.className = (n.className + " " + c).trim(); }, remove() {}, toggle() {}};
@@ -37,20 +50,27 @@ DOM = r'''
     n.contains = (x) => x === n || n.children.some((c) => c.contains(x));
     n.replaceWith = () => {};
     Object.defineProperty(n, "innerHTML", {set(html) {
-      n.children = []; for (const m of html.matchAll(/<span class="([^"]+)"><\/span>/g)) { const c = mk("span"); c.className = m[1]; n.append(c); }
+      n.replaceChildren(); for (const m of html.matchAll(/<span class="([^"]+)"><\/span>/g)) { const c = mk("span"); c.className = m[1]; n.append(c); }
     }});
     return n;
   };
   document.createElement = mk; document.createDocumentFragment = () => mk("fragment"); document.createTextNode = (t) => t;
-  document.querySelector = () => null;
   const els = {};                                                    // элементы страницы по id (список карточек — настоящий render)
   document.getElementById = (id) => els[id] || (els[id] = mk("div"));
+  document.querySelector = (sel) => {
+    const match = /^\[data-id="([^"]+)"\] (.+)$/.exec(sel);
+    const card = match && els.list && els.list.children.find(c => c.dataset.id === match[1]);
+    return card ? card.querySelector(match[2]) : null;
+  };
   globalThis.window = {};
   globalThis.goToCard = () => {}; globalThis.schedulePlan = () => {};
   const type = (field, text) => { field.value = text; for (const f of field.listeners.input || []) f({}); };     // человек печатает
   const submit = (form) => { form.onsubmit({preventDefault() {}}); };
   const freeOf = (el) => el.querySelector(".free input"), noteOf = (el) => el.querySelector(".human-note");
   const formOf = (el) => el.querySelector(".free");
+  const voiceOf = (el) => el.querySelector(".voice-draft");
+  const stateOfCard = (el) => el.querySelector(".state");
+  const press = (el, label) => walk(el, n => n.tag === "button" && n.textContent === label).onclick();
   globalThis.card = eval("(" + ''' + json.dumps(CARD_SRC) + r''' + ")");
   globalThis.render = eval("(" + ''' + json.dumps(RENDER_SRC) + r''' + ")");
   showAll = true;
@@ -60,6 +80,16 @@ DOM = r'''
                             seen_fp: "fp", ...extra});
   const free = (text, ts) => ({id: "c1", version: man.version, kind: "free", text, ts, source: "local"});
   const reset = () => { cardCache.clear(); drafts.clear(); editing.clear(); lostRecords.clear(); answers = {}; live = {}; };
+  const oldNoteCard = () => {
+    const it = item(); man.items = [it];
+    type(noteOf(cardFor(it)), "старое примечание");
+    const revised = {...it, rev: 2}; man.items = [revised]; render();
+    return revised;
+  };
+  const editVoice = (it, c, text) => {
+    voiceResult(it, {heard: "распознано"}, stateOfCard(c));
+    type(voiceOf(c).querySelector("input"), text);
+  };
 '''
 
 
@@ -230,6 +260,44 @@ class Drafts(unittest.TestCase):
           if (man.version !== "v2") throw Error("новый пакет не загружен: " + man.version);
           if (!lostRecords.has("c1")) throw Error("ответ нового пакета подтвердил отправленное: " + mode.textContent);
           if (!mode.textContent.startsWith("Карточка c1:")) throw Error("нет предупреждения: " + mode.textContent);
+        ''')
+
+    def test_incomplete_manifest_keeps_pack_and_drafts(self):
+        """T302-8: обновление без version не заменяет карточки и не стирает сохранённые черновики."""
+        self.run_page(r'''
+          globalThis.reloadManifest = eval("(() => {" + ''' + json.dumps(MANIFEST_SRC) + r''' + "return reloadManifest;})()");
+          let saved;
+          globalThis.sessionStorage = {getItem: () => saved, setItem: (_, value) => { saved = value; }};
+          const it = item(); man.items = [it];
+          const old = man;
+          render();
+          const first = cardFor(it);
+          type(freeOf(first), "свой ответ"); type(noteOf(first), "заметка");
+          global.fetch = async url => ({
+            ok: true, json: async () => url === "manifest.json" ? {items: []} : {pack_version: "v2"},
+          });
+          api = localApi();
+          await refreshOnReturn();
+          if (man !== old || !$("list").contains(first)) throw Error("неполный пакет заменил прежний");
+          persistState();
+          cardCache.clear(); drafts.clear(); restoreState();
+          const rebuilt = cardFor(it);
+          if (freeOf(rebuilt).value !== "свой ответ" || noteOf(rebuilt).value !== "заметка")
+            throw Error("черновики не восстановились");
+        ''')
+
+    def test_null_manifest_at_start_shows_load_error(self):
+        """T302-9: при первом открытии null даёт сообщение об ошибке загрузки."""
+        start_src = "async function start()" + HTML.split("  async function start()", 1)[1].split("\n  start();", 1)[0]
+        self.run_page(MANIFEST_SRC + start_src + r'''
+          man = null;
+          global.fetch = async url => {
+            if (url !== "manifest.json") throw Error("загрузка продолжилась без пакета");
+            return {ok: true, json: async () => null};
+          };
+          await start();
+          if (!$("sub").textContent.startsWith("Пакет разбора не найден:"))
+            throw Error("нет сообщения об ошибке загрузки пакета");
         ''')
 
     def test_restored_draft_equal_to_prefill_is_kept(self):
@@ -473,6 +541,175 @@ class Drafts(unittest.TestCase):
           if (posted.length) throw Error("примечание старого вида ушло с первого нажатия как актуальное");
           submit(formOf(c)); await new Promise((done) => setTimeout(done, 5));
           if (posted.length) throw Error("свой ответ старого вида ушёл с первого нажатия как актуальный");
+        ''')
+
+    def test_voice_correction_survives_stale_note_warning(self):
+        """T280s-1: предупреждение не уничтожает исправленный голосовой ответ и кнопку."""
+        self.run_page(r'''
+          const posted = [];
+          api = {voiceMode: null, answer: async (a) => { posted.push(a); return {accepted: [{}]}; }};
+          const revised = oldNoteCard(), c = cardFor(revised);
+          editVoice(revised, c, "исправленный ответ");
+          const edit = voiceOf(c).querySelector("input"), confirm = voiceOf(c).querySelector("button");
+          await confirm.onclick();
+          if (posted.length || voiceOf(c).querySelector("input") !== edit || voiceOf(c).querySelector("button") !== confirm || edit.value !== "исправленный ответ")
+            throw Error("предупреждение уничтожило исправление или отправило ответ");
+          if (!stateOfCard(c).textContent.includes("примечание написано к прежней редакции")) throw Error("нет предупреждения");
+          await confirm.onclick();
+          if (posted.length !== 1 || posted[0].text !== "исправленный ответ" || !posted[0].heard) throw Error("повторное подтверждение");
+          if (voiceOf(c).querySelector("input")) throw Error("после принятия голосовой черновик остался");
+        ''')
+
+    def test_text_content_removes_children(self):
+        """T302-3: браузер удаляет поле и кнопку при присваивании textContent контейнеру."""
+        self.run_page(r'''
+          const state = mk("div"), edit = mk("input"), button = mk("button");
+          state.append(edit, button);
+          state.textContent = "Сохраняю…";
+          if (state.querySelector("input") || state.querySelector("button") || edit.parentElement || button.parentElement)
+            throw Error("textContent не удалил дочерние элементы");
+        ''')
+
+    def test_voice_correction_survives_revision_between_presses(self):
+        """T302-1/2: новая редакция показывает исправление и требует нового подтверждения."""
+        self.run_page(r'''
+          const posted = [];
+          api = {voiceMode: null, answer: async (a) => { posted.push(a); return {accepted: [{}]}; }};
+          const revised = oldNoteCard(), c = cardFor(revised);
+          editVoice(revised, c, "исправление");
+          await press(voiceOf(c), "Подтвердить");
+          if (posted.length) throw Error("первое нажатие отправило ответ");
+          const newer = {...revised, rev: 3, question: "Что теперь?"}; man.items = [newer]; render();
+          const newCard = cardFor(newer);
+          if (newCard === c || voiceOf(newCard).querySelector("input")?.value !== "исправление") throw Error("исправление потеряно при пересборке");
+          await press(voiceOf(newCard), "Подтвердить");
+          if (posted.length || !stateOfCard(newCard).textContent.includes("голосовой ответ дан на прежний вопрос"))
+            throw Error("прежнее подтверждение перенеслось на новый вопрос");
+          await press(voiceOf(newCard), "Подтвердить");
+          const [a] = posted;
+          if (posted.length !== 1 || a.rev !== 3 || a.text !== "исправление" || !a.heard || a.human_note !== "старое примечание")
+            throw Error("отправлен неверный ответ: " + JSON.stringify(posted));
+        ''')
+
+    def test_voice_correction_survives_stale_server_rejection(self):
+        """T302-1: отказ после второго клика; поле есть и до ответа сервера, и на показанной новой редакции."""
+        self.run_page(r'''
+          const posted = [];
+          let reject;
+          const revised = oldNoteCard(), c = cardFor(revised);
+          const newer = {...revised, rev: 3, question: "Другой вопрос?"};
+          api.answer = async (a) => {
+            posted.push(a);
+            const result = await new Promise(resolve => { reject = resolve; });
+            man.items = [newer];
+            return result;
+          };
+          editVoice(revised, c, "исправленный ответ");
+          await press(voiceOf(c), "Подтвердить");
+          if (posted.length) throw Error("ответ ушёл без повторного клика");
+          const saving = press(voiceOf(c), "Подтвердить");
+          if (posted.length !== 1 || posted[0].rev !== 2 || voiceOf(c).querySelector("input")?.value !== "исправленный ответ")
+            throw Error("поле исчезло до ответа сервера");
+          reject({rejected: [{why: STALE}]});
+          await saving;
+          const newCard = document.getElementById("list").children[0];
+          if (newCard.dataset.rev !== "3" || voiceOf(newCard).querySelector("input")?.value !== "исправленный ответ")
+            throw Error("исправление потеряно после отказа");
+          if (stateOfCard(newCard).textContent !== STALE_TEXT) throw Error("нет точного сообщения об отказе");
+        ''')
+
+    def test_repeat_discards_voice_and_resets_stale_note_confirmation(self):
+        """T302-2: «Повторить» снимает подтверждение, даже если вновь выбран тот же текст."""
+        self.run_page(r'''
+          const posted = [];
+          api = {voiceMode: null, answer: async (a) => { posted.push(a); return {accepted: [{}]}; }};
+          const revised = oldNoteCard(), c = cardFor(revised);
+          editVoice(revised, c, "мой ответ");
+          await press(voiceOf(c), "Подтвердить");
+          press(voiceOf(c), "Повторить");
+          if (voiceOf(c).querySelector("input") || !stateOfCard(c).textContent.includes("Запишите ответ заново"))
+            throw Error("«Повторить» не сняло прежний голосовой ответ");
+          if (pendingConfirmation.has(c)) throw Error("«Повторить» оставило подтверждение");
+          editVoice(revised, c, "мой ответ");
+          await press(voiceOf(c), "Подтвердить");
+          if (posted.length || !stateOfCard(c).textContent.includes("примечание написано к прежней редакции"))
+            throw Error("новая запись отправилась с примечанием без предупреждения");
+          await press(voiceOf(c), "Подтвердить");
+          if (posted.length !== 1 || posted[0].human_note !== "старое примечание") throw Error("нет отправки после нового подтверждения");
+        ''')
+
+    def test_stale_rejection_does_not_claim_voice_field_is_visible_when_card_is_unavailable(self):
+        """T302-1: если новая карточка временно без поля, отказ не обещает, что оно на экране."""
+        self.run_page(r'''
+          const revised = oldNoteCard(), c = cardFor(revised);
+          const newer = {...revised, rev: 3};
+          api.answer = async () => {
+            man.items = [newer]; man.card_conditions = {c1: {cannot_apply: true}};
+            return {rejected: [{why: STALE}]};
+          };
+          editVoice(revised, c, "мой ответ");
+          await press(voiceOf(c), "Подтвердить");
+          await press(voiceOf(c), "Подтвердить");
+          const unavailable = document.getElementById("list").children[0];
+          if (voiceOf(unavailable) || stateOfCard(unavailable).textContent.includes("остался в поле"))
+            throw Error("сообщение обещает голосовое поле на неприменимой карточке");
+          man.card_conditions = {}; render();
+          if (voiceOf(cardFor(newer)).querySelector("input")?.value !== "мой ответ") throw Error("исправление не вернулось");
+        ''')
+
+    def test_switching_answer_resets_stale_note_confirmation(self):
+        """T302-2: предупреждение для варианта А не подтверждает вариант Б или голосовой ответ."""
+        self.run_page(r'''
+          const posted = [];
+          api = {voiceMode: null, answer: async (a) => { posted.push(a); return {accepted: [{}]}; }};
+          const revised = oldNoteCard(), c = cardFor(revised);
+          const [yes, no] = c.querySelector(".opts").children;
+          await yes.onclick(); await no.onclick(); await yes.onclick();
+          if (posted.length) throw Error("подтверждение перенеслось между вариантами");
+          editVoice(revised, c, "мой ответ");
+          await press(voiceOf(c), "Подтвердить");
+          await no.onclick();
+          if (posted.length || voiceOf(c).querySelector("input")?.value !== "мой ответ")
+            throw Error("подтверждение голосового ответа перешло варианту или текст исчез");
+          await no.onclick();
+          if (posted.length !== 1 || posted[0].option !== 1 || posted[0].human_note !== "старое примечание")
+            throw Error("не отправлен подтверждённый вариант");
+        ''')
+
+    def test_new_recording_resets_stale_note_confirmation(self):
+        """T302-2: начало новой записи снимает подтверждение сразу, ещё до нового результата."""
+        self.run_page(r'''
+          const posted = [];
+          Object.defineProperty(globalThis, "navigator", {value: {mediaDevices: {getUserMedia: async () => ({})}}});
+          globalThis.MediaRecorder = window.MediaRecorder = class { start() {} };
+          api = {voiceMode: "record", answer: async (a) => { posted.push(a); return {accepted: [{}]}; }};
+          const revised = oldNoteCard(), c = cardFor(revised);
+          editVoice(revised, c, "мой ответ");
+          await press(voiceOf(c), "Подтвердить");
+          await press(c, "Ответить голосом");
+          await press(voiceOf(c), "Подтвердить");
+          if (posted.length || !stateOfCard(c).textContent.includes("примечание написано к прежней редакции"))
+            throw Error("начало записи не сняло прежнее подтверждение");
+        ''')
+
+    def test_typing_does_not_confirm_old_draft(self):
+        """T280s-2: правка каждого устаревшего поля не заменяет явного повторного нажатия."""
+        self.run_page(r'''
+          const posted = [];
+          api = {voiceMode: null, answer: async (a) => { posted.push(a); return {accepted: [{}]}; }};
+          for (const key of ["free", "note"]) {
+            reset(); posted.length = 0;
+            const it = item(); man.items = [it];
+            const first = cardFor(it); type(key === "free" ? freeOf(first) : noteOf(first), "старое");
+            const revised = {...it, rev: 2}; man.items = [revised];
+            const c = cardFor(revised), field = key === "free" ? freeOf(c) : noteOf(c);
+            type(field, "старое!");
+            if (key === "free") submit(formOf(c)); else await send(revised, {option: 0}, c.querySelector(".state"));
+            if (posted.length) throw Error(key + ": ввод снял защиту");
+            if (key === "free") submit(formOf(c)); else await send(revised, {option: 0}, c.querySelector(".state"));
+            await new Promise((done) => setTimeout(done, 5));
+            if (posted.length !== 1) throw Error(key + ": повторное нажатие не отправило");
+          }
         ''')
 
     def test_page_wiring(self):

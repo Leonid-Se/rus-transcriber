@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import test_pause_buttons_short_answers as six  # noqa: E402
 from test_pause_buttons_short_answers import files  # noqa: E402
 import test_contradiction_card as cc  # noqa: E402
+from test_cards_drafts import DOM, page as draft_page  # noqa: E402
 
 core = six.core
 review_pack = six.review_pack
@@ -251,17 +252,23 @@ class PageParts(unittest.TestCase):
 
     def test_voice_proposal_and_repeat(self):
         """К-12: предполагаемый ответ словами человека; «повтори» озвучивает вопрос заново, кнопки «Подтвердить» нет."""
-        self.run_page(r'''
-          const it = {id: "r1", question: "Кто говорит?", options: [{label: "Анна"}, {label: "Борис"}], recommended: null};
+        result = draft_page(DOM + r'''
+          const spoken = [];
+          global.SpeechSynthesisUtterance = function (text) { this.text = text; };
+          window.speechSynthesis = global.speechSynthesis = {cancel() {}, getVoices() { return []; }, speak(u) { spoken.push(u.text); }};
+          const it = item({question: "Кто говорит?", options: [{label: "Анна"}, {label: "Борис"}], recommended: null});
+          man.items = [it];
           const texts = ["free", "human", "skip", "repeat"].map(kind => voiceProposal({match: {kind}}, it).text).join("|");
           if (texts !== "свой ответ|оставить человеку|пропустить|повторить вопрос") throw Error(texts);
           if (voiceProposal({match: {kind: "option", option: 1}}, it).text !== "Борис") throw Error("вариант");
           if (voiceProposal({}, it).text !== "не распознан") throw Error("пусто");
-          const state = {textContent: ""};
+          const card = cardFor(it), state = stateOfCard(card);
           const p = voiceResult(it, {heard: "повтори", match: {kind: "repeat"}}, state);
           if (!p.repeat || state.textContent !== REPEAT_TEXT) throw Error(state.textContent);
           if (spoken.length !== 1 || !spoken[0].startsWith("Кто говорит?")) throw Error(JSON.stringify(spoken));
+          if (voiceOf(card).querySelector("button")) throw Error("после «повтори» показана кнопка подтверждения");
         ''')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_note_on_laptop_and_skip_without_note(self):
         """К-2: примечание видно в строке ответа на ноутбуке; «Пропустить» его не отправляет и говорит об этом."""

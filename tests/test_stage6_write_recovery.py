@@ -22,7 +22,9 @@ import storage
 import transcript
 import db_record as DB  # У-2б: стенограмма — запись в базе
 
-FILE_JOURNAL = "Сценарий прямой файловой записи конспекта из прежнего режима"
+# _write_files_raw и recover_pending ещё нужны при выгрузке из SQLite.
+FILE_JOURNAL = ("Прямой файловой записи конспекта больше нет. Удалить эти сценарии после переноса проверки "
+                "прерывания и восстановления на выгрузку из SQLite")
 
 
 def shared_store(test, directory):

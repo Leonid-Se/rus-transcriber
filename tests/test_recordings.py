@@ -1374,7 +1374,7 @@ class BackendSelectionTests(unittest.TestCase):
                         with self.assertRaises(OSError):
                             core.apply_answers_files(jp, md)
                     self.assertEqual(store.get_current(rid), before)
-                    original_apply = core._apply_answers_files_locked
+                    original_apply = core_apply._apply_locked
 
                     def concurrent_change(path, markdown):
                         report = original_apply(path, markdown)
@@ -1387,7 +1387,7 @@ class BackendSelectionTests(unittest.TestCase):
                             str(uuid.uuid4()), recordings.operation_context(store, "human"), review=review)
                         return report
 
-                    with mock.patch.object(core_apply, "_apply_answers_files_locked", side_effect=concurrent_change):
+                    with mock.patch.object(core_apply, "_apply_locked", side_effect=concurrent_change):
                         with self.assertRaises(storage.Conflict):
                             core.apply_answers_files(jp, md)
                     concurrent = store.get_current(rid)

@@ -58,6 +58,13 @@ SPLIT = {
 }
 
 
+CORE_APPLY_RENAMES = {
+    "apply_answers_files": "apply_answers",
+    "_apply_answers_files_once": "_apply_once",
+    "_apply_answers_files_locked": "_apply_locked",
+}
+
+
 def bound_names(tree):
     """Все имена, которые модуль где-либо связывает: импорты, def/class, присваивания, параметры, циклы и т. п."""
     names = set()
@@ -93,9 +100,11 @@ class CoreSplitTests(unittest.TestCase):
             module = __import__(module_name)
             for name in names:
                 with self.subTest(module=module_name, name=name):
-                    self.assertTrue(hasattr(module, name), "нет в новом модуле")
-                    self.assertIs(getattr(core, name), getattr(module, name), "core.X не тот же объект")
-                    owner = getattr(getattr(module, name), "__module__", module_name)
+                    module_name_for_call = CORE_APPLY_RENAMES.get(name, name)
+                    self.assertTrue(hasattr(module, module_name_for_call), "нет в новом модуле")
+                    moved = getattr(module, module_name_for_call)
+                    self.assertIs(getattr(core, name), moved, "core.X не тот же объект")
+                    owner = getattr(moved, "__module__", module_name)
                     self.assertEqual(owner, module_name, "остаточная копия или чужое определение")
 
     def test_core_source_has_no_definition_of_a_moved_name(self):
@@ -110,7 +119,8 @@ class CoreSplitTests(unittest.TestCase):
 
     def test_either_module_can_be_loaded_first_in_a_clean_process(self):
         for module_name, names in SPLIT.items():
-            check = f"assert all(getattr(core, n) is getattr(m, n) for n in {list(names)!r}); print('ok')"
+            exports = [(name, CORE_APPLY_RENAMES.get(name, name)) for name in names]
+            check = f"assert all(getattr(core, old) is getattr(m, new) for old, new in {exports!r}); print('ok')"
             for label, code in (
                     ("первым core", f"import core; import {module_name} as m; {check}"),
                     ("первым " + module_name, f"import {module_name} as m; import core; {check}"),

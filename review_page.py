@@ -202,15 +202,14 @@ def _words(data, place):
     return " ".join(w.get("w", "") for w in P._place_words(data, place))
 
 
-def _free_dry(json_path, markdown, aid, answer, restored, store, man, in_store):
+def _free_dry(json_path, markdown, aid, answer, restored):
     """Свободный ответ без записи: на нынешней стенограмме или (restored, T257b-1) — на месте после снятия
     прежнего ответа. Восстановленный текст подставляется черновиком ответов (recordings.answer_draft): его же
-    читают transcript.load и пакет; в файловом режиме — состояние пакета из файлов в том же виде."""
+    читают transcript.load и пакет."""
     if restored is None:
         return P.apply_free(json_path, markdown, {aid: answer}, dry_run=True)
     import recordings
-    state = recordings.read_review_pack_state(json_path) if in_store else \
-        {**store, "manifest": man, "version": store.get("version", 0)}
+    state = recordings.read_review_pack_state(json_path)
     with recordings.answer_draft(json_path, restored, state, {}):
         return P.apply_free(json_path, markdown, {aid: answer}, dry_run=True)
 
@@ -253,8 +252,6 @@ def apply_plan(json_path, markdown):
         return {"rows": []}
     data = T.load(json_path)
     places = {r.get("id"): r for r in data.get("review") or []}
-    import recordings
-    in_store = recordings.read_review_pack_state(json_path) is not None     # файловый режим: дособирает агент
     partners = {}
     for conflict in P.preflight_answers(json_path, markdown, decisions, free):
         for aid in conflict["cards"]:
@@ -274,12 +271,12 @@ def apply_plan(json_path, markdown):
             rows.append({**row, "group": "keep", "kind": "skip"})
             continue
         guard = P.answer_guard(json_path, markdown, aid, answer) if answer.get("kind") != "revert" else None
-        if not guard and aid in replace and in_store and answer.get("kind") == "free" and P.free_outside_card(
+        if not guard and aid in replace and answer.get("kind") == "free" and P.free_outside_card(
                 json_path, markdown, items[aid], places.get(aid) or {}, data, aid, answer, replacing=True):
             guard = P.FREE_OUTSIDE              # T257b-1: как в «Применить» — замена проверяется до снятия прежнего
         if guard:
             renew = False
-            if guard != P.FREE_OUTSIDE and aid in places and in_store:   # будет ли новая редакция (append_cards)
+            if guard != P.FREE_OUTSIDE and aid in places:   # будет ли новая редакция (append_cards)
                 q = {k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note")
                      if items[aid].get(k) is not None}
                 new, _ = P._card(T, data, places[aid], {**q, "id": aid})
@@ -299,14 +296,9 @@ def apply_plan(json_path, markdown):
             view = {**data, "segments": undone["segments"], "review": undone["review"]}
             spot = next((r for r in undone["review"] if r.get("id") == aid), place)
         if aid in free:
-            dry = _free_dry(json_path, markdown, aid, free[aid], view if undone else None, store, man, in_store)
+            dry = _free_dry(json_path, markdown, aid, free[aid], view if undone else None)
             human = [h["why"] for h in dry.get("left_to_human") or [] if h.get("id") == aid]
             failed = bool(human or dry.get("not_found") or (undone and aid not in (dry.get("successful_ids") or [])))
-            if failed and undone and not in_store:
-                # файловый режим: снятый прежний ответ назад не возвращается — в тексте будет восстановленное место
-                rows.append({**row, "group": "change", "was_now": f"{_words(data, place)} → {_words(view, spot)}",
-                             "context": context(aid, view, spot, _words(view, spot))})
-                continue
             if failed:                                # программа не впишет ответ сама: место останется человеку
                 rows.append({**row, "group": "blocked", "why": human[0] if human else
                              "слова этой карточки не найдены в нынешнем тексте" if dry.get("not_found") else

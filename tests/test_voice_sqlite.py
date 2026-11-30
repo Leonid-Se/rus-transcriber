@@ -742,6 +742,16 @@ class AutoLearnSqlite(SyntheticStore):
 
 
 class VoiceConfirmationText(unittest.TestCase):
+
+    def test_warns_before_replacing_confirmed_speaker_seconds(self):
+        snapshot = {"group": "demo-group", "json": "demo.transcript.json",
+                    "report": {"candidates": {}, "existing_contributions": ["Анна"],
+                               "human_seconds_change": {"Анна": {"before": 4.2, "after": 0.0}},
+                               "human_seconds_lost": ["Анна"]}}
+        lines = core.voice_action_lines(snapshot)
+        self.assertIn("ВНИМАНИЕ: замена обнулит подтверждённое человеком у: Анна.", lines)
+        self.assertIn("Подтверждено человеком, с: Анна 4.2 → 0.0", lines)
+
     def test_confirmation_text_fits_with_legacy_reason(self):
         # окно подтверждения обновления профиля ограничено 1100 знаками (core.prepare_voice_action);
         # синтетический отчёт с причиной пропуска старой пометки не должен его превышать

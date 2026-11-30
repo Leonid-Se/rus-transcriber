@@ -927,7 +927,7 @@ class DoubtMarksPauseTests(unittest.TestCase):
 
 
 class OldPackSeventhPointTests(FreeAnswerCase):
-    """Седьмая точка чтения word_ids (core._apply_answers_files_locked, sqlite): пропуск идёт по слову паузы."""
+    """Седьмая точка чтения word_ids (core_apply._apply_locked, sqlite): пропуск идёт по слову паузы."""
 
     def test_old_pack_neighbor_id_does_not_conflict_with_an_answer_that_relabels_the_pause_words(self):
         data = custom_result([("w1", "начало", 0.5, "Анна"), ("w4", "ага", 1.4, "Анна"),

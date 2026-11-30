@@ -27,7 +27,15 @@
 ## Программы, которые ставятся отдельно
 - **ffmpeg** ставится через winget (Gyan.FFmpeg) и не входит в репозиторий. Сборки ffmpeg могут быть под LGPL или GPL;
   репозиторий их не распространяет, так что обязательств на него это не накладывает.
-- **Python, драйверы Intel** — по их собственным лицензиям.
+- **Драйверы Intel** — по их собственной лицензии.
+- **Частный Python и SQLite** ставит `install.ps1` в `<папка программы>\runtime` (шаг 3), в репозиторий они не входят. Закреплённые выпуски и хэши (как в таблице `$RuntimeSpec` в `install.ps1`; смена выпуска — отдельным PR с новыми хэшами):
+
+| Компонент | Выпуск | Источник | Лицензия | Хэш |
+|---|---|---|---|---|
+| Python (NuGet-пакет `python`, Python Software Foundation) | 3.13.17 | `https://api.nuget.org/v3-flatcontainer/python/3.13.17/python.3.13.17.nupkg` | PSF License | SHA-512 `0e667928bb4f19573c6cd88f65133b2e07b243a5c716f335b56aa66bb9ec6f82328256d22c3a29e23a0276ac5c6a6d786211feab524890ad1e56629196c6b29c` (то же, что в каталоге NuGet: `DmZ5KLtPGVc8bNiPZRM7LgeyQ6XHFvM1tWqma7nsb4IyglbSLDop4joCdqxcam14YhH+q1JIkK0eVmKRlsaynA==`) |
+| SQLite (`sqlite3.dll`, архив `sqlite-dll-win-x64-3540100.zip`) | 3.54.1 | `https://sqlite.org/2026/sqlite-dll-win-x64-3540100.zip` | общественное достояние | архив: SHA3-256 `c2d09c8babb9399277055c057c97a53f1ffd7c5f11d0c1f2118ffdfa39f2daa4` (со страницы загрузок sqlite.org), SHA-256 `f436f53ad8f965af43f3817b42c99c0689e6787f6b7ace208fe38dab7ffc4971`; `sqlite3.dll`: SHA-256 `4b59d3cded9dc1608544160f3b4b10ac974c6ac0d6ffc23064e5f4c8dbd05aea` |
+
+  Python 3.13.18 существует только в исходниках, последний выпуск 3.13 с готовым архивом Windows — 3.13.17. Те же значения проверяет CI (`.github/workflows/tests.yml`).
 
 ## Данные пользователей
 Голосовые профили, словари групп, записи и расшифровки в репозиторий не входят и лицензией не покрываются.

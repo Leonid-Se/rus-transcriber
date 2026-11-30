@@ -444,6 +444,398 @@ class MirrorTests(unittest.TestCase):
         self.assertNotIn("mirror", self.folder.load_status())
         self.assertTrue((self.mirror / "manifest.json").is_file(), "выключение копии там ничего не удаляет")
 
+    def test_missing_copy_on_the_other_disk_does_not_stop_copying(self):
+        """M-a (общий recover): пропала копия на другом диске — копирование идёт, человек видит, какой нет."""
+        monday = date(2030, 3, 4)
+        for number in range(2):
+            self.write(local(monday + timedelta(days=number), 10, 0))
+            self.launch(local(monday + timedelta(days=number), 12, 0))
+        (self.mirror / "state-2030-03-04.sqlite3").unlink()
+        self.write(local(monday + timedelta(days=2), 10, 0))
+        moment = local(monday + timedelta(days=2), 12, 0)
+        result = self.launch(moment)
+        self.assertEqual((result["state"], result["mirror"]), ("added", "added"), result)
+        self.assertEqual([c["workday"] for c in self.mirror_manifest()["copies"]], ["2030-03-05", "2030-03-06"])
+        self.assertTrue(any("на другом диске: нет на месте копии за 2030-03-04" in line for line in self.lines(moment)),
+                        self.lines(moment))
+        self.assertTrue(any("на другом диске: нет на месте" in line
+                            for line in self.lines(moment + timedelta(days=30))), "X-3: сама строка не гаснет")
+        with mock.patch("settings.load_config", return_value=self.config):
+            autobackup.answer("forget_missing")
+        self.assertFalse(any("нет на месте" in line for line in self.lines(moment)))
+        self.assertIn("missing", self.mirror_manifest(), "G-3: ответ не ходит на другой диск (он может быть отключён)")
+        self.launch(moment)                                             # следующий шаг туда применяет ответ
+        self.assertNotIn("missing", self.mirror_manifest())
+        self.assertNotIn("forget_missing", self.mirror_status())
+        self.assertFalse(any("нет на месте" in line for line in self.lines(moment)))
+
+    def test_copies_of_the_previous_base_leave_the_rotation_on_the_other_disk_too(self):
+        """M-1: после ответа «это новая база» копии прежней базы и на другом диске уходят в previous-*, целые."""
+        monday = date(2030, 3, 4)
+        for number in range(2):
+            self.write(local(monday + timedelta(days=number), 10, 0))
+            self.launch(local(monday + timedelta(days=number), 12, 0))
+        before = {p.name: storage._file_sha256(p) for p in self.mirror.glob("state-*.sqlite3")}
+        self.assertEqual(len(before), 2)
+        manifest = self.mirror_manifest()                               # копии там сняты до сверки: store_id — из файла
+        for entry in manifest["copies"]:
+            del entry["summary"]["store_id"]
+        (self.mirror / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(self.main) + suffix).unlink(missing_ok=True)
+        dbguard._forget_all()
+        storage.initialize(self.main, initial_display_name="Тест").close()
+        self.write(local(monday + timedelta(days=1), 20, 0))
+        result = self.launch(local(monday + timedelta(days=2), 12, 0))
+        self.assertEqual((result["state"], result.get("kind")), ("failed", "other_base"))
+        self.assertEqual({p.name: storage._file_sha256(p) for p in self.mirror.glob("state-*.sqlite3")}, before)
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        result = self.launch(local(monday + timedelta(days=2), 13, 0))
+        self.assertEqual((result["state"], result["mirror"]), ("added", "added"), result)
+        manifest = self.mirror_manifest()
+        self.assertEqual([c["sha256"] for c in manifest["copies"]], [self.auto_manifest()["copies"][0]["sha256"]])
+        kept = self.mirror / manifest["previous"][0]["folder"]
+        self.assertEqual({p.name: storage._file_sha256(p) for p in kept.iterdir()}, before)
+
+    def test_copies_of_an_unknown_base_on_the_other_disk_are_not_opened_replaced_or_thinned(self):
+        """G-7: у копий на другом диске нет store_id и в auto таких копий нет — SQLite там не открывается (вопрос 8),
+        копирование останавливается со строкой человеку, файлы целы."""
+        monday = date(2030, 3, 4)
+        for number in range(2):
+            self.write(local(monday + timedelta(days=number), 10, 0))
+            self.launch(local(monday + timedelta(days=number), 12, 0))
+        before = {p.name: storage._file_sha256(p) for p in self.mirror.iterdir() if p.name.startswith("state-")}
+        theirs = self.mirror_manifest()
+        for entry in theirs["copies"]:
+            del entry["summary"]["store_id"]
+        (self.mirror / "manifest.json").write_text(json.dumps(theirs), encoding="utf-8")
+        manifest = self.auto_manifest()                                 # в auto этих копий уже нет
+        for entry in manifest["copies"]:
+            (self.folder.path / entry["name"]).unlink()
+        manifest["copies"] = []
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        self.write(local(monday + timedelta(days=1), 20, 0))
+        moment = local(monday + timedelta(days=2), 12, 0)
+        with mock.patch.object(storage, "open_snapshot_readonly", wraps=storage.open_snapshot_readonly) as opened:
+            result = self.launch(moment)
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "unknown_base"), result)
+        self.assertFalse([call for call in opened.call_args_list if self.mirror in Path(call.args[0]).parents])
+        self.assertEqual({p.name: storage._file_sha256(p) for p in self.mirror.iterdir()
+                          if p.name.startswith("state-")}, before)
+        self.assertTrue(any("от той ли базы копии на другом диске" in line for line in self.lines(moment)))
+
+    def test_source_copy_without_store_id_is_checked_by_its_file(self):
+        """T294-2: у исходной автокопии нет store_id в сводке (снята до сверки), а на другом диске копия того же
+        рабочего дня — другой базы. store_id исходной читается из её файла в auto: копия другой базы не заменяется и
+        не удаляется, а уходит в previous-*. Файл исходной не читается — unknown_base, на другом диске ничего не
+        тронуто."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        self.write(local(monday, 18, 0))                                # копия того же дня — новая в auto
+        self.assertEqual(self.launch(local(monday + timedelta(days=1), 9, 0), db_backup_mirror_dir="")["state"],
+                         "replaced")
+        theirs = self.mirror_manifest()
+        theirs["copies"][0]["summary"]["store_id"] = "другая-база"
+        (self.mirror / "manifest.json").write_text(json.dumps(theirs), encoding="utf-8")
+        manifest = self.auto_manifest()
+        del manifest["copies"][0]["summary"]["store_id"]
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        before = {p.name: storage._file_sha256(p) for p in self.mirror.iterdir() if p.name.startswith("state-")}
+        self.assertEqual(len(before), 1)
+        with mock.patch.object(storage, "open_snapshot_readonly", side_effect=OSError("не читается")):
+            result = self.launch(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual((result["state"], result["mirror"], result.get("kind")),
+                         ("done_today", "failed", "unknown_base"), result)
+        self.assertEqual({p.name: storage._file_sha256(p) for p in self.mirror.iterdir()
+                          if p.name.startswith("state-")}, before)
+        result = self.launch(local(monday + timedelta(days=1), 11, 0))
+        self.assertEqual(result["mirror"], "added", result)
+        theirs = self.mirror_manifest()
+        kept = self.mirror / theirs["previous"][0]["folder"]
+        self.assertEqual({p.name: storage._file_sha256(p) for p in kept.iterdir()}, before,
+                         "копия другой базы цела, в своей подпапке")
+        self.assertEqual([c["sha256"] for c in theirs["copies"]], [self.auto_manifest()["copies"][0]["sha256"]])
+
+    def test_copy_of_other_size_on_the_other_disk_waits_for_the_base_check(self):
+        """T294-8: на другом диске копия другого размера, а база исходной автокопии неизвестна — файл не переносится в
+        suspect (unknown_base, всё на месте); база известна — откладывается, как прежде (T269c-4)."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        copy = self.mirror / self.mirror_manifest()["copies"][0]["name"]
+        body = copy.read_bytes() + b"tail"
+        copy.write_bytes(body)
+        manifest = self.auto_manifest()
+        del manifest["copies"][0]["summary"]["store_id"]
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with mock.patch.object(storage, "open_snapshot_readonly", side_effect=OSError("не читается")):
+            result = self.launch(local(monday, 13, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "unknown_base"), result)
+        self.assertEqual(copy.read_bytes(), body)
+        self.assertFalse((self.mirror / "suspect").exists() and list((self.mirror / "suspect").iterdir()))
+        result = self.launch(local(monday, 14, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "changed"), result)
+        suspect = self.mirror_manifest()["suspect"]
+        self.assertEqual([entry["reason"] for entry in suspect], ["changed"])
+        self.assertEqual((self.mirror / "suspect" / suspect[0]["name"]).read_bytes(), body)
+
+    def test_nothing_is_set_aside_on_the_other_disk_without_a_source_copy(self):
+        """T294-11: в папке резервов нет исходной автокопии (сверять базу не с чем), а на другом диске копия другого
+        размера — она не переносится в suspect и ничего не удаляется: неизвестная база, строка человеку."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        copy = self.mirror / self.mirror_manifest()["copies"][0]["name"]
+        body = copy.read_bytes() + b"tail"
+        copy.write_bytes(body)
+        manifest = self.auto_manifest()
+        for entry in manifest["copies"]:
+            (self.folder.path / entry["name"]).unlink()
+        manifest["copies"] = []
+        self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        result = self.launch(local(monday, 13, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "unknown_base"), result)
+        self.assertEqual(copy.read_bytes(), body)
+        self.assertFalse((self.mirror / "suspect").exists() and list((self.mirror / "suspect").iterdir()))
+        self.assertEqual(len(self.mirror_manifest()["copies"]), 1)
+        self.assertTrue(any("нет проверенной копии, с которой сверить" in line for line in self.lines()))
+
+    def mirror_aside(self, store_id):
+        """Прежняя копия .replaced-* на другом диске в ожидании удаления (файл — байты нынешней копии там)."""
+        theirs = self.mirror_manifest()
+        source = self.mirror / theirs["copies"][0]["name"]
+        aside = self.mirror / ("state-2030-03-03.sqlite3.replaced-" + "cd" * 16)
+        aside.write_bytes(source.read_bytes())
+        theirs["aside_pending"] = [{"name": aside.name, "size": aside.stat().st_size,
+                                    "sha256": storage._file_sha256(aside), **({"store_id": store_id} if store_id else {})}]
+        (self.mirror / "manifest.json").write_text(json.dumps(theirs), encoding="utf-8")
+        return aside
+
+    def test_replacement_on_the_other_disk_does_not_open_databases_there(self):
+        """O294-2: замена копии дня на другом диске доудаляет прежние .replaced-* без открытия SQLite там (вопрос 8):
+        запись без store_id сверяется по той же копии в auto, не нашлась — файл остаётся."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        aside = self.mirror_aside(None)
+        self.write(local(monday, 18, 0))
+        with mock.patch.object(storage, "open_snapshot_readonly", wraps=storage.open_snapshot_readonly) as opened:
+            result = self.launch(local(monday + timedelta(days=1), 9, 0))
+        self.assertEqual(result["mirror"], "replaced", result)
+        self.assertFalse([call for call in opened.call_args_list if self.mirror in Path(call.args[0]).parents])
+        self.assertTrue(aside.exists())
+
+    def test_nothing_is_deleted_on_the_other_disk_in_a_pass_that_found_damage(self):
+        """O294-1 (P16): на другом диске нашлась копия другого размера — в этот проход прежние .replaced-* там не
+        доудаляются (как в auto при порче)."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        aside = self.mirror_aside(self.auto_manifest()["copies"][0]["summary"]["store_id"])
+        copy = self.mirror / self.mirror_manifest()["copies"][0]["name"]
+        copy.write_bytes(copy.read_bytes() + b"tail")
+        result = self.launch(local(monday, 13, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "changed"), result)
+        self.assertTrue(aside.exists(), "в проходе с порчей не удалена")
+        self.assertEqual(self.launch(local(monday, 14, 0))["mirror"], "current")
+        self.assertFalse(aside.exists(), "следующий проход доудалил")
+
+    def test_kept_previous_copy_on_the_other_disk_is_never_deleted(self):
+        """T294-15 (другой диск, те же функции): сохраняемая прежняя копия в ожидании удаления — другой базы остаётся,
+        своей — обратно копией в ротацию; удаляющий шаг её не удаляет."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        current = self.auto_manifest()["copies"][0]["summary"]["store_id"]
+        aside = self.mirror_aside(None)
+        mirror = automirror.MirrorFolder(self.other)
+        theirs = mirror.load_manifest()
+        kept = dict(theirs["copies"][0])
+        theirs["aside_pending"][0].update({"keep": True, "kept": kept})
+        with mock.patch.object(storage, "open_snapshot_readonly") as opened:
+            autobackup._delete_asides(mirror, theirs, current, base_of=lambda item: "другая-база")
+            self.assertTrue(aside.exists())
+            self.assertEqual([item["name"] for item in theirs["aside_pending"]], [aside.name])
+            autobackup._delete_asides(mirror, theirs, current, base_of=lambda item: current)
+            opened.assert_not_called()
+        self.assertTrue(aside.exists(), "не удалена")
+        self.assertEqual(theirs["aside_pending"], [])
+        self.assertIn(aside.name, [item["name"] for item in theirs["copies"]])
+
+    def kept_mirror_aside(self, store_id, *, present=True):
+        """Сохраняемая (keep) прежняя копия .replaced-* на другом диске в ожидании удаления. -> (папка, опись, файл)."""
+        aside = self.mirror_aside(store_id)
+        if not present:
+            aside.unlink()
+        mirror = automirror.MirrorFolder(self.other)
+        theirs = mirror.load_manifest()
+        theirs["aside_pending"][0].update({"keep": True, "kept": dict(theirs["copies"][0])})
+        mirror.save_manifest(theirs)
+        return mirror, theirs, aside
+
+    def test_lost_kept_copy_on_the_other_disk_stops_deletions_in_the_same_pass(self):
+        """T294-16 (другой диск, те же функции): пропала сохраняемая прежняя копия — в этом же проходе там не удаляются
+        ни другие прежние копии .replaced-*, ни вторые имена."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        current = self.auto_manifest()["copies"][0]["summary"]["store_id"]
+        mirror, theirs, aside = self.kept_mirror_aside(None, present=False)
+        copy = theirs["copies"][0]
+        doomed = self.mirror / ("state-2030-03-02.sqlite3.replaced-" + "ef" * 16)
+        doomed.write_bytes((self.mirror / copy["name"]).read_bytes())
+        twin = self.mirror / (copy["name"] + ".incomplete-" + "12" * 16)
+        os.link(self.mirror / copy["name"], twin)
+        theirs["aside_pending"].insert(0, {"name": doomed.name, "size": copy["size"], "sha256": copy["sha256"]})
+        autobackup.finish_deletions(mirror, theirs, current, base_of=lambda item: current)
+        self.assertEqual([item["name"] for item in theirs["unconfirmed_asides"]], [aside.name])
+        self.assertTrue(doomed.exists(), "другая прежняя копия в этом проходе не удалена")
+        self.assertTrue(twin.exists(), "второе имя в этом проходе не удалено")
+
+    def test_lost_kept_copy_on_the_other_disk_is_not_dropped_when_the_base_changes(self):
+        """T294-17 (другой диск, тот же перенос): пропавшая сохраняемая прежняя копия при смене базы — неподтверждённая,
+        а не снятая молча; удаления там остановлены."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        mirror, theirs, aside = self.kept_mirror_aside(None, present=False)
+        autobackup.retire_copies(mirror, theirs)
+        theirs = mirror.load_manifest()
+        self.assertEqual([item["name"] for item in theirs["unconfirmed_asides"]], [aside.name])
+        self.assertEqual(theirs["aside_pending"], [])
+        self.assertTrue(autobackup.deletions_paused(theirs))
+        self.assertEqual(automirror._unconfirmed_asides(theirs), [{"workday": "2030-03-03"}])
+
+    def fail_move_after_lost_copy(self, reread=None):
+        """На другом диске при смене базы пропавшая сохраняемая копия записана в опись (пауза удалений), затем перенос
+        другой копии прежней базы не удался (файл занят). reread — что вернёт (или бросит) каждое следующее чтение описи
+        другого диска в этом шаге. -> (результат шага, строки экрана)."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        mirror, theirs, _ = self.kept_mirror_aside(None, present=False)
+        theirs["copies"][0]["summary"]["store_id"] = "другая-база"
+        mirror.save_manifest(theirs)
+        real_rename, real_load, calls = os.rename, automirror.MirrorFolder.load_manifest, []
+
+        def busy(source, target):
+            if Path(target).parent.name.startswith("previous-"):
+                raise PermissionError("файл занят")
+            return real_rename(source, target)
+
+        def load(folder):
+            calls.append(folder)
+            return reread() if reread is not None and len(calls) > 1 else real_load(folder)
+        with mock.patch.object(autobackup.os, "rename", busy),                 mock.patch.object(automirror.MirrorFolder, "load_manifest", load):
+            result = self.launch(local(monday, 13, 0))
+        self.assertEqual(result["mirror"], "failed", result)
+        self.assertTrue(autobackup.deletions_paused(self.mirror_manifest()))
+        return result, self.lines()
+
+    def assert_lost_copy_shown(self, lines):
+        self.assertTrue(any(line.startswith("Копия резерва на другом диске: прежней копии за 2030-03-03 после "
+                                            "прерванной замены нет на месте") for line in lines), lines)
+
+    def test_lost_kept_copy_on_the_other_disk_is_shown_even_if_moving_then_fails(self):
+        """T294-19: пропавшая сохраняемая копия записана в опись, затем перенос не удался — человек видит и неудачу, и
+        пропавшую копию."""
+        self.assert_lost_copy_shown(self.fail_move_after_lost_copy()[1])
+
+    def test_lost_kept_copy_is_shown_even_if_the_other_disk_drops_after_the_failure(self):
+        """T294-20: после сбоя опись другого диска уже не читается (диск отключился) — строка о пропавшей копии и паузе
+        всё равно на экране: показывается опись, прочитанная в этом проходе."""
+        def gone():
+            raise OSError("диск отключён")
+        self.assert_lost_copy_shown(self.fail_move_after_lost_copy(gone)[1])
+
+    def test_failure_shows_only_the_manifest_checked_in_this_pass(self):
+        """T294-21: между сверкой владельца и обработчиком неудачи подпапку подменили чужой — обработчик показывает
+        опись, сверенную в этом проходе, а не прочитанную заново чужую."""
+        def foreign():
+            return {"version": 1, "owner": "чужая", "copies": [], "suspect": [], "aside_pending": [],
+                    "unconfirmed_asides": [{"workday": "2030-03-01"}]}
+        lines = self.fail_move_after_lost_copy(foreign)[1]
+        self.assert_lost_copy_shown(lines)
+        self.assertFalse(any("2030-03-01" in line for line in lines), lines)
+
+    def test_written_lost_copy_stays_shown_if_its_return_is_not_saved(self):
+        """T294-22: пропавшую сохраняемую копию вернули на место — пометка снята в памяти, но запись описи другого диска
+        не удалась. В записанной описи пропажа и пауза удалений остаются — и на экране строка о них не пропадает."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        current = self.auto_manifest()["copies"][0]["summary"]["store_id"]
+        mirror, theirs, aside = self.kept_mirror_aside(current)
+        body = aside.read_bytes()
+        aside.unlink()
+        autobackup.finish_deletions(mirror, theirs, current, base_of=lambda item: current)
+        self.assertTrue(autobackup.deletions_paused(self.mirror_manifest()))
+        aside.write_bytes(body)                   # вернули на место
+
+        def refused(folder, manifest):
+            raise OSError("запись описи не удалась")
+        with mock.patch.object(automirror.MirrorFolder, "save_manifest", refused):
+            result = self.launch(local(monday, 13, 0))
+        self.assertEqual(result["mirror"], "failed", result)
+        self.assertTrue(autobackup.deletions_paused(self.mirror_manifest()), "в записанной описи пауза осталась")
+        self.assert_lost_copy_shown(self.lines())
+
+    def test_foreign_manifest_is_not_shown_after_its_owner_check_fails(self):
+        """T294-21: опись подпапки — чужая (владелец не совпал): шаг отказывает, и её сведения на экран не попадают."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        theirs = self.mirror_manifest()
+        theirs.update({"owner": "чужая", "unconfirmed_asides": [{"name": "x", "workday": "2030-03-01"}]})
+        (self.mirror / "manifest.json").write_text(json.dumps(theirs), encoding="utf-8")
+        result = self.launch(local(monday, 13, 0))
+        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "foreign"), result)
+        self.assertFalse(any("2030-03-01" in line for line in self.lines()), self.lines())
+
+    def test_kept_copy_waiting_on_the_other_disk_is_explained_to_the_person(self):
+        """T294-18 (другой диск): сохраняемая прежняя копия другой базы ждёт там — человек видит строку о ней."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        _, _, aside = self.kept_mirror_aside("другая-база")
+        self.assertEqual(self.launch(local(monday, 13, 0))["mirror"], "current")
+        self.assertTrue(any(line.startswith("Копия резерва на другом диске: сохраняемая прежняя копия за 2030-03-03")
+                            for line in self.lines()), self.lines())
+        self.assertTrue(aside.exists())
+
+    def test_unconfirmed_move_on_the_other_disk_is_shown_even_if_copying_then_fails(self):
+        """T294-10: на другом диске перенос копии прежней базы не подтвердился, а затем не хватило места — человек
+        видит и неудачу, и то, что удаления там остановлены."""
+        monday = date(2030, 3, 4)
+        self.write(local(monday, 10, 0))
+        self.launch(local(monday, 12, 0))
+        copy = self.mirror / self.mirror_manifest()["copies"][0]["name"]      # изменилась на другом диске (размер
+        data = copy.read_bytes()                                        # тот же — до переноса её не откладывают)
+        copy.write_bytes(data[:-1] + (b"\1" if data[-1:] == b"\0" else b"\0"))
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(self.main) + suffix).unlink(missing_ok=True)
+        dbguard._forget_all()
+        storage.initialize(self.main, initial_display_name="Тест").close()
+        self.write(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual(self.launch(local(monday + timedelta(days=1), 12, 0)).get("kind"), "other_base")
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        real = shutil.disk_usage
+
+        def full(path):
+            if self.other in Path(path).parents or Path(path) == self.other:
+                return real(path)._replace(free=0)
+            return real(path)
+        with mock.patch.object(automirror.shutil, "disk_usage", full):
+            result = self.launch(local(monday + timedelta(days=1), 13, 0))
+        self.assertEqual((result["state"], result["mirror"], result.get("kind")), ("added", "failed", "space"), result)
+        moment = local(monday + timedelta(days=1), 14, 0)
+        lines = self.lines(moment)
+        self.assertTrue(any("не хватило места" in line for line in lines), lines)
+        self.assertTrue(any("не удаляет в этой папке и другие резервы" in line for line in lines), lines)
+
     def test_question_of_the_other_disk_and_thin_answer(self):
         self.write(local(date(2030, 3, 4), 10, 0))
         self.launch(local(date(2030, 3, 4), 12, 0))

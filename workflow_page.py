@@ -67,15 +67,13 @@ def pick_audio_path():
 
     Веб-страница не может получить полный путь из <input type="file">, поэтому диалог
     открывает сам локальный сервер. Путь выбирает человек; сервер путь не угадывает.
+    Окно открывает `file_dialog.py` (системный диалог через ctypes): в частном Python программы
+    tkinter нет, а окно у них одно и то же.
     """
     import subprocess
-    code = ("import tkinter as tk; from tkinter import filedialog; r = tk.Tk(); r.withdraw(); "
-            "r.attributes('-topmost', True); "
-            "print(filedialog.askopenfilename(title='Выберите запись', "
-            "filetypes=[('Аудиозаписи', '*.mp3 *.wav *.m4a *.aac *.flac *.ogg *.opus *.wma'), ('Все файлы', '*.*')])); "
-            "r.destroy()")
+    script = Path(__file__).resolve().with_name("file_dialog.py")
     try:
-        out = subprocess.run([sys.executable, "-c", code], capture_output=True,
+        out = subprocess.run([sys.executable, str(script)], capture_output=True,
                              text=True, encoding="utf-8", timeout=300, creationflags=0x08000000).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None

@@ -39,8 +39,11 @@ function At([string]$rel) { Join-Path $prog $rel }
 function Has([string]$rel) { Test-Path -LiteralPath (At $rel) }
 # точное имя (с учётом регистра): Test-Path регистр не различает
 function Exact([string]$rel) { $leaf = Split-Path $rel -Leaf; (Test-Path -LiteralPath (At $rel)) -and ((@(Get-ChildItem -LiteralPath (Split-Path (At $rel) -Parent) -Force -Name)) -ccontains $leaf) }
-$docs = @("model-download-certificate.md", "2026-11-17-p3-workflow-handoff.md",
-          "2026-11-17-p4-opencode-openai-handoff.md", "2026-11-17-p5-screen-handoff.md")
+$oldDocs = @("model-download-certificate.md", "2026-11-17-p3-workflow-handoff.md",
+             "2026-11-17-p4-opencode-openai-handoff.md", "2026-11-17-p5-screen-handoff.md")
+$guides = @("guide-install.md", "guide-usage.md", "guide-processing.md", "guide-cards.md", "guide-voices.md",
+          "guide-data.md", "guide-settings.md", "guide-tests.md", "guide-mcp-clients.md")
+$docs = $oldDocs + $guides
 function New-Source([string]$name, [string[]]$files) {
     $d = Join-Path $base $name
     New-Item -ItemType Directory $d | Out-Null
@@ -72,6 +75,24 @@ Check "A first install: exit 0" ($r.code -eq 0)
 Check "A first install: files and manifest" ((Has "old_mod.py") -and (Has "tools/gone.py") -and (Has "build-info.json") -and ((Manifest-Files) -contains "old_mod.py"))
 Check "A first install: nothing to remove, no question" ($r.flat -notmatch "будутудалены" -and $r.flat -notmatch "Удалитьэтифайлы")
 
+# Прежняя сборка — до переноса README в руководства: убираем руководства из папки программы и из
+# build-info.json. Установщик требует их в источнике, поэтому «старую» сборку делаем после установки.
+foreach ($g in $guides) { Remove-Item -LiteralPath (At "docs/$g") -Force }
+$dropScript = Join-Path $base "drop_guides.py"
+@'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import buildinfo
+path = sys.argv[2]
+m = json.load(open(path, encoding="utf-8"))
+for g in sys.argv[3:]:
+    m["files"].pop("docs/" + g, None)
+m["payload_sha256"] = buildinfo.payload_hash(m["files"])
+open(path, "w", encoding="utf-8").write(json.dumps(m, ensure_ascii=False, indent=2) + "\n")
+'@ | Set-Content -LiteralPath $dropScript -Encoding UTF8
+& python -B $dropScript $repo (At "build-info.json") @guides
+Check "A old build has no guides in folder and manifest" (-not (Has "docs/guide-install.md") -and -not ((Manifest-Files) -contains "docs/guide-install.md") -and (Has "docs/model-download-certificate.md"))
+
 # файлы человека и правка прежнего файла комплекта
 Put $prog "tools/mine.txt" "mine"
 Put $prog "mine_script.py" "# my own script in the program folder"
@@ -91,6 +112,9 @@ Check "B user files kept (default does not delete)" ((Has "tools/mine.txt") -and
 Check "B removed files are listed with the way to keep them" ($r.flat -match "-KeepStaleFiles" -and $r.flat -match "old_mod\.py" -and $r.flat -match "tools/gone\.py" -and $r.flat -match "tests/test_old\.py")
 Check "B kept files are listed with a hint" ($r.flat -match "mine\.txt" -and $r.flat -match "mine_script\.py" -and $r.flat -match "-ExtraFilesDelete")
 Check "B manifest describes the new build" (-not ((Manifest-Files) -contains "old_mod.py") -and ((Manifest-Files) -contains "tools/new_tool.py"))
+$manifest = Get-Content (At "build-info.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+Check "B update from a build without guides: all guides installed, listed in manifest with hashes, not stale" (@($guides | Where-Object {
+    (Has "docs/$_") -and ($manifest.files."docs/$_" -match '^[0-9a-f]{64}$') -and ($r.flat -notmatch [regex]::Escape($_)) }).Count -eq $guides.Count)
 Check "B data folder untouched" ((Get-Content (Join-Path $data "user-sentinel.txt") -Raw).Trim() -eq "preserve")
 if (-not $noTerminal) { "ввод не перенаправлен: сценарий B выполнен в терминале" }
 

@@ -1,6 +1,6 @@
 """База записей установки: нет — создаётся штатно и выбирается; есть — проверяется чтением и выбирается.
 
-`recordings.prepare_installation_store` (шаг «База записей» install.ps1, `rt.py db-init`). Всё на синтетике во
+`recordings.prepare_installation_store` (`rt.py db-init`, команда печатается на шаге «База записей»). Всё на синтетике во
 временной папке; настоящая папка данных не задевается.
 """
 import hashlib
@@ -300,24 +300,18 @@ class InstallationStoreEntryPointsTests(unittest.TestCase):
             self.assertFalse((data / "state.sqlite3").exists())
             self.assertFalse((data / "config.json").exists())
 
-    def test_installer_runs_store_step_after_packages_and_before_token(self):
+    def test_installer_only_prints_the_store_command(self):
         text = (ROOT / "install.ps1").read_text(encoding="utf-8-sig")
         packages, step, token = (text.index('Step "7/11"'), text.index('Step "8/11" "База записей"'),
                                  text.index('Step "9/11" "Токен Hugging Face"'))
         self.assertLess(packages, step)
         self.assertLess(step, token)
         body = text[step:token]
-        self.assertIn('$env:RUS_TRANSCRIBER_DATA = $DataDir', body)
-        self.assertIn('"rt.py") db-init', body)
-        self.assertIn("$env:RUS_TRANSCRIBER_DATA = $prevData", body)      # переменная возвращается
-        # шаг внутри ветки «не режим приёмки»: там нет окружения программы
-        acceptance = text.rindex("if ($AcceptanceCopyOnly) {", 0, step)
-        self.assertIn("venv, зависимости и HF-проверки пропущены", text[acceptance:step])
-        devices = text[packages:step]                 # шаг 7 импортирует paths: папка данных та же, что у установки
-        self.assertLess(devices.index("$env:RUS_TRANSCRIBER_DATA = $DataDir"), devices.index("import paths, backends"))
-        self.assertIn("finally { $env:RUS_TRANSCRIBER_DATA = $prevData }", devices)
-        ending = text[text.index('Step "11/11"'):]
-        self.assertIn("if (($storeOk -eq $false) -or -not $selfCheckOk) { exit 2 }", ending)
+        self.assertIn("Write-Host (\"  `$env:RUS_TRANSCRIBER_DATA='{0}'; & '{1}' '{2}\\rt.py' db-init\"", body)
+        install = text[text.index("# ================================ УСТАНОВКА"):]
+        self.assertNotIn('New-Item -ItemType Directory -Path $DataDir', install)
+        self.assertNotIn('import paths', install)
+        self.assertNotIn('"rt.py") db-init', install)
 
 
 if __name__ == "__main__":

@@ -245,6 +245,31 @@ class DocumentTests(unittest.TestCase):
         self.assertIn("Возможный пропуск речи", md)
         self.assertEqual(json.loads(prepared["json"])["review"]["review"][0]["gap"], [1.0, 3.0])
 
+    def test_gap_line_in_text_only_for_unresolved_place(self):
+        """Э292-2: строка «Возможный пропуск речи» под текстом — только у нерешённого пропуска (открыт или оставлен
+        человеку); у решённого её нет, в «Сомнениях» подстрока остаётся. Решение ответом человека — эталон S06."""
+        for status, in_text in (("open", True), ("human", True), ("resolved", False)):
+            with self.subTest(status=status):
+                place = {"id": "r", "status": status, "word_ids": ["w"], "reasons": ["missed"], "gap": [1.0, 3.0]}
+                review = {"review": [place], "answers": {}}
+                prepared = documents.prepare(self.recording, 1, 1, 1, self.source, review, self.ctx, self.ctx, "now")
+                body, doubts = prepared["md"].decode().split("## Сомнения", 1)
+                self.assertEqual("_Возможный пропуск речи: 00:00:01–00:00:03; место r._" in body, in_text)
+                self.assertIn("  Возможный пропуск речи: 00:00:01–00:00:03.", doubts)
+                self.assertEqual(json.loads(prepared["json"])["passport"]["renderer_version"], 4)
+
+    def test_document_files_agree_after_renderer_change(self):
+        """Э292-2 (T-E292-6): номер отрисовщика входит в паспорт JSON и манифест — после записи хэши манифеста
+        равны байтам файлов, в паспорте 4; документ без решённого пропуска не теряет строк."""
+        res = self.store.save_document(self.recording, self.versions, "2026-01-01Z", uid(), self.ctx)
+        doc = self.store.get_document(self.recording, res["document_revision"])
+        manifest = json.loads(doc["manifest"])
+        self.assertEqual(manifest["passport"]["renderer_version"], 4)
+        self.assertEqual(json.loads(doc["json"])["passport"]["renderer_version"], 4)
+        for field, suffix in (("md", ".md"), ("json", ".json")):
+            entry = next(v for k, v in manifest["files"].items() if k.endswith(suffix))
+            self.assertEqual(entry["sha256"], hashlib.sha256(doc[field]).hexdigest())
+
     def test_full_vote_skip_reason_string_is_accepted(self):
         # words.combine_hypotheses пишет в vote3_skipped причину строкой; старые записи могли хранить True
         review = {"review": [], "answers": {}}

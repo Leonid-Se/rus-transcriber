@@ -34,6 +34,16 @@ BAD_NAMES = ["*.voices.json", "voices.json", "config.json", "bench_*", "bench.js
              "*.mp3", "*.m4a", "*.wav", "*.ogg", "*.opus", "*.flac", "*.aac", "*.mp4", "*.mkv", "*.webm",
              "rus-transcriber.vocab.json"]
 BAD_DIRS = {"groups", "jobs", "cache", "hf-cache", ".venv", "profiles", "exports", "_deleted", "hypotheses"}
+# Служебные папки в корне установленной программы: частный Python и SQLite (runtime, runtime.new) и резервы,
+# которые создаёт ручная процедура перехода (.venv.bak-*, runtime.bak-*); это не файлы исходников.
+SERVICE_TOP_DIRS = {"runtime", "runtime.new"}
+SERVICE_TOP_PATTERNS = ("runtime.bak-*", ".venv.bak-*", ".venv.failed-*")
+
+
+def is_service_top_dir(name):
+    return name in SERVICE_TOP_DIRS or any(fnmatch.fnmatch(name, pat) for pat in SERVICE_TOP_PATTERNS)
+
+
 # Имена групп, которые не несут личных данных: «default» есть в любой установке и встречается
 # в исходниках как обычное слово, поэтому запрещённым словом оно быть не должно.
 GENERIC_GROUP_NAMES = {"default"}
@@ -118,7 +128,8 @@ def tracked(staged, root=None):
         # не являются файлами исходников, а .gitignore там может отсутствовать — не заходим в них вовсе
         skip_dirs = BAD_DIRS | {".git", "__pycache__"}
         for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+            at_top = Path(dirpath) == root
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs and not (at_top and is_service_top_dir(d))]
             for name in filenames:
                 p = Path(dirpath) / name
                 rel = p.relative_to(root).as_posix()
@@ -137,7 +148,8 @@ def check(staged=False, require_words=True, hide_words=False, root=None):
     for rel in files:
         parts = rel.split("/")
         name = parts[-1]
-        if any(fnmatch.fnmatch(name, pat) for pat in BAD_NAMES) or BAD_DIRS & set(parts[:-1]):
+        if (any(fnmatch.fnmatch(name, pat) for pat in BAD_NAMES) or BAD_DIRS & set(parts[:-1])
+                or (len(parts) > 1 and is_service_top_dir(parts[0]))):
             problems.append((rel, "файл личных данных или результатов не должен быть в репозитории"))
         elif is_git and len(parts) > 1 and parts[0] in PRIVATE_REPO_DIRS:
             problems.append((rel, f"папка {parts[0]}/ есть только в приватном служебном репозитории: "

@@ -266,7 +266,7 @@ class ConsentPartsTests(unittest.TestCase):
         start = server.split("def start_workflow", 1)[1].split('"""', 2)[1]
         html = flat("workflow.html").split('id="cloud-note">', 1)[1].split("</p>", 1)[0]
         for name, text in (("INSTRUCTIONS", instructions), ("start_workflow", start), ("workflow.html", html),
-                           ("README.md", flat("README.md")),
+                           ("docs/guide-usage.md", flat("docs/guide-usage.md")),
                            ("П4", flat("docs/2026-11-17-p4-opencode-openai-handoff.md"))):
             self.assertIn(CONSENT_PARTS, text, name)
 

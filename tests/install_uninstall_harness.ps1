@@ -16,9 +16,10 @@ function New-Sandbox($tag) {
     $env:TEMP = Join-Path $root "temp"; $env:USERPROFILE = $root
     foreach ($d in @($env:LOCALAPPDATA, $env:APPDATA, $env:TEMP)) { New-Item -ItemType Directory $d -Force | Out-Null }
     $t = Join-Path $root "program"; $dd = Join-Path $root "data"; $out = Join-Path $root "outside"
-    foreach ($d in @("$t/.venv/lib", "$t/cache/hf", "$t/tests", "$t/meeting.rus-transcriber", "$t/backup-2026-11-08", "$dd/groups/g", "$dd/jobs/r.review",
+    foreach ($d in @("$t/.venv/lib", "$t/runtime/Lib", "$t/runtime.bak-1/Lib", "$t/runtime.new/Lib", "$t/.venv.bak-1/lib", "$t/.venv.failed-1/lib", "$t/cache/hf", "$t/tests", "$t/meeting.rus-transcriber", "$t/backup-2026-11-08", "$dd/groups/g", "$dd/jobs/r.review",
                      "$dd/exports", "$dd/_backup-import-1/groups", "$dd/bench", $out)) { New-Item -ItemType Directory $d -Force | Out-Null }
     Set-Content "$t/server.py" "x"; Set-Content "$t/core.py" "x"; Set-Content "$t/tests/t.py" "x"
+    foreach ($e in @("runtime/Lib", "runtime.bak-1/Lib", "runtime.new/Lib", ".venv.bak-1/lib", ".venv.failed-1/lib")) { Set-Content "$t/$e/sample.wav" "pkg" }
     Set-Content "$t/.venv/lib/sample.wav" "pkg"; Set-Content "$t/cache/hf/model.bin" "m"
     Set-Content "$t/my-recording.mp3" "audio"; Set-Content "$t/my-recording.transcript.json" "{}"
     Set-Content "$t/meeting.rus-transcriber/meeting.md" "doc"
@@ -61,11 +62,21 @@ Check "B refuses while running (code 1)" ($r.code -eq 1)
 Check "B program intact" (Test-Path "$($s.t)/server.py")
 Check "B data intact" (Test-Path "$($s.dd)/groups/g/voices.json")
 
-# C: полное удаление
-$s = New-Sandbox "c"; $r = Run $s @("-Yes", "-RemoveData", "-RemoveConfigBackups")
+# C: полное удаление с пользовательскими файлами внутри runtime и прежних резервов
+$s = New-Sandbox "c"
+New-Item -ItemType Directory "$($s.t)/cache/program-backup", "$($s.t)/cache/pip-freeze" | Out-Null
+Set-Content "$($s.t)/runtime/Lib/user.transcript.json" "{}"
+Set-Content "$($s.t)/runtime.bak-1/Lib/old.sqlite3" "db"
+Set-Content "$($s.t)/cache/program-backup/private.txt" "keep"
+Set-Content "$($s.t)/cache/pip-freeze/before.txt" "keep"
+$r = Run $s @("-Yes", "-RemoveData", "-RemoveConfigBackups")
 Check "C exit 0" ($r.code -eq 0)
 Check "C program code removed" (-not (Test-Path "$($s.t)/server.py") -and -not (Test-Path "$($s.t)/tests"))
-Check "C venv and cache removed (incl. package wav)" (-not (Test-Path "$($s.t)/.venv") -and -not (Test-Path "$($s.t)/cache"))
+Check "C venv and model cache removed (incl. package wav)" (-not (Test-Path "$($s.t)/.venv") -and -not (Test-Path "$($s.t)/cache/hf"))
+Check "C private runtime and old runtime/venv backups kept" ((Test-Path "$($s.t)/runtime/Lib/user.transcript.json") -and
+    (Test-Path "$($s.t)/runtime.bak-1/Lib/old.sqlite3") -and (Test-Path "$($s.t)/runtime.new/Lib/sample.wav") -and
+    (Test-Path "$($s.t)/.venv.bak-1/lib/sample.wav") -and (Test-Path "$($s.t)/.venv.failed-1/lib/sample.wav"))
+Check "C old backups in cache kept" ((Test-Path "$($s.t)/cache/program-backup/private.txt") -and (Test-Path "$($s.t)/cache/pip-freeze/before.txt"))
 Check "C user audio in program kept" (Test-Path "$($s.t)/my-recording.mp3")
 Check "C transcript in program kept" (Test-Path "$($s.t)/my-recording.transcript.json")
 Check "C sidecar folder kept" (Test-Path "$($s.t)/meeting.rus-transcriber/meeting.md")

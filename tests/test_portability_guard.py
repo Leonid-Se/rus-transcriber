@@ -44,6 +44,7 @@ ALLOWED = {
     "storage.py": "GetDriveTypeW: проверка локального диска; CreateFileW: удержание FileHold при восстановлении",
     "voice_io.py": "winmm, creationflags (только Windows)",
     "workflow_page.py": "creationflags без условия (на POSIX ошибка)",
+    "file_dialog.py": "окно выбора файла Windows: comdlg32 и user32 через ctypes (вне Windows отвечает пусто)",
     # тексты с путём .venv\Scripts
     "bench.py": "подсказка с путём .venv\\Scripts",
     "download_hint.py": "команды PowerShell и путь .venv\\Scripts",
@@ -59,6 +60,7 @@ ALLOWED = {
     "tests/test_move_data_guard.py": "поиск PowerShell для проверки tools/move_data.ps1 (пропускается без него)",
     "tests/test_install_uninstall.py": "поиск PowerShell для install.ps1",
     "tests/test_install_update.py": "поиск PowerShell для install.ps1",
+    "tests/test_install_runtime.py": "поиск PowerShell и установки Python Windows для проверки частного runtime в install.ps1",
     "tests/test_install_stale.py": "поиск PowerShell для install.ps1",
     "tests/test_text_hygiene.py": "сообщение о файлах PowerShell без BOM",
     "tests/test_p6_acceptance.py": "поиск powershell.exe",

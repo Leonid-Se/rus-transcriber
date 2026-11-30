@@ -91,12 +91,42 @@ OUTCOME_REASONS = {
 # ANCHOR_REBUILD начинается с ANCHOR_DETAIL_PREFIX) первая строка — не «слова изменились»: слов никто не менял
 ANCHOR_DETAIL_PREFIX = "это место перенесено из старых файлов с ошибкой"
 ANCHOR_CONFLICT_WHY = "не применён: карточка этого места указывает не на те слова"
+# Э292-1: у отказа по карточке, которую не сверить с нынешними словами (её версии стенограммы нет в базе или снимок
+# повреждён; уточнение начинается с SOURCE_UNAVAILABLE ниже), первая строка — не «слова изменились»: их не сверяли
+SOURCE_CONFLICT_WHY = "не применён: карточку не удалось сверить с нынешними словами места"
+# T295-4: у отказа по ответу, задевающему слова вне карточки (уточнение FREE_OUTSIDE ниже), первая строка — не
+# «слова изменились»: слова на месте, ответ шире карточки
+FREE_OUTSIDE_WHY = "не применён: ответ меняет слова за пределами места карточки"
+# коды этих причин рядом с уточнениями (remember_outcome_details): облако уточнений не получает, а код — получает
+SOURCE_UNAVAILABLE_CAUSE = "source_unavailable"
+ANCHOR_CAUSE = "anchor"
+FREE_OUTSIDE_CAUSE = "free_outside"
+CAUSE_WHY = {ANCHOR_CAUSE: ANCHOR_CONFLICT_WHY, SOURCE_UNAVAILABLE_CAUSE: SOURCE_CONFLICT_WHY,
+             FREE_OUTSIDE_CAUSE: FREE_OUTSIDE_WHY}
 
 
-def outcome_why(outcome, details):
-    """Первая строка исхода: OUTCOME_REASONS, у отказа по привязке перенесённого места — ANCHOR_CONFLICT_WHY."""
-    if outcome == "apply_conflict" and any(str(x).startswith(ANCHOR_DETAIL_PREFIX) for x in details or ()):
-        return ANCHOR_CONFLICT_WHY
+def detail_cause(details, stale=False):
+    """Код причины отказа apply_conflict по тексту уточнений (нынешнему или прежнему) — или None: причина
+    «слова изменились» (WORDS_CHANGED) и отказ без уточнения — общая строка OUTCOME_REASONS["apply_conflict"].
+    O295-1: прежние тексты до PR №216 тоже узнаются; двусмысленный OLD_AMBIGUOUS_DETAIL («изменились или
+    недоступна») — «не сверить», только если карточку и сейчас не сверить (stale), иначе общая строка."""
+    texts = [str(x) for x in details or ()]
+    if any(x.startswith(ANCHOR_DETAIL_PREFIX) for x in texts):
+        return ANCHOR_CAUSE
+    if any(x.startswith((SOURCE_UNAVAILABLE, PREV_SOURCE_UNAVAILABLE, OLD_SOURCE_DETAIL)) for x in texts):
+        return SOURCE_UNAVAILABLE_CAUSE
+    if stale and any(x.startswith(OLD_AMBIGUOUS_DETAIL) for x in texts):
+        return SOURCE_UNAVAILABLE_CAUSE
+    if any(x.startswith((FREE_OUTSIDE, OLD_FREE_OUTSIDE)) for x in texts):
+        return FREE_OUTSIDE_CAUSE
+    return None
+
+
+def outcome_why(outcome, details, cause=None):
+    """Первая строка исхода: OUTCOME_REASONS; у отказа apply_conflict с особой причиной (по уточнениям или коду
+    cause) — CAUSE_WHY: привязка перенесённого места, карточка, которую не сверить, ответ за словами карточки."""
+    if outcome == "apply_conflict":
+        return CAUSE_WHY.get(detail_cause(details) or cause, OUTCOME_REASONS[outcome])
     return OUTCOME_REASONS[outcome]
 
 
@@ -167,16 +197,34 @@ REBUILD_EXIT = {
 # ждущий новый ответ поверх внесённого без снимка: отменить нечем, выход — вернуть внесённый (В-1)
 REBUILD_EXIT_NO_UNDO = "«Вернуть как было» на карточке"
 # КН-4, КН-15: ответ карточки не внести — карточку собрали по версии стенограммы, которой нет в базе (у
-# перенесённых — версия 0). Шаг зависит от того, открыто ли место сейчас; {n} — номер карточки.
-SOURCE_UNAVAILABLE = ("карточку собрала прежняя версия программы, слова места с тех пор изменились — "
-                      "ответ здесь уже не внести")
+# перенесённых — версия 0) или снимок которой повреждён. Шаг зависит от того, открыто ли место сейчас; {n} — номер
+# карточки. Э292-1: текст не называет причину недоступности и не говорит, что слова изменились, — их не сверить.
+SOURCE_UNAVAILABLE = "программа не смогла сверить эту карточку с нынешними словами места — ответ здесь не внести"
+# Э292-1: прежний текст того же уточнения — неверный («слова изменились», хотя их не сверяли). В уточнениях, записанных
+# до этой версии, при показе его начало заменяется SOURCE_UNAVAILABLE (решение владельца 30.11.2026 «Заменить при
+# показе»; исключение из К-22 только для этого текста), запись в базе не переписывается.
+PREV_SOURCE_UNAVAILABLE = ("карточку собрала прежняя версия программы, слова места с тех пор изменились — "
+                           "ответ здесь уже не внести")
 WORDS_CHANGED = "слова этого места изменились после того, как собрали карточку"
 FREE_OUTSIDE = "ваш ответ меняет слова за пределами места карточки — впишите только слова этого места"
 NEXT_STEP_OPEN = "Скажите Claude: «дособери карточки» — вопрос обновится"
 NEXT_STEP_CLOSED = ("Если текст верен — «Оставить как есть». Решить заново — скажите Claude: "
                     "«переоткрой место карточки {n} и дособери карточки»")
-# прежние тексты тех же уточнений: они остаются в уточнениях, записанных до этой версии (К-22)
-OLD_SOURCE_TEXTS = ("недоступна исходная ревизия карточки", "слова карточки изменились или недоступна исходная ревизия")
+# прежние тексты тех же уточнений: они остаются в уточнениях, записанных до этой версии (К-22). Под «Пропустить»
+# (КН-5) убирается уточнение, которое начинается с любого из них: к сохранённому тексту дописан шаг (with_next_step).
+# O295-1: тексты тех же причин в уточнениях, записанных до PR №216 (26.11.2026, 12818dc; core.py до него)
+OLD_SOURCE_DETAIL = "недоступна исходная ревизия карточки"
+OLD_AMBIGUOUS_DETAIL = "слова карточки изменились или недоступна исходная ревизия"
+OLD_FREE_OUTSIDE = "свободный ответ затрагивает слова вне карточки"
+OLD_SOURCE_TEXTS = (OLD_SOURCE_DETAIL, OLD_AMBIGUOUS_DETAIL, PREV_SOURCE_UNAVAILABLE, SOURCE_UNAVAILABLE)
+
+
+def shown_detail(text):
+    """Э292-1: уточнение для показа — прежний неверный текст отказа заменён нынешним, шаг после него сохранён."""
+    text = str(text)
+    if text.startswith(PREV_SOURCE_UNAVAILABLE):
+        return SOURCE_UNAVAILABLE + text[len(PREV_SOURCE_UNAVAILABLE):]
+    return text
 
 # Исходы, после которых в журнал не пишется попытка применения: успех пишется своим событием,
 # «пропущено» и «сохранено» ничего не пробовали менять.
@@ -2156,7 +2204,8 @@ def cloud_bundle(json_path, artifact_url=None):
                answers={k: _cloud_answer(v) for k, v in store.get("answers", {}).items()
                         if v.get("version") == man["version"] and answer_is_current(v, items.get(k))},
                applied_answers={k: _cloud_answer(v) for k, v in (store.get("applied_answers") or {}).items()},
-               answer_states=answer_states_of(store, man, outcome_details=False),
+               answer_states=answer_states_of(store, man, outcome_details=False,
+                                              stale=source_unavailable_ids(man, transcript_revisions(json_path))),
                conflicts=[{"id": c["id"]} for c in store.get("conflicts") or []],
                applied=bool(store.get("applied_at")), applied_at=store.get("applied_at"),
                clips_removed=not have, artifact_url=meta.get("artifact_url"),
@@ -2339,10 +2388,23 @@ def _answer_state(answer, applied_sig, event, place_event=None):
     return "saved"
 
 
-def answer_states_of(store, man, outcome_details=True):
+def outcome_cause(remembered, stale):
+    """Э292-1: код причины отказа для первой строки (и для облака, которое уточнений не получает).
+    remembered — записанные уточнения этого ответа: код cause или (у отказа, записанного до кода) вывод из текста
+    уточнений, detail_cause (T295-2, T295-4: сами уточнения в облако не уходят, только вывод из них). Другие
+    записанные уточнения — другая причина: stale её не подменяет (T295-1). Уточнений нет — по stale: карточку без версии стенограммы в базе и сейчас не сверить (ответ поверх внесённого так не
+    проверяется — его вызывающий в stale не передаёт)."""
+    if remembered:
+        return remembered.get("cause") or detail_cause(remembered.get("detail"), stale)
+    return SOURCE_UNAVAILABLE_CAUSE if stale else None
+
+
+def answer_states_of(store, man, outcome_details=True, stale=None):
     """{id: {state, why, card, ts, source}} по сохранённому состоянию пакета — то, что показывает страница.
     outcome_details — добавлять уточнения последнего «Применить» (К-22); облако их не получает: в них слова
-    стенограммы и текст ответа."""
+    стенограммы и текст ответа. stale — карточки, версии стенограммы которых нет в базе (source_unavailable_ids):
+    у их отказа и без уточнений первая строка SOURCE_CONFLICT_WHY (Э292-1); так же по коду причины, записанному
+    remember_outcome_details, — он читается и при outcome_details=False."""
     applied = _applied_map(store)
     events = store.get("application_events") or []
     snapshots = store.get("undo_snapshots") or {}
@@ -2361,13 +2423,17 @@ def answer_states_of(store, man, outcome_details=True):
             out[aid]["previous_kept"] = True     # К-В3/К-В4: новый ответ не внесён, прежний внесённый на месте
             out[aid]["why"] = previous_kept_text(out[aid]["why"])
         details = []
-        remembered = (store.get("outcome_details") or {}).get(aid) if outcome_details else None
-        if remembered and remembered.get("ts") == answer.get("ts") and remembered.get("source") == answer.get("source"):
-            details.extend(x for x in remembered.get("detail") or [] if x)
+        remembered = (store.get("outcome_details") or {}).get(aid)
+        if not (remembered and remembered.get("ts") == answer.get("ts") and
+                remembered.get("source") == answer.get("source")):
+            remembered = None
+        cause = outcome_cause(remembered, aid in (stale or ()) and aid not in applied)
+        if remembered and outcome_details:
+            details.extend(shown_detail(x) for x in remembered.get("detail") or [] if x)
         no_snapshot = aid in applied and aid not in snapshots
         if state == "skipped":
             # КН-5: уточнение о версии стенограммы, записанное до этой версии под пропуском, — шум
-            details = [x for x in details if x not in OLD_SOURCE_TEXTS]
+            details = [x for x in details if not x.startswith(OLD_SOURCE_TEXTS)]
         if no_snapshot and state in ("applied", "pending_new", "kept_previous"):
             text = undo_unavailable_text(answer, applied.get(aid), man, cards.get(aid))
             if text not in details:
@@ -2384,7 +2450,8 @@ def answer_states_of(store, man, outcome_details=True):
             out[aid]["keep"] = {"ts": accepted.get("ts"), "source": accepted.get("source"), "accepted": True}
         if details:
             out[aid]["detail"] = " — ".join(details)
-            why = outcome_why(state, details)        # О265c-1: и у ответа поверх внесённого — по привязке
+        if details or cause:
+            why = outcome_why(state, details, cause)   # О265c-1: и у ответа поверх внесённого — по привязке
             out[aid]["why"] = previous_kept_text(why) if out[aid].get("previous_kept") else why
     return out
 
@@ -2402,7 +2469,9 @@ def undo_unavailable_text(answer, applied_sig, man, card):
 
 
 def answer_states(json_path, outcome_details=True):
-    return answer_states_of(_read_answers(json_path, {"answers": {}}), manifest(json_path) or {}, outcome_details)
+    man = manifest(json_path) or {}
+    return answer_states_of(_read_answers(json_path, {"answers": {}}), man, outcome_details,
+                            stale=source_unavailable_ids(man, transcript_revisions(json_path)))
 
 
 def remember_outcome_details(json_path, details):
@@ -2421,6 +2490,9 @@ def remember_outcome_details(json_path, details):
         rows = [x for x in rows or [] if x]
         if rows:
             kept[aid] = {"ts": ts, "source": source, "detail": rows}
+            cause = detail_cause(rows)
+            if cause:
+                kept[aid]["cause"] = cause      # Э292-1, T295-4: облако уточнений не получает, код — да
         else:
             kept.pop(aid, None)
     if kept == before:

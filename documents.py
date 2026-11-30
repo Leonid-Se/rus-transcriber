@@ -14,8 +14,9 @@ from pathlib import Path
 import storage
 
 FORMAT_VERSION = 2
-RENDERER_VERSION = 3   # 2 — пометка «[междометия, не расшифровано]» в разделе «Текст» (PR 6б);
-#                        3 — «Сомнения»: текущие слова места, статус по-русски, время ЧЧ:ММ:СС (PR 7)
+RENDERER_VERSION = 4   # 2 — пометка «[междометия, не расшифровано]» в разделе «Текст» (PR 6б);
+#                        3 — «Сомнения»: текущие слова места, статус по-русски, время ЧЧ:ММ:СС (PR 7);
+#                        4 — строка пропуска речи в «Тексте» только у нерешённого места (Э292-2)
 MAX_CONFLICT_BYTES = 8 * 1024 * 1024
 # Порядок записи трёх файлов одной версии (текущий комплект, архив и восстановление): manifest последним,
 # он описывает md и json. Порядок не берётся из паспорта: ключи путей в сохранённом JSON отсортированы.
@@ -1257,6 +1258,10 @@ def prepare(recording_id, source_revision, review_revision, document_revision,
     for mark in marks_tail:
         lines += [mark, ""]
     for item in review.get("review", []):
+        # Э292-2: под текстом — только нерешённый пропуск (открыт или оставлен человеку), как ⟦…⟧ у слов;
+        # решённый остаётся в «Сомнениях» со своим статусом
+        if not transcript_rules.place_unresolved(item):
+            continue
         gap = transcript_rules.gap_interval(item) if transcript_rules.is_gap_place(item) else None
         if gap:
             lines.append(f"_Возможный пропуск речи: {_md(transcript_rules.hms(gap[0]))}–"

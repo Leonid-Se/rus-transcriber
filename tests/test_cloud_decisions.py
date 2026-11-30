@@ -372,9 +372,14 @@ class GateTests(Base):
                 question = caught.exception.question
                 self.assertEqual(question["client"], label)
                 self.assertIn("для всех папок " + label, question["text"])
-                shown = json.dumps({k: question[k] for k in ("text", "client", "scopes", "folder", "folder_path")},
-                                   ensure_ascii=False)            # то, что уходит из core.cloud_question
+                # то, что уходит из core.cloud_question
+                shown = json.dumps({k: question[k] for k in ("text", "client", "scopes")}, ensure_ascii=False)
                 self.assertIsNone(hex_id.search(shown))
+                # пути папки: во временной папке (self.root) может быть 32-значный hex в имени, поэтому ищем только в той
+                # части пути, которую задал сам тест (ниже self.root); идентификатор корня в путях тоже не нужен
+                for key in ("folder", "folder_path"):
+                    below_root = re.sub(re.escape(str(self.root)), "", str(question[key]), flags=re.IGNORECASE)
+                    self.assertIsNone(hex_id.search(below_root), key)
                 self.assertNotIn("|", question["client"])
                 self.assertNotIn("1234567890", shown)
                 cloud_decisions.require(store, folder / "rec.wav", self.ans("client", "screen", folder))

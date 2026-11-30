@@ -1,6 +1,6 @@
 """Самопроверка программы на этом компьютере: тесты, проверка файлов на личные данные, морфология,
-версия SQLite и место папки данных (облако, сетевой диск — предупреждение, не отказ), целостность базы
-записей (quick_check, БД-4(а)).
+версии Python и SQLite (раздел runtime — наблюдение за частным Python программы), место папки данных (облако,
+сетевой диск — предупреждение, не отказ), целостность базы записей (quick_check, БД-4(а)).
 
 Только проверки, произвольных команд нет. Тесты идут в отдельном процессе с отдельной временной папкой данных
 (настоящие данные не трогаются), проверка файлов только читает, базу записей — только чтение. В ответе нет
@@ -299,6 +299,40 @@ def run_storage():
     return out
 
 
+# Программа работает на Python 3.13 с SQLite 3.54.1 из частного runtime (<папка программы>\runtime, ставит install.ps1;
+# значения повторяют таблицу $RuntimeSpec в install.ps1, их сверяет tests/test_install_runtime.py).
+RUNTIME_PYTHON_MINOR = (3, 13)
+RUNTIME_SQLITE = "3.54.1"
+
+
+def run_runtime():
+    """Наблюдение за переходом на Python 3.13 и SQLite 3.54.1: версии Python и SQLite, исправлена ли в этой SQLite
+    ошибка WAL-reset, из частного runtime программы ли запущен Python. Только читает; предупреждения не меняют ok."""
+    import hashlib
+    import sqlite3
+    version = sqlite3.sqlite_version
+    out = {"python": platform.python_version(), "sqlite": version, "wal_reset_fixed": wal_reset_fixed(version),
+           "expected": {"python": "%d.%d" % RUNTIME_PYTHON_MINOR, "sqlite": RUNTIME_SQLITE}, "warnings": []}
+    prefix = os.path.normcase(os.path.realpath(sys.base_prefix))
+    out["private_runtime"] = prefix == os.path.normcase(os.path.realpath(HERE / "runtime"))
+    dll = Path(sys.base_prefix) / "DLLs" / "sqlite3.dll"
+    try:
+        out["sqlite_dll_sha256"] = hashlib.sha256(dll.read_bytes()).hexdigest()
+    except OSError:
+        out["sqlite_dll_sha256"] = None
+    if tuple(sys.version_info[:2]) != RUNTIME_PYTHON_MINOR:
+        out["warnings"].append(
+            f"Python {out['python']}: программа рассчитана на Python {out['expected']['python']} из частного runtime.")
+    if version != RUNTIME_SQLITE:
+        out["warnings"].append(
+            f"SQLite {version}: программа рассчитана на {RUNTIME_SQLITE} из частного runtime.")
+    if not out["private_runtime"] and (HERE / ".venv").exists():
+        out["warnings"].append(
+            "окружение .venv построено не на частном Python программы (папка runtime); "
+            "для разового перехода обратитесь к владельцу проекта.")
+    return out
+
+
 def run_database():
     """БД-4(а): quick_check базы записей этой установки — только чтение: основной файл и -wal не меняются, -shm
     может появиться или измениться (живой читатель, БД-2).
@@ -320,7 +354,7 @@ def run_database():
         return {"ok": False, "error": f"{type(ex).__name__}: {ex}"[:300]}
 
 
-def run(version=None, tests=True, repo=True, morph=True, storage=True, database=True):
+def run(version=None, tests=True, repo=True, morph=True, storage=True, database=True, runtime=True):
     out = {"version": version, "python": platform.python_version(), "program": HERE.name}
     try:
         import buildinfo
@@ -348,6 +382,13 @@ def run(version=None, tests=True, repo=True, morph=True, storage=True, database=
         labels = out["storage"].pop("labels", [])
         if labels:
             out["summary"] += "; предупреждения: " + "; ".join(labels) + " (подробно — storage.warnings)"
+    if runtime:
+        try:
+            out["runtime"] = run_runtime()
+        except Exception as ex:      # наблюдение не должно ломать самопроверку
+            out["runtime"] = {"error": f"{type(ex).__name__}: {ex}"[:300], "warnings": []}
+        if out["runtime"]["warnings"]:
+            out["summary"] += "; среда Python и SQLite отличается от рассчитанной (подробно — runtime.warnings)"
     return out
 
 

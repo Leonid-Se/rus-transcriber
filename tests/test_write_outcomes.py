@@ -16,6 +16,7 @@ import io
 import json
 import os
 import re
+import shutil
 import socket
 import stat
 import subprocess
@@ -488,13 +489,29 @@ class OneRussianTextEverywhere(unittest.TestCase):
                 self.assertNotIn("materialization is pending", text)
                 self.assertNotIn("SQLite commit succeeded", text)
 
+    @unittest.skipUnless(shutil.which("node"), "для проверки JavaScript нужен Node.js")
     def test_cards_page_keeps_the_answer_in_the_field_when_the_write_is_refused(self):
-        html = (REPO / "cards.html").read_text(encoding="utf-8")
-        send = html[html.index("async function send("):html.index("function flash(")]
-        before_request = send[:send.index("await api.answer")]
-        self.assertNotIn(".value", before_request, "поле очищается только после успеха")
-        self.assertNotIn("reset()", before_request)
-        self.assertIn("Не сохранилось: ", send)
+        from test_cards_drafts import DOM, page
+
+        result = page(DOM + r'''
+          const it = item(); man.items = [it]; render();
+          const card = cardFor(it), field = freeOf(card), text = "свой ответ";
+          type(field, text);
+          let refuse, sent;
+          api.answer = answer => {
+            sent = answer;
+            return new Promise((_resolve, reject) => { refuse = reject; });
+          };
+          submit(formOf(card));
+          if (sent?.text !== text || field.value !== text) throw Error("ответ изменился до отказа");
+          refuse(new Error("синтетический отказ записи"));
+          await new Promise(done => setImmediate(done));
+          const shown = cardFor(it);
+          if (freeOf(shown).value !== text) throw Error("ответ пропал после отказа");
+          if (stateOfCard(shown).textContent !== "Не сохранилось: синтетический отказ записи")
+            throw Error(stateOfCard(shown).textContent);
+        ''')
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class McpWritingToolsSpeakRussian(unittest.TestCase):

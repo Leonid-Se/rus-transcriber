@@ -1,0 +1,76 @@
+# S17 — Путь человека по странице карточек на 127.0.0.1: страница, клип, ответ, «Применить» [Ч]
+
+## Страница
+
+GET страницы: 200, text/html; charset=utf-8, сценарий страницы на месте: да
+GET страницы без адреса сессии: 403
+GET manifest.json: 200, карточек 3, версия совпадает с собранной: да
+
+## Звук карточек
+
+r1: клип есть; GET 200, audio/mpeg, 36844 байт, Content-Length: 36844, длительность по заголовку: 2.30 с, Accept-Ranges: bytes
+   Range 0-43: 206, 44 байт, Content-Range: bytes 0-43/36844; начало совпадает: да
+   Range с 36744 до конца: 206, 100 байт, Content-Range: bytes 36744-36843/36844; конец совпадает: да
+   Range за концом файла: 416, Content-Range: bytes */36844
+r3: клип есть; GET 200, audio/mpeg, 76844 байт, Content-Length: 76844, длительность по заголовку: 4.80 с, Accept-Ranges: bytes
+   Range 0-43: 206, 44 байт, Content-Range: bytes 0-43/76844; начало совпадает: да
+   Range с 76744 до конца: 206, 100 байт, Content-Range: bytes 76744-76843/76844; конец совпадает: да
+   Range за концом файла: 416, Content-Range: bytes */76844
+r4: клип есть; GET 200, audio/mpeg, 91246 байт, Content-Length: 91246, длительность по заголовку: 5.70 с, Accept-Ranges: bytes
+   Range 0-43: 206, 44 байт, Content-Range: bytes 0-43/91246; начало совпадает: да
+   Range с 91146 до конца: 206, 100 байт, Content-Range: bytes 91146-91245/91246; конец совпадает: да
+   Range за концом файла: 416, Content-Range: bytes */91246
+
+## Ответы со страницы
+
+r1 — вариант 2: [200, {"accepted": [{"answer": "2: шли", "id": "r1", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "total": 3}]
+r3 — свой текст «ладненько» (не совпадает с вариантом): [200, {"accepted": [{"answer": "свой ответ: ладненько", "id": "r3", "kind": "free"}], "answered": 2, "conflicts": [], "free": [{"id": "r3", "text": "ладненько"}], "rejected": [], "total": 3}]
+r4 — вариант 1: [200, {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 3, "conflicts": [], "free": [], "rejected": [], "total": 3}]
+ответ со старой версией пакета: [200, {"accepted": [], "answered": 3, "conflicts": [], "free": [], "rejected": [{"id": "r1", "version": "old", "why": "ответ на прежнюю версию вопросов"}], "total": 3}]
+GET api/answers: 200
+   ответ r1: {"kind": "option", "option": 1, "version": "<версия пакета>"}
+   ответ r3: {"kind": "free", "text": "ладненько", "version": "<версия пакета>"}
+   ответ r4: {"kind": "option", "option": 0, "version": "<версия пакета>"}
+   answer_states: {"r1": {"card": 1, "source": "local", "state": "saved", "ts": "<время>", "why": "ответ сохранён, ещё не применён"}, "r3": {"card": 2, "source": "local", "state": "saved", "ts": "<время>", "why": "ответ сохранён, ещё не применён"}, "r4": {"card": 3, "source": "local", "state": "saved", "ts": "<время>", "why": "ответ сохранён, ещё не применён"}}
+   card_conditions: {"r1": {"cannot_apply": false, "place_open": true}, "r3": {"cannot_apply": false, "place_open": true}, "r4": {"cannot_apply": false, "place_open": true}}
+   heard_ids: []; pack_rev: 0; версия пакета совпадает: да
+
+## Список перед «Применить» (api/plan)
+
+200
+rows: [{"context": {"after": "домой вчера ну", "before": "мы", "center": "шли"}, "group": "change", "id": "r1"}, {"context": {"after": "тогда до завтро", "before": "домой вчера ну", "center": "Борис: ладненько"}, "group": "change", "id": "r3", "warnings": [], "was_now": "Борис: ладна → Борис: ладненько"}, {"context": {"after": "", "before": "ладна тогда до", "center": "завтра"}, "group": "change", "id": "r4"}]
+
+## «Применить» на странице (api/apply)
+
+200
+r1 (карточка 1): applied — ответ применён к стенограмме
+r3 (карточка 2): applied — ответ применён к стенограмме
+r4 (карточка 3): applied — ответ применён к стенограмме
+applied_from_answers: 2
+document_sync: synced
+free: [{"id": "r3", "text": "ладненько"}]
+free_text: {"cards": [{"answer": "ладненько", "applied": ["«ладна» → «ладненько»"], "id": "r3", "inserted": [], "kind": "place_text", "typos": [], "was_now": "Борис: ладна → Борис: ладненько"}], "closed_via": {}, "conflicts": [], "conspects": {"deferred": true}, "counts": {"insert": 0, "relabel": 0, "replace": 1}, "failed": {}, "hints": [], "left_to_human": [], "not_found": [], "notes_written": [], "proposed_delete": [], "successful_ids": ["r3"], "vocab_suggestions": []}
+review: {"applied": 2, "conspects": {"deferred": true}, "human": 0, "kept": 0, "open_left": 2, "successful_ids": ["r4", "r1"], "unknown": [], "vocab_suggestions": []}
+
+## Стенограмма после
+
+Сомнительные места и возможные пропуски перечислены в разделе «Сомнения».
+
+**[0.2] Анна:** мы шли домой вчера
+
+**[2.5] Борис:** ну ладненько тогда
+
+**[5.0] Анна:** до завтра
+
+## Сомнения
+
+- r1 (00:00:00): решено; «шли»
+- r2 (00:00:01): открыто; «вчера»
+- r3 (00:00:02): решено; «ладненько»
+- r4 (00:00:05): решено; «завтра»
+
+## Состояние ответов после
+
+r1 (карточка 1): applied — ответ применён к стенограмме
+r3 (карточка 2): applied — ответ применён к стенограмме
+r4 (карточка 3): applied — ответ применён к стенограмме

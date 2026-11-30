@@ -50,7 +50,6 @@ from review_answers import (  # noqa: F401
     LEGACY_DECIDED_ACTION,
     LEGACY_ORIGIN,
     LISTEN_STALE,
-    MAX_INTERACTION_EVENTS,
     OLD_AMBIGUOUS_DETAIL,
     OLD_FREE_OUTSIDE,
     OLD_SOURCE_DETAIL,
@@ -472,12 +471,9 @@ def rebuild_check(store, man):
 
 def check_rebuild(json_path):
     """Ранняя проверка перед пересборкой (до резки клипов): RebuildRefused, если есть ждущие ответы.
-    build повторяет её под замком ответов. В файловом режиме проверки нет (указание владельца: новое — только
-    при хранении записей в базе) -> None."""
+    build повторяет её под замком ответов."""
     import recordings
     store = recordings.read_review_pack_state(json_path)
-    if store is None:
-        return None
     rep = rebuild_check(store, store.get("manifest") or {})
     if rep["waiting"]:
         raise RebuildRefused(rep["waiting"])
@@ -1189,7 +1185,6 @@ def add_interaction_event(json_path, aid, version, event_type, session, rev=None
         raise ValueError("неизвестное событие карточки")
     if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", session):
         raise ValueError("неверный идентификатор сессии страницы")
-    pd = pack_dir(json_path)
     man = manifest(json_path)
     if not man or version != man.get("version"):
         raise ValueError("версия пакета изменилась")
@@ -1217,24 +1212,16 @@ def add_interaction_event(json_path, aid, version, event_type, session, rev=None
                  "type": event_type, "session": session, "source": "local", "ts": _now()}
         if card_rev(item) != 1:
             event["rev"] = card_rev(item)
-        if "_expected_versions" in store:
-            # SQLite (Х1): событие — строка таблицы событий, без ревизии разбора; ревизия — только если изменились
-            # прослушанные отрезки (heard), в той же транзакции
-            import recordings
-            rep = recordings.append_review_event(
-                json_path, event, store if store.get("heard") != heard_before else None)
-            if not rep.get("stored"):
-                # событие не записано (резерв перед обновлением базы не удался); heard_saved — записаны ли
-                # прослушанные отрезки этого события
-                return {"stored": False, "warning": rep["warning"], "heard_saved": bool(rep.get("heard_saved"))}
-            return {"stored": True, "event": event}
-        events.append(event)
-        if len(events) > MAX_INTERACTION_EVENTS:
-            removed = len(events) - MAX_INTERACTION_EVENTS
-            del events[:removed]
-            store["interaction_events_dropped"] = store.get("interaction_events_dropped", 0) + removed
-        _write_answers(json_path, store)
-    return {"stored": True, "event": event}
+        # SQLite (Х1): событие — строка таблицы событий, без ревизии разбора; ревизия — только если изменились
+        # прослушанные отрезки (heard), в той же транзакции
+        import recordings
+        rep = recordings.append_review_event(
+            json_path, event, store if store.get("heard") != heard_before else None)
+        if not rep.get("stored"):
+            # событие не записано (резерв перед обновлением базы не удался); heard_saved — записаны ли
+            # прослушанные отрезки этого события
+            return {"stored": False, "warning": rep["warning"], "heard_saved": bool(rep.get("heard_saved"))}
+        return {"stored": True, "event": event}
 
 
 def _heard_carried(old_store, new_man):

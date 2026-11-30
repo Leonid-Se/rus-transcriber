@@ -305,11 +305,9 @@ def _seen_fp(data, it):
 
 
 def transcript_revisions(json_path):
-    """Номера версий стенограммы записи в базе; None — файловый режим (там версии карточек не проверяются)."""
+    """Номера версий стенограммы записи в базе."""
     import recordings
     store, binding = recordings.open_for_document(json_path, readonly=True)
-    if store is None:
-        return None
     try:
         return set(store.list_revisions(binding["recording_id"], "transcript"))
     finally:
@@ -319,8 +317,6 @@ def transcript_revisions(json_path):
 def source_unavailable_ids(man, revisions):
     """Карточки, версии стенограммы которых (card_source_revision) нет среди revisions. «Применить» ещё и
     повреждённый снимок версии считает недоступным — такой случай здесь не виден, отказ скажет «Применить»."""
-    if revisions is None:
-        return set()
     return {it.get("id") for it in (man or {}).get("items") or []
             if card_source_revision(it, man) not in revisions}
 
@@ -1281,9 +1277,8 @@ def answer_states(json_path, outcome_details=True):
 def remember_outcome_details(json_path, details):
     """К-22: уточнения последнего «Применить» к ответам — {id: (ts, source, [уточнения])} — в состоянии пакета,
     чтобы страница показала их под карточкой и после перезагрузки. Одна запись на место, не журнал: в уточнении
-    бывает текст ответа, а журнал применения его не хранит. Только при хранении записей в базе (решение
-    владельца: новое не делается для файловой записи) — в файловом режиме ничего не пишется, карточка
-    показывает то же, что раньше. Вызывается внутри «Применить»: замок ответов уже взят. -> записано ли"""
+    бывает текст ответа, а журнал применения его не хранит. Вызывается внутри «Применить», пока черновик
+    записи активен. -> записано ли"""
     import recordings
     if recordings.answer_draft_for(json_path) is None:
         return False

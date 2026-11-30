@@ -83,7 +83,6 @@ ALLOWED = {
     "test_hypotheses_save": R_TOP,
     "test_l4a_new_records_db_only": R_TOP,
     "test_leftovers": R_TOP,
-    "test_legacy_speaker_review": R_TOP,
     "test_long_parts": R_TOP,
     "test_new_install_store": R_TOP,
     "test_p3_workflow": R_TOP,

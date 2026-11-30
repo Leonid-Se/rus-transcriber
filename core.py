@@ -1470,8 +1470,6 @@ def _legacy_anchor_refusals(jp, decisions):
     if not words:
         return decisions, []
     store, binding = recordings.open_for_document(jp, readonly=True)
-    if store is None:
-        return decisions, []
     try:
         mismatches = legacy_anchors.migration_mismatches(store, binding["recording_id"])
     finally:
@@ -1511,56 +1509,6 @@ def reopen_review(job_id, ids):
         raise CoreError("укажите id мест, например r57,r88")
     _, rep = transcript.reopen(s["json"], s["markdown"], ids)
     return rep
-
-
-def legacy_speaker_review(job_id, build_pack=False):
-    """Перенос старых подтверждений говорящего: найти места или собрать по ним карточки.
-
-    По умолчанию только показывает места, где по истории правок видно решение человека
-    о говорящем (voices.legacy_speaker_places). build_pack=True собирает по этим местам
-    карточки разбора; подтверждение — ответ человека на локальной странице, применяемый
-    штатным apply_answers (он ставит пословную отметку provenance.speaker). Автоматически
-    ничего не подтверждается. Только для стенограмм старого файлового формата.
-    """
-    import recordings
-    import review_pack
-    import transcript
-    import voices
-    s = _done_json(job_id)
-    jp, md = s["json"], s["markdown"]
-    store, _ = recordings.open_for_document(jp)
-    if store is not None:
-        store.close()
-        raise CoreError("для записи в SQLite перенос старых подтверждений не применяется")
-    data = transcript.load(jp)
-    found = voices.legacy_speaker_places(data)
-    result = {"json": jp, **found, "pack": None}
-    if not build_pack or not found["places"]:
-        return result
-    # пословные ID: ответ найдёт место точно, даже если номера слов сдвинулись. Старый файл получает
-    # их при первом штатном сохранении (transcript.save присваивает постоянные ID всем словам)
-    added = sum(1 for seg in data["segments"] for word in seg.get("words") or [] if not word.get("word_id"))
-    if added:
-        transcript.save(data, jp, md)
-        data = transcript.load(jp)
-        found = voices.legacy_speaker_places(data)
-        result.update(found)
-    names = sorted({seg.get("speaker") for seg in data["segments"]
-                    if seg.get("speaker") and not str(seg["speaker"]).startswith("Спикер")})
-    items = []
-    for place in found["places"]:
-        ids = [w["word_id"] for w in data["segments"][place["seg"]]["words"][place["w1"]:place["w2"]]]
-        options = [{"label": f"Да, это говорит {place['speaker']}", "decision": {"word_ids": ids}}]
-        options += [{"label": f"Нет, это {name}", "decision": {"word_ids": ids, "speaker": name}}
-                    for name in names if name != place["speaker"]]
-        # answer_mode: свой ответ на такой карточке — решение о говорящем, а не текст реплики
-        items.append({"id": place["id"], "answer_mode": "speaker",
-                      "question":(f"Подтвердите говорящего ({place['evidence']}). Ответ «да» войдёт в "
-                                   "голосовой профиль как подтверждение человека."),
-                      "options": options})
-    result["word_ids_added"] = added
-    result["pack"] = review_pack.build(jp, items)
-    return result
 
 
 # ---------- настройки, группы, профили ----------

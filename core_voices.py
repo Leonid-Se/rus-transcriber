@@ -290,7 +290,7 @@ def voice_action_lines(snapshot, revoke=False):
                      ", ".join(f"{n} {v['before']} → {v['after']}" for n, v in change.items()))
     if report.get("human_seconds_lost"):
         lines.append("ВНИМАНИЕ: замена обнулит подтверждённое человеком у: " + ", ".join(report["human_seconds_lost"]) +
-                     ". Сначала перенесите старые подтверждения (legacy_speaker_review).")
+                     ".")
     selection = report.get("group_selection") or {}
     if selection.get("method") == "manual_override":
         lines.append(f"Группа выбрана вручную: {snapshot['group']} (в расшифровке привязка отсутствует).")

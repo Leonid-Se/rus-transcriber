@@ -405,7 +405,7 @@ def place_heard(store, man, it):
 
 def recognize_files(paths_):
     """Распознаёт в отдельном процессе (модель не остаётся в памяти сервера)."""
-    cmd = [sys.executable, str(HERE / "py"), "recognize", *map(str, paths_)]
+    cmd = [sys.executable, str(HERE / "review_pack.py"), "recognize", *map(str, paths_)]
     env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env, cwd=str(HERE),
                        creationflags=0x08000000 if os.name == "nt" else 0, timeout=600)

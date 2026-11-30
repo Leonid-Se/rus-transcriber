@@ -134,6 +134,21 @@ class CoreSplitTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr[-800:])
                 self.assertIn("ok", result.stdout)
 
+    def test_review_pack_recognize_starts_the_existing_worker(self):
+        code = """
+import os
+from pathlib import Path
+import review_pack
+
+missing = Path(os.environ["TEMP"]) / "missing.wav"
+assert not missing.exists()
+assert review_pack.recognize_files([missing]) == {str(missing): ""}
+print("ok")
+"""
+        result = self.run_python(code)
+        self.assertEqual(result.returncode, 0, result.stderr[-800:])
+        self.assertIn("ok", result.stdout)
+
     def test_new_module_takes_nothing_from_core_by_copy_and_has_no_free_names(self):
         for module_name in SPLIT:
             path = REPO / f"{module_name}.py"

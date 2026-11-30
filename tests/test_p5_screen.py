@@ -507,7 +507,7 @@ class P5ScreenHTTPTests(unittest.TestCase):
         self.patcher = mock.patch.object(paths, "STATE_DB", self.base / "state.sqlite3")
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
-        recordings.initialize_store(self.base / "state.sqlite3", display_name="Тест")
+        recordings.initialize_store(self.base / "state.sqlite3", display_name="Тест").close()
         self.srv, self.url, _ = workflow_page.make_server(8790)
         self.prefix = urlsplit(self.url).path
         self.host = f"127.0.0.1:{self.srv.server_port}"

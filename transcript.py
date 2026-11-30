@@ -467,9 +467,15 @@ def _listening_fingerprint(words):
     return hashlib.sha256(json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+listening_fingerprint = _listening_fingerprint
+
+
 def _interval_words(data, start, end):
     return [w for seg in data.get("segments") or [] for w in seg.get("words") or []
             if w.get("s", end) < end and w.get("e", w.get("s", end)) > start]
+
+
+words_in_interval = _interval_words
 
 
 def _ensure_ids(data):
@@ -1204,6 +1210,9 @@ def _find_span(data, it):
             found.append((si, idx[0], idx[-1] + 1))
     return next((loc for loc in found if data["segments"][loc[0]].get("speaker") == it.get("speaker")),
                 found[0] if found else None)
+
+
+find_review_span = _find_span
 
 
 def _ctx_text(seg, w1, w2):

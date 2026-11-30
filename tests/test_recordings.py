@@ -13,6 +13,7 @@ import tempfile
 import time
 import conspect
 import core
+import core_apply
 import unittest
 import uuid
 from pathlib import Path
@@ -22,6 +23,7 @@ from urllib.parse import urlsplit
 import documents
 import freeform
 import recordings
+import review_answers
 import review_pack
 import settings
 import storage
@@ -149,7 +151,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
             pack = self.build(jp)
             self.answer(jp, pack)
             before = copy.deepcopy(transcript.load(jp)["segments"])
-            with mock.patch.object(core, "_answer_source_snapshot", return_value=None):
+            with mock.patch.object(core_apply, "_answer_source_snapshot", return_value=None):
                 result = core.apply_answers_files(jp, md)
             self.assertTrue(result["revision_conflicts"])
             self.assertEqual(transcript.load(jp)["segments"], before)
@@ -526,7 +528,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                         card = dict(before["review"][0])
                         card.pop("word_ids", None)
                         man = {"items": [card], "recording_id": before.get("recording_id")}
-                        with mock.patch.object(review_pack, "manifest", return_value=man):
+                        with mock.patch.object(review_answers, "manifest", return_value=man):
                             for text in negatives:
                                 for mode in ("typed", "voice"):
                                     with self.subTest(backend=backend, mode=mode, answer=text):
@@ -1385,7 +1387,7 @@ class BackendSelectionTests(unittest.TestCase):
                             str(uuid.uuid4()), recordings.operation_context(store, "human"), review=review)
                         return report
 
-                    with mock.patch.object(core, "_apply_answers_files_locked", side_effect=concurrent_change):
+                    with mock.patch.object(core_apply, "_apply_answers_files_locked", side_effect=concurrent_change):
                         with self.assertRaises(storage.Conflict):
                             core.apply_answers_files(jp, md)
                     concurrent = store.get_current(rid)

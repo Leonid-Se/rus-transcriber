@@ -16,6 +16,7 @@ import conspect
 import core
 import paths
 import recordings
+import review_answers
 import review_pack
 import storage
 import transcript
@@ -335,7 +336,7 @@ transcript.rename(sys.argv[1], sys.argv[2], {sys.argv[3]: sys.argv[4]})
                 with conspect.write_lock(jp):
                     acquired.set()
 
-            with patch.object(review_pack, "manifest", return_value={"items": []}), \
+            with patch.object(review_answers, "manifest", return_value={"items": []}), \
                     patch("transcript.load", return_value={"segments": [], "review": []}), \
                     patch.object(freeform, "plan", side_effect=plan):
                 first = threading.Thread(target=run_plan)

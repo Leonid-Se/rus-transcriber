@@ -65,7 +65,8 @@
 - **Слой MCP — `server.py`.** Тонкая обёртка: описывает инструменты для клиента и вызывает ядро.
 - **Слой командной строки — `rt.py`.** Те же возможности без всякого клиента (`python rt.py --help`; подсказка
   по команде — `python rt.py <команда> --help`). Вывод — JSON, коды возврата 0 / 1 (ошибка) / 2 (отказ или нет
-  терминала для подтверждения). Команды:
+  терминала для подтверждения); `edit-span` возвращает ещё 3 (правка противоречит решению человека, см.
+  [`docs/guide-usage.md`](docs/guide-usage.md)). Команды:
   - задачи и расшифровки: `transcribe`, `status --wait`, `jobs`, `read`, `cancel`, `settings`, `self-check`;
   - разбор и правки: `review` (список мест), `review-build`, `review-page`, `review-apply`, `edit-span` (обязателен `--by human|claude`), `reopen`;
   - конспект: `conspect-confirm`, `conspect-candidates`, `conspect-select`;

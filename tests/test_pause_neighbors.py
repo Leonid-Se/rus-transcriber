@@ -29,7 +29,6 @@ import recordings  # noqa: E402
 import review_pack  # noqa: E402
 import settings  # noqa: E402
 import transcript  # noqa: E402
-import voices  # noqa: E402
 import workflow  # noqa: E402
 
 BACKENDS = ("sqlite",)      # Л-3.2: файловый режим из тестов убран; цикл по одному режиму оставлен ради малого диффа
@@ -589,26 +588,6 @@ class HeldSpanBoundaryTests(unittest.TestCase):
         self.assertFalse(transcript._span_overlaps(word_span, 0.93, 1.5))
 
 
-class VoiceSuggestionTests(unittest.TestCase):
-    @staticmethod
-    def data(pause_words=()):
-        words = [dict(word("w1", "начало", 0.5, 0.9)), {**word("w2", "Ну", 2.0, 3.0), "by": "human"},
-                 *pause_words]
-        return {"segments": [{"speaker": "Анна", "words": sorted(words, key=lambda w: w["s"])}], "edits": [],
-                "review": [gap(1.0, 2.0, id="r1", status="resolved")]}
-
-    def test_resolved_pause_does_not_offer_the_voice_of_its_neighbor(self):
-        found = voices.legacy_speaker_places(self.data())
-        self.assertEqual([p["id"] for p in found["places"]], [])
-        self.assertEqual(found["skipped"]["no_words"], 1)
-
-    def test_resolved_pause_offers_its_own_human_words(self):
-        own = {**word("w4", "ага", 1.0, 1.9), "by": "human"}
-        found = voices.legacy_speaker_places(self.data((own,)))
-        self.assertEqual([p["id"] for p in found["places"]], ["r1"])
-        self.assertEqual((found["places"][0]["w1"], found["places"][0]["w2"]), (1, 2))
-
-
 # ---------- свободные ответы на паузу: узнавание соседнего слова, отказы, пересечение карточек ----------
 def custom_result(words, review):
     """words — [(word_id, слово, начало, говорящий)]; соседние слова одного говорящего — одна реплика."""
@@ -1079,17 +1058,6 @@ class UncaughtBreakageTests(FreeAnswerCase):
                 rows = self.outcomes(rep)
                 self.assertEqual((rows["r1"]["outcome"], rows["r2"]["outcome"]), ("applied", "applied"))
                 self.assertFalse(rep.get("preflight_conflicts"))
-
-    def test_voice_suggestions_skip_a_pause_with_non_finite_time(self):
-        for bad in (float("nan"), float("inf"), float("-inf")):
-            with self.subTest(bad=bad):
-                data = VoiceSuggestionTests.data()
-                data["review"][0]["t1"] = bad
-                data["review"][0].pop("t", None)
-                found = voices.legacy_speaker_places(data)
-                self.assertEqual(found["places"], [])
-                self.assertEqual(found["skipped"]["no_words"], 1)
-
 
 if __name__ == "__main__":
     unittest.main()

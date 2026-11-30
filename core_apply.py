@@ -30,11 +30,8 @@ def apply_answers_files(jp, md):
     после применения, когда его замки отпущены: `review_pack.upsert_cards` сам берёт операцию документа и
     замок ответов пакета — без вложения.
 
-    Замки применения. Файловый режим: замок ответов пакета (`review_pack._answers_lock`), внутри него
-    `conspect.write_lock` — на всё чтение, применение и запись состояния пакета (PR 17-0). Тот же порядок
-    «ответы, затем запись» у `upsert_cards`: под замком ответов `transcript.load` берёт `write_lock`; обратный
-    порядок дал бы взаимную блокировку. Режим базы: только `write_lock`; потерю ловят ожидаемые ревизии
-    (проигравший получает `storage.Conflict`)."""
+    Применение держит `conspect.write_lock`. При записи сверяются ожидаемые ревизии, чтобы изменения из другой
+    операции сохранились. Проигравшая операция получает `storage.Conflict`."""
     report = _apply_answers_files_once(jp, md)
     return _replace_open_cards(jp, report)
 
@@ -250,7 +247,7 @@ def _apply_answers_files_locked(jp, md, revision_conflicts=None):
     import transcript
     import recordings
     draft = recordings.answer_draft_for(jp)
-    if revision_conflicts is None and draft is not None:
+    if revision_conflicts is None:
         revision_conflicts = draft.get("revision_conflicts")
     revision_conflicts = dict(revision_conflicts or {})
     import freeform
@@ -265,18 +262,17 @@ def _apply_answers_files_locked(jp, md, revision_conflicts=None):
     # поверх прежней; отрицание прежний не трогает
     free = {aid: answer for aid, answer in free.items() if aid not in applied_before or aid in rep["replace"]
             or freeform.negative_answer(answer.get("text"))}
-    if draft is not None:
-        items = {item["id"]: item for item in (P.manifest(jp) or {}).get("items") or []}
-        already_applied = review_answers.applied_map(draft["state"])
-        now = transcript.load(jp)
-        places = {r.get("id"): r for r in now.get("review") or []}
-        for aid, answer in free.items():
-            # К-В3: свой текст, заменяющий применённый ответ, проверяется тоже — до снятия прежнего
-            if (aid in already_applied and aid not in rep["replace"]) or aid in (revision_conflicts or {}):
-                continue
-            if P.free_outside_card(jp, md, items.get(aid), places.get(aid) or {}, now, aid, answer,
-                                   replacing=aid in rep["replace"]):
-                revision_conflicts[aid] = P.FREE_OUTSIDE
+    items = {item["id"]: item for item in (P.manifest(jp) or {}).get("items") or []}
+    already_applied = review_answers.applied_map(draft["state"])
+    now = transcript.load(jp)
+    places = {r.get("id"): r for r in now.get("review") or []}
+    for aid, answer in free.items():
+        # К-В3: свой текст, заменяющий применённый ответ, проверяется тоже — до снятия прежнего
+        if (aid in already_applied and aid not in rep["replace"]) or aid in (revision_conflicts or {}):
+            continue
+        if P.free_outside_card(jp, md, items.get(aid), places.get(aid) or {}, now, aid, answer,
+                               replacing=aid in rep["replace"]):
+            revision_conflicts[aid] = P.FREE_OUTSIDE
     requested_ids = {d.get("id") for d in decisions if d.get("id")} | set(free)
     preflight = P.preflight_answers(jp, md, decisions, free)
     revision_conflicts = revision_conflicts or {}
@@ -372,12 +368,12 @@ def _apply_answers_files_locked(jp, md, revision_conflicts=None):
     # К-В3: новый ответ поверх применённого со снимком заменяет его — прежний снимается по снимку и сразу, до
     # остальных ответов, вносится новый (пара для каждой карточки). Отказ снятия: прежний на месте, новый ждёт.
     # К-В4 (решение владельца 1А, 26.11): новый не внёсся — при хранении в базе черновик карточки возвращается к
-    # состоянию до снятия: прежний ответ на месте, новый сохранён и ждёт. Файловый режим — как прежде, без возврата.
+    # состоянию до снятия: прежний ответ на месте, новый сохранён и ждёт.
     replaced, rolled_back, paired = [], [], set()
     numbers = {it.get("id"): n for n, it in enumerate((P.manifest(jp) or {}).get("items") or [], 1)}
     decision_of = {d.get("id"): d for d in decisions}
     for aid in [aid for aid in rep.get("replace") or [] if aid in decision_of or aid in free]:
-        kept_draft = (copy.deepcopy(draft["data"]), copy.deepcopy(draft["state"])) if draft is not None else None
+        kept_draft = (copy.deepcopy(draft["data"]), copy.deepcopy(draft["state"]))
         result = transcript.undo_answer(jp, md, aid, (state_before.get("undo_snapshots") or {}).get(aid))
         if not result.get("reverted"):
             result["why"] = P.REPLACE_REFUSED.format(n=numbers.get(aid, "?"))
@@ -393,11 +389,9 @@ def _apply_answers_files_locked(jp, md, revision_conflicts=None):
             done = place.get("status") == "human"
         if done:
             replaced.append(aid)
-        elif kept_draft is not None:
+        else:
             draft["data"], draft["state"] = kept_draft
             rolled_back.append(aid)
-        else:
-            replaced.append(aid)
     decisions = [d for d in decisions if d.get("id") not in undo_failed]
     free = {aid: answer for aid, answer in free.items() if aid not in undo_failed}
     rep["replaced"] = replaced
@@ -586,7 +580,7 @@ def _apply_answers_files_locked(jp, md, revision_conflicts=None):
         return out
 
     rep["outcomes"] = [row(aid) for aid in sorted(stored, key=lambda x: (states[x]["card"] or 0, x))]
-    # уточнения — под карточку (только при хранении в базе; в файловом режиме ничего не пишется)
+    # уточнения — под карточку в черновике записи
     P.remember_outcome_details(jp, {aid: (stored[aid].get("ts"), stored[aid].get("source"),
                                           [text for text in fresh[aid] if text != P.OUTCOME_REASONS[outcomes[aid]]])
                                     for aid in stored})

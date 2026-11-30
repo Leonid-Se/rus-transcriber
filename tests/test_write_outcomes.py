@@ -544,8 +544,7 @@ class McpWritingToolsSpeakRussian(unittest.TestCase):
 
     def test_other_writing_tools_answer_storage_refusals_in_words(self):
         import server
-        calls = {"legacy_speaker_review": lambda: server.legacy_speaker_review("job", True),
-                 "build_review_pack": lambda: server.build_review_pack("job"),
+        calls = {"build_review_pack": lambda: server.build_review_pack("job"),
                  "reopen_review": lambda: server.reopen_review("job", "r1"),
                  "edit_span": lambda: server.edit_span("job", 0.0, 1.0, "слово", "", "", "claude")}
         for name, call in calls.items():

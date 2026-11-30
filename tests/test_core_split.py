@@ -1,10 +1,10 @@
 """Разрезка `core.py` на модули: имена, порядок загрузки, свободные имена (перенос 1 — «голоса», перенос 2 — «экран»,
-перенос 3 — «конфликты»).
+перенос 3 — «конфликты», перенос 4 — «применение ответов»).
 
 `core.py` остаётся прослойкой: все прежние имена `core.X` работают, но каждое определено в одном месте — в новом
 модуле (`core_voices.X.__module__ == "core_voices"`, `core.X is core_voices.X`). Всё, что новый модуль берёт из
 `core.py` вне своего раздела, он берёт как `core.X` в момент вызова: так подмены `patch.object(core, "job_json")`
-в тестах продолжают действовать. Каждый следующий перенос добавляет строку в SPLIT.
+в тестах продолжают действовать. Модуль применения ответов не импортирует core. Каждый следующий перенос добавляет строку в SPLIT.
 """
 import ast
 import builtins
@@ -21,6 +21,12 @@ REPO = Path(__file__).resolve().parent.parent
 
 # модуль -> имена, которые `core.py` переотдаёт под прежними названиями
 SPLIT = {
+    "core_apply": (
+        "CoreError", "REFRESH_OUTCOMES", "_answer_item_sources", "_answer_revision_conflicts", "_answer_source_snapshot",
+        "_answers_refreshed", "_answers_synced", "_apply_answers_files_locked", "_apply_answers_files_once",
+        "_card_errors", "_legacy_anchor_conflicts", "_merge_free_reports", "_replace_open_cards", "_require_answers_written",
+        "apply_answers_files", "refresh_unapplicable_cards",
+    ),
     "core_voices": (
         "REFRESH_MEANINGS", "_speaker_voice_summary", "_voice_hash", "_voice_job_map", "_voice_vocab_context",
         "backup_voice_profile", "backup_voice_profiles", "preview_voice_learning", "prepare_voice_action",
@@ -115,6 +121,57 @@ class CoreSplitTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr[-800:])
                     self.assertIn("ok", result.stdout)
 
+    def test_apply_mocks_target_the_module_where_the_names_are_used(self):
+        names = {"_answer_source_snapshot", "_apply_answers_files_locked"}
+        old_paths = {f"core.{name}" for name in names}
+        stale = []
+        for path in sorted((REPO / "tests").glob("test_*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for call in ast.walk(tree):
+                if not isinstance(call, ast.Call) or not call.args:
+                    continue
+                method = call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", "")
+                target = call.args[0]
+                if method == "patch" and isinstance(target, ast.Constant) and target.value in old_paths:
+                    stale.append(f"{path.name}:{call.lineno}")
+                if (method == "object" and isinstance(target, ast.Name) and target.id == "core"
+                        and len(call.args) > 1 and isinstance(call.args[1], ast.Constant)
+                        and call.args[1].value in names):
+                    stale.append(f"{path.name}:{call.lineno}")
+        self.assertEqual(stale, [], "Перенесите подмену из core в core_apply")
+
+    def test_review_answers_import_orders(self):
+        names = (
+            "add_answers", "answer_states", "decisions", "free_answers", "match", "mark_applied",
+            "preflight_answers", "remember_outcome_details",
+        )
+        check = f"assert all(getattr(pack, n) is getattr(answers, n) for n in {names!r}); print('ok')"
+        for imports in ("import review_pack as pack; import review_answers as answers",
+                        "import review_answers as answers; import review_pack as pack"):
+            with self.subTest(imports=imports):
+                result = self.run_python(f"{imports}; {check}")
+                self.assertEqual(result.returncode, 0, result.stderr[-800:])
+                self.assertIn("ok", result.stdout)
+
+    def test_review_pack_recognize_starts_the_existing_worker(self):
+        code = """
+import os
+from pathlib import Path
+import review_pack
+
+temp = Path(os.environ["TEMP"])
+# The worker imports soundfile before opening the missing input. CI can run without audio packages.
+(temp / "soundfile.py").touch()
+os.environ["PYTHONPATH"] = str(temp)
+missing = temp / "missing.wav"
+assert not missing.exists()
+assert review_pack.recognize_files([missing]) == {str(missing): ""}
+print("ok")
+"""
+        result = self.run_python(code)
+        self.assertEqual(result.returncode, 0, result.stderr[-800:])
+        self.assertIn("ok", result.stdout)
+
     def test_new_module_takes_nothing_from_core_by_copy_and_has_no_free_names(self):
         for module_name in SPLIT:
             path = REPO / f"{module_name}.py"
@@ -136,13 +193,14 @@ class CoreSplitTests(unittest.TestCase):
                                   and not hasattr(core, node.attr)})
                 self.assertEqual(missing, [], "у core нет таких имён")
 
-    def test_new_module_defines_no_error_class_of_its_own(self):
-        # ошибки раздела — это core.CoreError: свой класс не ловился бы assertRaises(core.CoreError)
+    def test_new_module_uses_the_shared_core_error(self):
         for module_name in SPLIT:
-            tree = ast.parse((REPO / f"{module_name}.py").read_text(encoding="utf-8"))
+            module = __import__(module_name)
             with self.subTest(module=module_name):
-                classes = [node.name for node in ast.walk(tree) if isinstance(node, ast.ClassDef)]
-                self.assertNotIn("CoreError", classes)
+                if module_name == "core_apply":
+                    self.assertIs(module.CoreError, core.CoreError)
+                else:
+                    self.assertFalse(hasattr(module, "CoreError"))
 
     def test_import_of_core_stays_last_in_the_new_module(self):
         # `import core` наверху файла ломает загрузку, когда первым загружен новый модуль
@@ -151,7 +209,8 @@ class CoreSplitTests(unittest.TestCase):
             with self.subTest(module=module_name):
                 top = [i for i, node in enumerate(tree.body)
                        if isinstance(node, ast.Import) and any(a.name == "core" for a in node.names)]
-                self.assertEqual(top, [len(tree.body) - 1], "import core — последний оператор модуля")
+                expected = [] if module_name == "core_apply" else [len(tree.body) - 1]
+                self.assertEqual(top, expected)
 
 
 if __name__ == "__main__":

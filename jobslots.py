@@ -24,6 +24,9 @@ def _try_lock(f):
         return False
 
 
+try_lock = _try_lock
+
+
 @contextmanager
 def file_lock(path, poll=0.05, timeout=60):
     """Межпроцессная блокировка короткой записи; закрытие файла освобождает lock."""

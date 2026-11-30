@@ -7,7 +7,10 @@
 Silero (по желанию) не используется: голос Windows есть всегда и не требует скачивания модели.
 """
 import ctypes
+import json
 import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -155,3 +158,16 @@ def record(path, seconds=5.0):
 
 def available():
     return os.name == "nt"
+
+
+def recognize_files(paths_):
+    """Распознаёт в отдельном процессе (модель не остаётся в памяти сервера)."""
+    here = Path(__file__).resolve().parent
+    cmd = [sys.executable, str(here / "review_pack.py"), "recognize", *map(str, paths_)]
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env, cwd=str(here),
+                       creationflags=0x08000000 if os.name == "nt" else 0, timeout=600)
+    try:
+        return json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        raise RuntimeError(f"распознавание ответов не удалось: {r.stderr[-500:]}")

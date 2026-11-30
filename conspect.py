@@ -864,7 +864,8 @@ def render(obj, data, update_last=True, _parts=None):
         """Несвязанная «цитата» конспекта без quote_policy (O263-4): link оставил её в тексте как написана —
         печатается без кавычек с пометкой; имя перед ней остаётся как написано."""
         rep["unlinked_unchecked"] = rep.get("unlinked_unchecked", 0) + 1
-        return m.group(0)[:m.start(2) - 1 - m.start()] + f"{m.group(2)} ({UNLINKED_UNCHECKED})"
+        body = m.group(2).replace("«", "").replace("»", "")
+        return m.group(0)[:m.start(2) - 1 - m.start()] + f"{body} ({UNLINKED_UNCHECKED})"
 
     template = _strip_info(obj["template"])
     if not policy:

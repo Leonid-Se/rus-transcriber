@@ -114,6 +114,16 @@ class AgentConspectMarksTests(unittest.TestCase):
         self.assertIn(shown, md)
         self.assertEqual(conspect.rerender(self.jp, "агент")["агент"]["unlinked_unchecked"], 3)
 
+    def test_t284s_1_unlinked_nested_quote_leaves_no_quotation_marks(self):
+        data = data_with([])
+        text = "Итог: Анна: «Он сказал «тета йота каппа» вчера»."
+        report, md = self.save(data, text)
+        expected = f"Итог: Анна: Он сказал тета йота каппа вчера ({UNCHECKED})."
+        self.assertEqual(report["unlinked_unchecked"], 1)
+        self.assertIn(expected, md)
+        self.assertIn(expected, self.screen(data))
+        self.assertEqual(quotes.check(md, data)["summary"]["verbatim"], 0)
+
     def test_o263_4_linked_and_unlinked_together(self):
         report, md = self.save(data_with([]), "Итог: Спикер 1: «тета йота каппа», а «нет такого слова».")
         self.assertIn(f"Спикер 1: «тета йота каппа», а нет такого слова ({UNCHECKED}).", md)

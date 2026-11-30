@@ -121,6 +121,25 @@ class CoreSplitTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr[-800:])
                     self.assertIn("ok", result.stdout)
 
+    def test_apply_mocks_target_the_module_where_the_names_are_used(self):
+        names = {"_answer_source_snapshot", "_apply_answers_files_locked"}
+        old_paths = {f"core.{name}" for name in names}
+        stale = []
+        for path in sorted((REPO / "tests").glob("test_*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for call in ast.walk(tree):
+                if not isinstance(call, ast.Call) or not call.args:
+                    continue
+                method = call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", "")
+                target = call.args[0]
+                if method == "patch" and isinstance(target, ast.Constant) and target.value in old_paths:
+                    stale.append(f"{path.name}:{call.lineno}")
+                if (method == "object" and isinstance(target, ast.Name) and target.id == "core"
+                        and len(call.args) > 1 and isinstance(call.args[1], ast.Constant)
+                        and call.args[1].value in names):
+                    stale.append(f"{path.name}:{call.lineno}")
+        self.assertEqual(stale, [], "Перенесите подмену из core в core_apply")
+
     def test_review_answers_import_orders(self):
         names = (
             "add_answers", "answer_states", "decisions", "free_answers", "match", "mark_applied",

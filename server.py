@@ -606,12 +606,10 @@ async def rename_speakers(job_id: str, names: dict[str, str]) -> str:
         s = _status(job_id)
         if not s or s.get("state") != "done" or "json" not in s:
             return "Расшифровка не найдена или ещё не готова"
-        store, binding = recordings.open_for_document(s["json"])
-        sqlite_mode = store is not None
-        if store is not None:
-            store.close()
+        store, _ = recordings.open_for_document(s["json"])
+        store.close()
 
-        def run(expected=None):
+        def run(expected):
             try:
                 data, unknown = transcript.rename(s["json"], s["markdown"], names,
                                                   expected_versions=expected)
@@ -633,10 +631,6 @@ async def rename_speakers(job_id: str, names: dict[str, str]) -> str:
         lines = [f"{key} → {value}" for key, value in names.items()]
         if sum(len(line) + 1 for line in lines) > 900:
             return "Список имён слишком длинный для подтверждения"
-        if not sqlite_mode:
-            return await _gated("Подписать говорящих", {"job_id": job_id, "names": names},
-                                lambda: ["Подтвердить имена говорящих?"] + lines,
-                                lambda: run(), require_human=True)
         before = transcript.load(s["json"])
         expected = {"source_revision": before["source_revision"], "review_revision": before["review_revision"]}
         recording_id = before["recording_id"]
@@ -1293,16 +1287,14 @@ def review_pack_info(job_id: str, include_manifest: bool = False) -> str:
         return "Пакет разбора не собран: build_review_pack"
     pd = P.pack_dir(jp)
     ans = P.answers_state(jp, {"answers": {}})
-    sqlite_mode = "_expected_versions" in ans
     src = {}
     for a in ans.get("answers", {}).values():
         src[a.get("source")] = src.get(a.get("source"), 0) + 1
     out = {"pack": str(pd), "version": man["version"], "items": len(man["items"]),
            "answered": len(ans.get("answers", {})), "by_source": src,
            "conflicts": len(ans.get("conflicts") or []), "rejected": len(ans.get("rejected") or []),
-           "manifest_storage": "sqlite" if sqlite_mode else "file",
-           "files": ["cards.html"] + ([] if sqlite_mode else ["manifest.json"]) +
-                    [it["clip"] for it in man["items"] if it.get("clip")]}
+           "manifest_storage": "sqlite",
+           "files": ["cards.html"] + [it["clip"] for it in man["items"] if it.get("clip")]}
     if include_manifest:
         out["manifest"] = man
     return json.dumps(out, ensure_ascii=False, indent=1)

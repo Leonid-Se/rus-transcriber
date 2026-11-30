@@ -459,23 +459,7 @@ def render_md(data, text_only=False):
 def save(data, json_path, md_path):
     import conspect
     with conspect.write_lock(json_path):
-        return _save_locked(data, json_path, md_path)
-
-
-def ensure_new_result(json_path, md_path):
-    """Под блокировкой проверить, что оба пути результата свободны."""
-    import conspect
-    with conspect.write_lock(json_path):
-        if Path(json_path).exists() or Path(md_path).exists():
-            raise FileExistsError("результат уже существует; выберите другую метку (tag)")
-
-
-def save_new(data, json_path, md_path):
-    """Создать результат worker, не заменяя существующие файлы."""
-    import conspect
-    with conspect.write_lock(json_path):
-        ensure_new_result(json_path, md_path)
-        return _save_locked(data, json_path, md_path)
+        return _save_locked(data, json_path)
 
 
 def _listening_fingerprint(words):
@@ -540,7 +524,7 @@ def _mark_listened_by_card(data, item):
     return True
 
 
-def _save_locked(data, json_path, md_path):
+def _save_locked(data, json_path):
     # Это не межпроцессная блокировка.
     _ensure_ids(data)
     for item in data.get("review") or []:
@@ -570,64 +554,38 @@ def _save_locked(data, json_path, md_path):
         draft["data"] = copy.deepcopy(data)
         return {"draft": True}
     store, binding = recordings.open_for_document(json_path)
-    if store is not None:
-        try:
-            recording_id = data.get("recording_id")
-            if recording_id != binding["recording_id"]:
-                raise RuntimeError("путь и recording_id не совпадают")
-            expected = {"source_revision": data.get("source_revision"),
-                        "review_revision": data.get("review_revision")}
-            result = recordings.commit_recording_data(
-                store, recording_id, data, expected)
-            data.update(source_revision=result["source_revision"],
-                        review_revision=result["review_revision"],
-                        document_revision=result["document_revision"],
-                        document_sync=result["document_sync"])
-            if result["document_sync"] != "synced":
-                import documents
-                completed = recordings.materialize_recording(store, recording_id)
-                documents.require_written(store, recording_id, result["document_revision"], completed)
-            data["document_sync"] = "synced"
-            return result
-        finally:
-            store.close()
-    data["source_revision"] = data.get("source_revision", 0) + 1
-    import conspect
-    json_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-    md_bytes = render_md(data).encode("utf-8")
-    md_target = Path(md_path)
     try:
-        old_md = md_target.read_bytes()
-    except FileNotFoundError:
-        old_md = None
-    try:
-        conspect._replace_bytes(md_target, md_bytes)
-        conspect._replace_bytes(Path(json_path), json_bytes)
-    except Exception:
-        try:
-            if old_md is None:
-                md_target.unlink(missing_ok=True)
-            else:
-                conspect._replace_bytes(md_target, old_md)
-        except OSError:
-            pass
-        raise
+        recording_id = data.get("recording_id")
+        if recording_id != binding["recording_id"]:
+            raise RuntimeError("путь и recording_id не совпадают")
+        expected = {"source_revision": data.get("source_revision"),
+                    "review_revision": data.get("review_revision")}
+        result = recordings.commit_recording_data(
+            store, recording_id, data, expected)
+        data.update(source_revision=result["source_revision"],
+                    review_revision=result["review_revision"],
+                    document_revision=result["document_revision"],
+                    document_sync=result["document_sync"])
+        if result["document_sync"] != "synced":
+            import documents
+            completed = recordings.materialize_recording(store, recording_id)
+            documents.require_written(store, recording_id, result["document_revision"], completed)
+        data["document_sync"] = "synced"
+        return result
+    finally:
+        store.close()
 
 
 def load(json_path):
-    import conspect
     import recordings
     draft = recordings.answer_draft_for(json_path)
     if draft is not None:
         return copy.deepcopy(draft["data"])
     store, binding = recordings.open_for_document(json_path)
-    if store is not None:
-        try:
-            return recordings.load_recording(store, binding["recording_id"])
-        finally:
-            store.close()
-    with conspect.write_lock(json_path):
-        return json.loads(Path(json_path).read_text(encoding="utf-8"))
+    try:
+        return recordings.load_recording(store, binding["recording_id"])
+    finally:
+        store.close()
 
 
 def _undo_fingerprint(data):

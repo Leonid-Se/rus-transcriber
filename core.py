@@ -1522,12 +1522,6 @@ def refresh_unapplicable_cards(jp, report):
         cards = [{**{k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note")
                      if items[aid].get(k) is not None}, "id": aid} for aid in ids if aid in items]
         rep = review_pack.append_cards(jp, cards, actor="system", only=set(ids))   # T257-1: только эти места
-    except RuntimeError as ex:
-        if str(ex) == review_pack.APPEND_FILES_REFUSAL:
-            return report                                 # файловый режим: как прежде, дособирает агент
-        report["cards_not_replaced"] = (report.get("cards_not_replaced") or []) + \
-            [{"id": aid, "why": str(ex)} for aid in ids]
-        return report
     except _card_errors() as ex:
         report["cards_not_replaced"] = (report.get("cards_not_replaced") or []) + \
             [{"id": aid, "why": str(ex)} for aid in ids]
@@ -1552,64 +1546,52 @@ def _apply_answers_files_once(jp, md):
            (answer.get("confirmation_context") or {}).get("actor_kind") != "human" and
            not review_pack.legacy_decided(state, aid, answer)
            for aid, answer in state.get("answers", {}).items()):
-        if store is not None:
-            store.close()
+        store.close()
         raise CoreError("Ответ неизвестного происхождения нельзя применять как человеческий; "
                         "необходимо явное подтверждение")
-    if store is not None:
-        try:
-            with conspect.write_lock(jp):
-                import transcript
-                initial = recordings.load_recording(store, binding["recording_id"])
-                state = recordings.read_review_pack_state(jp)
-                expected = state["_expected_versions"]
-                context = recordings.operation_context(store, "human")
-                manifest = state.get("manifest") or {}
-                source = _answer_source_snapshot(store, binding["recording_id"], manifest)
-                sources = _answer_item_sources(store, binding["recording_id"], manifest)
-                guard = _answer_revision_conflicts(initial, manifest, state, source, sqlite=True,
-                                                   sources=sources)
-                # S24: у записи из переноса старых файлов ответ на место с неверной привязкой не вносится — оно
-                # уходит человеку. Сверка — по ревизии переноса (она не меняется), поэтому verify_guard ниже
-                # пересверяет только guard.
-                anchors = _legacy_anchor_conflicts(store, binding["recording_id"], initial, manifest, state)
-                with recordings.answer_draft(jp, initial, state, context) as draft:
-                    draft["revision_conflicts"] = {**anchors, **guard}
-                    report = _apply_answers_files_locked(jp, md)
-                    candidate = recordings.merge_answer_draft(draft["data"], draft["state"])
-                if candidate == initial:
-                    return _answers_synced(store, binding["recording_id"], jp, report)
-                def verify_guard(transaction_store):
-                    import storage
-                    head = recordings.recording_head(transaction_store, binding["recording_id"])
-                    if head is None or dict(head) != expected:
-                        raise storage.Conflict("recording changed while applying answers")
-                    current = transaction_store.get_revision(
-                        binding["recording_id"], "transcript", expected["source_revision"])["payload"]
-                    original = _answer_source_snapshot(transaction_store, binding["recording_id"], manifest)
-                    originals = _answer_item_sources(transaction_store, binding["recording_id"], manifest)
-                    if _answer_revision_conflicts(current, manifest, state, original, sqlite=True,
-                                                  sources=originals) != guard:
-                        raise storage.Conflict("answer source changed while applying answers")
+    try:
+        with conspect.write_lock(jp):
+            import transcript
+            initial = recordings.load_recording(store, binding["recording_id"])
+            state = recordings.read_review_pack_state(jp)
+            expected = state["_expected_versions"]
+            context = recordings.operation_context(store, "human")
+            manifest = state.get("manifest") or {}
+            source = _answer_source_snapshot(store, binding["recording_id"], manifest)
+            sources = _answer_item_sources(store, binding["recording_id"], manifest)
+            guard = _answer_revision_conflicts(initial, manifest, state, source, sources=sources)
+            # S24: у записи из переноса старых файлов ответ на место с неверной привязкой не вносится — оно
+            # уходит человеку. Сверка — по ревизии переноса (она не меняется), поэтому verify_guard ниже
+            # пересверяет только guard.
+            anchors = _legacy_anchor_conflicts(store, binding["recording_id"], initial, manifest, state)
+            with recordings.answer_draft(jp, initial, state, context) as draft:
+                draft["revision_conflicts"] = {**anchors, **guard}
+                report = _apply_answers_files_locked(jp, md)
+                candidate = recordings.merge_answer_draft(draft["data"], draft["state"])
+            if candidate == initial:
+                return _answers_synced(store, binding["recording_id"], jp, report)
+            def verify_guard(transaction_store):
+                import storage
+                head = recordings.recording_head(transaction_store, binding["recording_id"])
+                if head is None or dict(head) != expected:
+                    raise storage.Conflict("recording changed while applying answers")
+                current = transaction_store.get_revision(
+                    binding["recording_id"], "transcript", expected["source_revision"])["payload"]
+                original = _answer_source_snapshot(transaction_store, binding["recording_id"], manifest)
+                originals = _answer_item_sources(transaction_store, binding["recording_id"], manifest)
+                if _answer_revision_conflicts(current, manifest, state, original, sources=originals) != guard:
+                    raise storage.Conflict("answer source changed while applying answers")
 
-                result = recordings.commit_recording_data(
-                    store, binding["recording_id"], candidate, expected,
-                    context=context, precommit=verify_guard)
-                if result.get("unchanged"):     # commit ничего не записал: как при candidate == initial
-                    return _answers_synced(store, binding["recording_id"], jp, report)
-                completed = recordings.materialize_recording(store, binding["recording_id"])
-                _require_answers_written(store, binding["recording_id"], result["document_revision"], completed)
-                return _answers_refreshed(store, binding["recording_id"], jp, report)
-        finally:
-            store.close()
-    # файловый режим: состояние пакета пишут и дописывание карточек, и страница — под замком ответов; без него
-    # дописывание, прочитавшее состояние до «Применить», стирало бы отметки применения и снимки отмены (PR 17-0)
-    with review_pack._answers_lock(jp), conspect.write_lock(jp):
-        import transcript
-        manifest = review_pack.manifest(jp) or {}
-        state = review_pack.answers_state(jp, {"answers": {}})
-        guard = _answer_revision_conflicts(transcript.load(jp), manifest, state, None, sqlite=False)
-        return _apply_answers_files_locked(jp, md, guard)
+            result = recordings.commit_recording_data(
+                store, binding["recording_id"], candidate, expected,
+                context=context, precommit=verify_guard)
+            if result.get("unchanged"):     # commit ничего не записал: как при candidate == initial
+                return _answers_synced(store, binding["recording_id"], jp, report)
+            completed = recordings.materialize_recording(store, binding["recording_id"])
+            _require_answers_written(store, binding["recording_id"], result["document_revision"], completed)
+            return _answers_refreshed(store, binding["recording_id"], jp, report)
+    finally:
+        store.close()
 
 
 def _answers_synced(store, recording_id, jp, report):
@@ -1675,10 +1657,10 @@ def _legacy_anchor_conflicts(store, recording_id, data, manifest, state):
     return legacy_anchors.card_conflicts(legacy_anchors.migration_mismatches(store, recording_id), data, items)
 
 
-def _answer_revision_conflicts(current, manifest, state, source, *, sqlite, sources=None):
+def _answer_revision_conflicts(current, manifest, state, source, *, sources=None):
     """Проверка карточек перед «Применить» — review_pack.answer_revision_conflicts (общая с «Предпросмотром»)."""
     import review_pack
-    return review_pack.answer_revision_conflicts(current, manifest, state, source, sqlite=sqlite, sources=sources)
+    return review_pack.answer_revision_conflicts(current, manifest, state, source, sources=sources)
 
 
 def _apply_answers_files_locked(jp, md, revision_conflicts=None):

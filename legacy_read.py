@@ -31,7 +31,7 @@ import transcript as T
 SUFFIX_JSON = ".transcript.json"
 SUFFIX_MD = ".transcript.md"
 # ответ, который «Применить» попробует внести: ждёт, или прошлое «Применить» его не внесло (пробует снова)
-TRIED = RP.REBUILD_GROUPS["waiting"] | RP.REBUILD_GROUPS["unapplicable"]
+TRIED = RP.LEGACY_TRIED_ANSWER_STATES
 LINES_LIMIT = 40
 
 WORDS_IN_PLACE, NOT_APPLIED, CHECK = "words_in_place", "not_applied", "check"
@@ -251,7 +251,7 @@ def _pack(jp, data):
     states = RP.answer_states_of(state, man)
     ctx = {"state": state, "applied": RP._applied_map(state), "refusal": _refusal(state),
            "other_record": bool(man.get("recording_id")) and man.get("recording_id") != data.get("recording_id"),
-           "conflicts": RP.answer_revision_conflicts(data, man, state, None, sqlite=False),
+           "conflicts": RP.legacy_answer_revision_conflicts(data, man, state),
            "places": {r.get("id"): r for r in data.get("review") or []},
            "overlaps": _overlaps(items, {aid for aid, row in states.items() if row["state"] in TRIED}),
            "previews": {it.get("id"): _preview(it, answers[it.get("id")], data) for it in items

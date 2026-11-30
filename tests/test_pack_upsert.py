@@ -232,7 +232,7 @@ class ReplaceTests(Case):
             man = {"source_revision": 1, "items": [{"id": "r1", "rev": 2, "source_revision": own, "word_ids": ["w1"]}]}
             answer = {"id": "r1", "kind": "option", "option": 0, **({"rev": answer_rev} if answer_rev else {})}
             return core._answer_revision_conflicts(payload(current), man, {"answers": {"r1": answer}},
-                                                   payload(source), sqlite=True, sources=sources)
+                                                   payload(source), sources=sources)
         # 1. заменённая карточка новее пакета: без ложного «слова изменились»
         self.assertEqual(conflicts(2, "тэ", "та", {2: payload("тэ")}), {})
         # 2. настоящая правка слов после замены ловится

@@ -1220,6 +1220,15 @@ function limitAnswers(q) {
       box.replaceChildren(node("p", choice === "keep" ? "Хорошо, спрошу при следующем запуске." : "Ответ записан.", "ok"));
     } catch (ex) { box.append(node("p", ex.message, "bad")); }
   };
+  if (q.kind === "other_base" || q.kind === "missing") {   // база сменилась (M-1) или пропала копия (X-3)
+    const go = node("button", q.kind === "missing" ? "Понятно — больше не показывать"
+                                                    : "Это новая база — продолжить резервы");
+    go.onclick = () => answer(q.kind === "missing" ? "forget_missing" : "new_base");
+    const keep = node("button", "Оставить как есть");
+    keep.onclick = () => answer("keep");
+    box.append(go, keep);
+    return box;
+  }
   const raise = node("button", "Поднять предел до (ГБ):");
   raise.onclick = () => answer("raise", {limit_gb: Number(size.value)});
   // предел числа копий (10) не настраивается: при нём поднимать гигабайты незачем (находка l)

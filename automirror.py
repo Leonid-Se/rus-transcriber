@@ -55,6 +55,12 @@ FAILURES = {
     "delete": "не удалось удалить вытесняемую копию на другом диске (файл занят или защищён) — она осталась",
     "changed": "одна из копий на другом диске изменилась после записи (не совпала контрольная сумма): она отложена "
                "в подпапку suspect, старые копии там в этот раз не удалялись. Диск мог её испортить — нужна помощь",
+    "unknown_base": "не удалось проверить, от той ли базы копии на другом диске: в их описи этого нет (а файлы баз "
+                    "там программа не открывает) или в папке резервов нет проверенной копии, с которой сверить. "
+                    "Копирование туда остановлено, ничего не перенесено и не удалено; если копия в папке резервов "
+                    "появится, проверка повторится, иначе — попросите помощи",
+    "set_aside": "изменившуюся копию на другом диске не удалось отложить: папка suspect там — не обычная папка "
+                 "(ссылка) или файл изменился прямо перед переносом. Ничего не перенесено и не удалено; нужна помощь",
     "error": "неожиданный сбой копирования на другой диск",
 }
 WARNINGS = {
@@ -167,6 +173,62 @@ def _owner(folder, manifest):
     return manifest["mirror_owner"]
 
 
+def _base_of(folder, manifest, entry):
+    """store_id базы копии на другом диске, не открывая там SQLite (вопрос 8): из её сводки, иначе — по той же
+    копии (SHA-256) в auto, где файл читать можно. Не нашлось — None: неизвестно (G-7)."""
+    known = autobackup._store_id(entry)
+    if known or entry is None:
+        return known
+    for own in manifest["copies"]:
+        if own["sha256"] == entry["sha256"] and not own.get("pending"):
+            return autobackup.copy_store_id(folder, manifest, own)
+    return next((autobackup._store_id(own) for own in manifest.get("previous") or []
+                 if own.get("sha256") == entry["sha256"]), None)
+
+
+def _unconfirmed(theirs):
+    """Для экрана: копии прежней базы на другом диске, перенос которых не подтвердился (без путей), или None."""
+    return [{"workday": item.get("workday"), "unconfirmed": True}
+            for item in theirs.get("previous") or () if item.get("unconfirmed")] or None
+
+
+def _unconfirmed_asides(theirs):
+    """T294-13: прежние копии на другом диске, не подтвердившиеся после прерванной замены (без путей), или None."""
+    return [{"workday": item.get("workday")} for item in theirs.get("unconfirmed_asides") or ()] or None
+
+
+def _pending_view(theirs):
+    """Для экрана: что на другом диске ждёт человека по описи — неподтверждённые переносы, пропавшие прежние копии
+    (пауза удалений), ждущие сохраняемые копии (T294-18). None у ключа — строки нет."""
+    return {"previous": _unconfirmed(theirs), "asides": _unconfirmed_asides(theirs),
+            "kept": autobackup.kept_asides(theirs) or None}
+
+
+def _foreign(theirs, owner):
+    """Опись подпапки другого диска — не этой папки auto (чужой владелец или копии без владельца)."""
+    return theirs.get("owner") not in (None, owner) or (theirs.get("owner") is None and bool(theirs["copies"]))
+
+
+def _shown_on_failure(mirror, theirs, owner):
+    """T294-22: для экрана после сбоя шага — объединение описи в памяти (записанное в этом проходе могло не дойти до
+    диска) и записанной на диске (снятое в памяти могло не записаться), если её удалось перечитать и владелец сверен
+    заново; не удалось — только память. Строка о пропаже или паузе, которая есть в записанной описи, не пропадает."""
+    views = [_pending_view(theirs)]
+    try:
+        written = mirror.load_manifest()
+        if not _foreign(written, owner):          # T294-21: чужую подложенную опись не показывать
+            views.append(_pending_view(written))
+    except Exception:                             # T294-20: диск отключился, опись испорчена — шаг всё равно не бросает
+        pass
+    shown = {}
+    for key in views[0]:
+        items = []
+        for view in views:
+            items.extend(item for item in view[key] or () if item not in items)
+        shown[key] = items or None
+    return shown
+
+
 def _save(folder, update):
     status = folder.load_status()
     mirror = status.get("mirror") if isinstance(status.get("mirror"), dict) else {}
@@ -200,23 +262,44 @@ def run(folder, config, now=None, tz=None):
         return {"mirror": "failed", "kind": failure.kind}
     mirror = MirrorFolder(root)
     staged = None
+    theirs, owned = None, False                   # T294-19: опись сверена по владельцу — её можно показывать
     try:
         manifest = folder.load_manifest()
         source = autobackup._newest(manifest)
         mirror.prepare()
         theirs = mirror.load_manifest()
         owner = _owner(folder, manifest)
-        if theirs.get("owner") not in (None, owner) or (theirs.get("owner") is None and theirs["copies"]):
+        if _foreign(theirs, owner):
             raise Failure("foreign")
         theirs["owner"] = owner
+        owned = True
         changed = False
+        if (folder.load_status().get("mirror") or {}).get("forget_missing") and theirs.pop("missing", None):
+            mirror.save_manifest(theirs)          # G-3: «Понятно» о пропавших копиях, данное при отключённом диске
         try:
-            autobackup.recover(mirror, theirs)
+            autobackup.recover(mirror, theirs, now)
         except autobackup.Failure as failure:     # T269c-1, T269c-4: опись доведена, порча — человеку
             if failure.kind != "changed":
                 raise
             changed = True
         newest = autobackup._newest(theirs)
+        # T294-2: store_id исходной автокопии — из сводки, у старой копии — из её файла в auto (сверенного по SHA-256)
+        bases = _base_of(folder, manifest, newest), autobackup.copy_store_id(folder, manifest, source)
+        if newest is not None and not all(bases):  # T294-11: и когда исходной автокопии нет — сверять не с чем
+            raise Failure("unknown_base")         # G-7, T294-2: неизвестно, чья копия — не заменять и не ротировать
+        if all(bases) and bases[0] != bases[1]:   # M-1: там копии прежней базы — из ротации, как в auto по ответу
+            autobackup.retire_copies(mirror, theirs)
+            newest = None
+        autobackup.confirm_asides(mirror, theirs, bases[1],      # T294-14: возвращённая — по своей базе
+                                  base_of=lambda item: _base_of(folder, manifest, item))
+        if autobackup.set_aside_resized(mirror, theirs):   # T294-8: копия другого размера — после сверки баз
+            changed = True
+            newest = autobackup._newest(theirs)
+        # T294-1: прежние .replaced-* и вторые имена — только после сверки базы; store_id .replaced-* без поля — по той
+        # же копии в auto (файлы баз на другом диске не открываются); нашлась порча — в этот проход не удаляются
+        if not changed:
+            autobackup.finish_deletions(mirror, theirs, bases[1],
+                                        base_of=lambda entry: _base_of(folder, manifest, entry))
         place = hashlib.sha256(_real(root).encode("utf-8")).hexdigest()[:16]     # без пути (T269c-3)
         verified = (folder.load_status().get("mirror") or {}).get("verified")
         if newest is not None and verified != {"workday": today, "place": place}:   # T269b-2: байты, не опись
@@ -249,7 +332,8 @@ def run(folder, config, now=None, tz=None):
             # последняя чистая копия заменой не вытесняется (T266b-1): решает _replace по damaged_copies
             if newest is not None and newest["workday"] == entry["workday"] and "order_at" not in entry and \
                     autobackup.NAME_RE.match(newest["name"]):
-                autobackup._replace(mirror, theirs, newest, staged, entry)
+                autobackup._replace(mirror, theirs, newest, staged, entry,
+                                    base_of=lambda item: _base_of(folder, manifest, item))
                 outcome = "replaced"
             else:
                 autobackup._publish(mirror, theirs, staged, entry)
@@ -260,7 +344,9 @@ def run(folder, config, now=None, tz=None):
         failure = {"kind": "changed", "at": at} if changed else None
         _save(folder, {"last_success": {"at": at, "workday": today}, "last_failure": failure,
                        "unavailable_since": None, "warnings": warnings or None, "verified_workday": None,
-                       "verified": {"workday": today, "place": place},
+                       "verified": {"workday": today, "place": place}, "forget_missing": None,
+                       "missing": [{"workday": item.get("workday")} for item in theirs.get("missing") or ()] or None,
+                       **_pending_view(theirs),
                        "question": autobackup._question_view(question, theirs, config)})
         if changed:                               # копия заново на месте, но человеку — что прежняя изменилась
             return {"mirror": "failed", "kind": "changed", "copied": outcome}
@@ -273,8 +359,11 @@ def run(folder, config, now=None, tz=None):
         kind = "error"
     if staged is not None:
         storage._remove_unpublished(staged)       # свой незаконченный файл этого шага
+    # T294-10, T294-19…22: шаг сорвался после записи в опись (перенос не подтвердился, пропала копия, пауза удалений) —
+    # видно и это; опись — сверенная по владельцу в этом проходе вместе с записанной на диске
+    shown = _shown_on_failure(mirror, theirs, owner) if owned else {}
     try:
-        _save(folder, {"last_failure": {"kind": kind, "at": at}, "unavailable_since": None})
+        _save(folder, {"last_failure": {"kind": kind, "at": at}, "unavailable_since": None, **shown})
     except (OSError, storage.StorageError):
         pass
     return {"mirror": "failed", "kind": kind}
@@ -303,6 +392,13 @@ def view(status, now=None, tz=None):
     if failure:
         lines.append("Копия резерва на другом диске: " + FAILURES.get(failure.get("kind"), FAILURES["error"]) +
                      f" (с {str(failure.get('at', ''))[:16].replace('T', ' ')} UTC).")
+    where = "Копия резерва на другом диске"
+    lines.extend(line for line in (autobackup.missing_line(mirror, where),
+                                   autobackup.unconfirmed_line(mirror, where),
+                                   autobackup.unconfirmed_aside_line({"unconfirmed_asides": mirror.get("asides")},
+                                                                     where),
+                                   autobackup.kept_asides_line([str(day) for day in mirror.get("kept") or ()],
+                                                               where)) if line)
     since = mirror.get("unavailable_since")
     if since:
         today = autobackup.workday(autobackup._now(now), tz)

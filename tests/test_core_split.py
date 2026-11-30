@@ -140,7 +140,11 @@ import os
 from pathlib import Path
 import review_pack
 
-missing = Path(os.environ["TEMP"]) / "missing.wav"
+temp = Path(os.environ["TEMP"])
+# The worker imports soundfile before opening the missing input. CI can run without audio packages.
+(temp / "soundfile.py").touch()
+os.environ["PYTHONPATH"] = str(temp)
+missing = temp / "missing.wav"
 assert not missing.exists()
 assert review_pack.recognize_files([missing]) == {str(missing): ""}
 print("ok")

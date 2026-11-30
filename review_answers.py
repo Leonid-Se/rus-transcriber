@@ -2,16 +2,12 @@
 import copy
 import hashlib
 import json
-import os
 import re
-import subprocess
-import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-
-HERE = Path(__file__).resolve().parent
+from voice_io import recognize_files
 
 
 MAX_INTERACTION_EVENTS = 2000
@@ -401,18 +397,6 @@ def place_heard(store, man, it):
     t1, t2 = float(it["t1"]), float(it["t2"])
     return any(s <= t1 + HEARD_TOLERANCE and e >= t2 - HEARD_TOLERANCE
                for s, e in _merge_spans(spans, HEARD_TOLERANCE))
-
-
-def recognize_files(paths_):
-    """Распознаёт в отдельном процессе (модель не остаётся в памяти сервера)."""
-    cmd = [sys.executable, str(HERE / "review_pack.py"), "recognize", *map(str, paths_)]
-    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=env, cwd=str(HERE),
-                       creationflags=0x08000000 if os.name == "nt" else 0, timeout=600)
-    try:
-        return json.loads(r.stdout.strip().splitlines()[-1])
-    except Exception:
-        raise RuntimeError(f"распознавание ответов не удалось: {r.stderr[-500:]}")
 
 
 # ---------- сопоставление голосового/текстового ответа с вариантами ----------

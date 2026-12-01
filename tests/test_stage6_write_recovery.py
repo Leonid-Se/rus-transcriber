@@ -1,7 +1,12 @@
-"""Синтетические проверки журнала записи конспекта.
+"""Синтетические проверки записи конспекта: журнал выгрузки пары из SQLite, сборка и подтверждение после смены
+источника, гонки переименования и создания конспекта (всё на записи в базе).
 
-Сценарии прямой файловой записи пропускаются после перехода на SQLite. Сборка и подтверждение после смены
-источника, гонки переименования и создания конспекта проверяются на записи в базе."""
+Конспект — ревизия в базе; пара `.conspect.json`/`.conspect.md` рядом со стенограммой — её выгрузка
+(`recordings.materialize_conspects` → `conspect._write_files_raw`). Выгрузка идёт через журнал
+`.conspect.pending`, а `conspect.recover_pending` под блокировкой откатывает прерванную пару, если файлы не
+правили извне. Прерывание и восстановление этого пути проверяет класс `ConspectExportRecovery`. Отличие от
+прежней прямой записи: откат пары не теряет новую ревизию — она остаётся в очереди выгрузки (`conspect_outbox`)
+и следующая выгрузка её дописывает."""
 import os
 import subprocess
 import sys
@@ -22,10 +27,6 @@ import storage
 import transcript
 import db_record as DB  # У-2б: стенограмма — запись в базе
 
-# _write_files_raw и recover_pending ещё нужны при выгрузке из SQLite.
-FILE_JOURNAL = ("Прямой файловой записи конспекта больше нет. Удалить эти сценарии после переноса проверки "
-                "прерывания и восстановления на выгрузку из SQLite")
-
 
 def shared_store(test, directory):
     """База теста, которую видят и дочерние процессы: папка данных `directory/data` (её `state.sqlite3`)
@@ -40,106 +41,6 @@ def shared_store(test, directory):
 
 
 class ConspectRecovery(unittest.TestCase):
-    @unittest.skip(FILE_JOURNAL)
-    def test_interrupted_replacements_can_be_rolled_back(self):
-        for fail_at in (1, 2, 3):
-            with self.subTest(fail_at=fail_at), tempfile.TemporaryDirectory() as directory:
-                jp = Path(directory) / "demo.transcript.json"
-                cj, cm = conspect.path_for(jp, "demo")
-                cj.write_bytes(b"old-json")
-                cm.write_bytes(b"old-markdown")
-                real_replace = conspect.os.replace
-                calls = 0
-
-                def fail_once(src, dst):
-                    nonlocal calls
-                    calls += 1
-                    if calls == fail_at:
-                        raise OSError("synthetic failure")
-                    return real_replace(src, dst)
-
-                with conspect.write_lock(jp), patch.object(conspect.os, "replace", side_effect=fail_once):
-                    with self.assertRaises(OSError):
-                        conspect.write_files(jp, [(cj, b"new-json"), (cm, b"new-markdown")])
-                with conspect.write_lock(jp):
-                    conspect.recover_pending(jp)
-                self.assertEqual(cj.read_bytes(), b"old-json")
-                self.assertEqual(cm.read_bytes(), b"old-markdown")
-
-    @unittest.skip(FILE_JOURNAL)
-    def test_creation_interrupted_after_first_file_is_rolled_back(self):
-        with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            cj, cm = conspect.path_for(jp, "demo")
-            original = conspect._replace_bytes
-
-            def fail_markdown(path, value):
-                if path == cm:
-                    raise OSError("synthetic failure")
-                return original(path, value)
-
-            with conspect.write_lock(jp), patch.object(conspect, "_replace_bytes", side_effect=fail_markdown):
-                with self.assertRaises(OSError):
-                    conspect.write_files(jp, [(cj, b"json"), (cm, b"markdown")], create=True)
-            with conspect.write_lock(jp):
-                self.assertTrue(conspect.recover_pending(jp))
-            self.assertFalse(cj.exists())
-            self.assertFalse(cm.exists())
-
-    @unittest.skip(FILE_JOURNAL)
-    def test_abrupt_process_exit_leaves_recoverable_journal(self):
-        with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            cj, cm = conspect.path_for(jp, "demo")
-            cj.write_bytes(b"old-json")
-            cm.write_bytes(b"old-markdown")
-            script = """
-import os, sys
-from pathlib import Path
-import conspect
-jp, cj, cm = map(Path, sys.argv[1:])
-original = conspect._replace_bytes
-def interrupt(path, value):
-    if path == cm:
-        os._exit(23)
-    original(path, value)
-conspect._replace_bytes = interrupt
-with conspect.write_lock(jp):
-    conspect.write_files(jp, [(cj, b'new-json'), (cm, b'new-markdown')])
-"""
-            result = subprocess.run([sys.executable, "-B", "-c", script, str(jp), str(cj), str(cm)],
-                                    capture_output=True, timeout=10)
-            self.assertEqual(result.returncode, 23, result.stderr)
-            self.assertTrue(conspect._journal_path(jp).exists())
-            with conspect.write_lock(jp):
-                self.assertTrue(conspect.recover_pending(jp))
-            self.assertEqual(cj.read_bytes(), b"old-json")
-            self.assertEqual(cm.read_bytes(), b"old-markdown")
-
-    @unittest.skip(FILE_JOURNAL)
-    def test_external_change_blocks_recovery_without_modifying_files(self):
-        with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            cj, cm = conspect.path_for(jp, "demo")
-            cj.write_bytes(b"old-json")
-            cm.write_bytes(b"old-markdown")
-            original = conspect._replace_bytes
-
-            def fail_markdown(path, value):
-                if path == cm:
-                    raise OSError("synthetic failure")
-                return original(path, value)
-
-            with conspect.write_lock(jp), patch.object(conspect, "_replace_bytes", side_effect=fail_markdown):
-                with self.assertRaises(OSError):
-                    conspect.write_files(jp, [(cj, b"new-json"), (cm, b"new-markdown")])
-            cj.write_bytes(b"external-edit")
-            with conspect.write_lock(jp), self.assertRaises(ValueError):
-                conspect.recover_pending(jp)
-            self.assertEqual(cj.read_bytes(), b"external-edit")
-            self.assertEqual(cm.read_bytes(), b"old-markdown")
-            self.assertTrue(conspect._journal_path(jp).exists())
-
     def test_corrupt_journal_blocks_new_write_without_touching_pair(self):
         with tempfile.TemporaryDirectory() as directory:
             jp = Path(directory) / "demo.transcript.json"
@@ -153,56 +54,6 @@ with conspect.write_lock(jp):
             self.assertEqual(cj.read_bytes(), b"old-json")
             self.assertEqual(cm.read_bytes(), b"old-markdown")
             self.assertEqual(journal.read_bytes(), b"not json")
-
-    @unittest.skip(FILE_JOURNAL)
-    def test_interrupted_recovery_is_idempotent(self):
-        with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            cj, cm = conspect.path_for(jp, "demo")
-            cj.write_bytes(b"old-json")
-            cm.write_bytes(b"old-markdown")
-            original = conspect._replace_bytes
-
-            def fail_markdown(path, value):
-                if path == cm:
-                    raise OSError("synthetic failure")
-                return original(path, value)
-
-            with conspect.write_lock(jp), patch.object(conspect, "_replace_bytes", side_effect=fail_markdown):
-                with self.assertRaises(OSError):
-                    conspect.write_files(jp, [(cj, b"new-json"), (cm, b"new-markdown")])
-                with self.assertRaises(OSError):
-                    conspect.recover_pending(jp)
-            self.assertTrue(conspect._journal_path(jp).exists())
-            with conspect.write_lock(jp):
-                self.assertTrue(conspect.recover_pending(jp))
-            self.assertEqual(cj.read_bytes(), b"old-json")
-            self.assertEqual(cm.read_bytes(), b"old-markdown")
-
-    @unittest.skip(FILE_JOURNAL)
-    def test_next_public_write_recovers_before_creating(self):
-        with tempfile.TemporaryDirectory() as directory:
-            jp = Path(directory) / "demo.transcript.json"
-            jp.write_text(json.dumps({"recording_id": "demo", "source_revision": 1,
-                                      "segments": [], "review": []}), encoding="utf-8")
-            cj, cm = conspect.path_for(jp, "demo")
-            original = conspect._replace_bytes
-
-            def fail_markdown(path, value):
-                if path == cm:
-                    raise OSError("synthetic failure")
-                return original(path, value)
-
-            with patch.object(conspect, "_replace_bytes", side_effect=fail_markdown):
-                with self.assertRaises(OSError):
-                    conspect.save_linked(jp, "demo", "Первый текст")
-            self.assertTrue(conspect._journal_path(jp).exists())
-            result = conspect.save_linked(jp, "demo", "Второй текст")
-            written = Path(result["conspect_md"]).read_text(encoding="utf-8")
-            self.assertTrue(written.endswith("\n\nВторой текст"))
-            self.assertNotIn("Первый текст", written)
-            self.assertFalse(conspect._journal_path(jp).exists())
-            self.assertEqual(json.loads(cj.read_text(encoding="utf-8"))["assembly_revision"], 1)
 
     def test_render_reports_three_distinct_states(self):
         data = {"recording_id": "synthetic", "source_revision": 4, "segments": []}
@@ -356,3 +207,238 @@ transcript.rename(sys.argv[1], sys.argv[2], {sys.argv[3]: sys.argv[4]})
             self.assertFalse(second.is_alive())
             self.assertFalse(errors)
             self.assertTrue(acquired.is_set())
+
+
+CONSPECT_FILES = (".conspect.pending", ".conspect.json", ".conspect.md")
+
+
+class ConspectExportRecovery(unittest.TestCase):
+    """Прерывание выгрузки пары конспекта из SQLite и восстановление по журналу `.conspect.pending`.
+
+    Ревизия конспекта уже в базе; выгрузка пары (`conspect._write_files_raw`) пишет журнал, затем `.json`, затем `.md`.
+    Три замены файлов `conspect*` в выгрузке — 1: журнал, 2: `.json`, 3: `.md`."""
+
+    NAME = "demo"
+
+    def start(self, directory):
+        """Запись с готовой выгруженной ревизией 1 и новой ревизией источника, из которой выгрузка соберёт ревизию 2.
+        -> (окружение дочерних процессов, jp, cj, cm, старые байты (json, md))."""
+        env = shared_store(self, directory)
+        jp, _, _ = DB.new_record(self, {"segments": [], "review": []}, directory, "demo")
+        conspect.save_linked(jp, self.NAME, "Конспект")
+        cj, cm = conspect.path_for(jp, self.NAME)
+        old = (cj.read_bytes(), cm.read_bytes())
+        DB.put(jp, {"segments": [], "review": [], "speakers": ["Анна"]})
+        return env, jp, cj, cm, old
+
+    def fail_replace(self, when):
+        """Сбой os.replace на замене файла `conspect*`: when(имя файла, номер замены с 1) -> нужно ли сбоить."""
+        real = os.replace
+        calls = [0]
+
+        def replace(src, dst):
+            name = Path(dst).name
+            if name.endswith(CONSPECT_FILES):
+                calls[0] += 1
+                if when(name, calls[0]):
+                    raise OSError("synthetic failure")
+            return real(src, dst)
+
+        return patch.object(os, "replace", side_effect=replace)
+
+    def outbox(self, jp):
+        store, _ = recordings.open_for_document(jp)
+        try:
+            return [(row["revision"], row["state"]) for row in store.db.execute(
+                "SELECT revision, state FROM conspect_outbox ORDER BY revision")]
+        finally:
+            store.close()
+
+    def materialize(self, jp):
+        store, binding = recordings.open_for_document(jp)
+        try:
+            return recordings.materialize_conspects(store, binding["recording_id"])
+        finally:
+            store.close()
+
+    def saved(self, jp):
+        return recordings.conspect_for_document(jp, self.NAME)
+
+    def recover(self, jp):
+        with conspect.write_lock(jp):
+            return conspect.recover_pending(jp)
+
+    def assert_exported(self, jp, cj, cm, revision):
+        """Пара на диске — точная выгрузка текущей ревизии базы, очередь пуста, журнала нет."""
+        saved = self.saved(jp)
+        self.assertEqual(saved["revision"], revision)
+        self.assertEqual((cj.read_bytes(), cm.read_bytes()), (saved["json"], saved["md"]))
+        self.assertEqual({state for _, state in self.outbox(jp)}, {"synced"})
+        self.assertFalse(conspect._journal_path(jp).exists())
+
+    def test_interrupted_export_is_rolled_back_to_previous_pair(self):
+        """Было: откат пары при сбое на 1-й, 2-й, 3-й замене. Теперь после отката новая ревизия остаётся в очереди."""
+        for fail_at in (1, 2, 3):
+            with self.subTest(fail_at=fail_at), tempfile.TemporaryDirectory() as directory:
+                _, jp, cj, cm, old = self.start(directory)
+                with self.fail_replace(lambda name, n: n == fail_at), self.assertRaises(OSError):
+                    conspect.rerender(jp, self.NAME)
+                new = self.saved(jp)
+                self.assertEqual(new["revision"], 2)
+                self.assertNotEqual((new["json"], new["md"]), old)
+                self.assertEqual(self.outbox(jp), [(1, "synced"), (2, "pending")])
+                self.assertEqual(conspect._journal_path(jp).exists(), fail_at != 1)   # 1-я замена — сам журнал
+                self.assertEqual(cj.read_bytes(), new["json"] if fail_at == 3 else old[0])   # прерывание достигнуто
+                self.assertEqual(cm.read_bytes(), old[1])
+                self.assertEqual(self.recover(jp), fail_at != 1)
+                self.assertEqual((cj.read_bytes(), cm.read_bytes()), old)
+                self.assertFalse(conspect._journal_path(jp).exists())
+                self.assertEqual(self.outbox(jp), [(1, "synced"), (2, "pending")])   # ревизия не потеряна
+                self.assertEqual(self.materialize(jp), [(new["conspect_id"], 2)])
+                self.assert_exported(jp, cj, cm, 2)
+
+    def test_creation_interrupted_after_first_file_is_rolled_back(self):
+        """Было: прерванное первое создание пары откатывается, файлов нет. Теперь ревизия 1 остаётся в очереди."""
+        for fail_at in (2, 3):
+            with self.subTest(fail_at=fail_at), tempfile.TemporaryDirectory() as directory:
+                shared_store(self, directory)
+                jp, _, _ = DB.new_record(self, {"segments": [], "review": []}, directory, "demo")
+                cj, cm = conspect.path_for(jp, self.NAME)
+                with self.fail_replace(lambda name, n: n == fail_at), self.assertRaises(OSError):
+                    conspect.save_linked(jp, self.NAME, "Первый текст")
+                self.assertTrue(conspect._journal_path(jp).exists())
+                self.assertEqual((cj.exists(), cm.exists()), (fail_at == 3, False))   # прерывание достигнуто
+                self.assertTrue(self.recover(jp))
+                self.assertFalse(cj.exists())
+                self.assertFalse(cm.exists())
+                self.assertFalse(conspect._journal_path(jp).exists())
+                self.assertEqual(list(Path(directory).rglob("*.tmp")), [])
+                saved = self.saved(jp)
+                self.assertEqual((saved["revision"], saved["payload"]["template"]), (1, "Первый текст"))
+                self.assertEqual(self.outbox(jp), [(1, "pending")])
+                self.assertEqual(self.materialize(jp), [(saved["conspect_id"], 1)])
+                self.assert_exported(jp, cj, cm, 1)
+
+    def test_abrupt_process_exit_during_export_leaves_recoverable_journal(self):
+        """Было: os._exit посреди записи `.md` оставляет журнал, восстановление возвращает пару. Теперь — в выгрузке."""
+        with tempfile.TemporaryDirectory() as directory:
+            env, jp, cj, cm, old = self.start(directory)
+            script = """
+import os, sys
+import conspect
+original = conspect._replace_bytes
+def interrupt(path, value):
+    if str(path).endswith(".conspect.md"):
+        os._exit(23)
+    original(path, value)
+conspect._replace_bytes = interrupt
+conspect.rerender(sys.argv[1], "demo")
+"""
+            result = subprocess.run([sys.executable, "-B", "-c", script, str(jp)], capture_output=True,
+                                    timeout=60, env=env, cwd=Path(__file__).resolve().parent.parent)
+            self.assertEqual(result.returncode, 23, result.stderr)
+            new = self.saved(jp)
+            self.assertEqual(new["revision"], 2)       # ревизия записана в базу до выгрузки
+            self.assertTrue(conspect._journal_path(jp).exists())
+            self.assertEqual((cj.read_bytes(), cm.read_bytes()), (new["json"], old[1]))   # пара наполовину новая
+            self.assertTrue(self.recover(jp))
+            self.assertEqual((cj.read_bytes(), cm.read_bytes()), old)
+            self.assertFalse(conspect._journal_path(jp).exists())
+            self.assertEqual(self.outbox(jp), [(1, "synced"), (2, "pending")])
+            self.assertEqual(self.materialize(jp), [(new["conspect_id"], 2)])
+            self.assert_exported(jp, cj, cm, 2)
+
+    def test_external_change_blocks_recovery_without_modifying_files(self):
+        """Было: правка файла пары между сбоем и восстановлением — отказ, файлы и журнал не тронуты. Теперь — и для
+        следующих выгрузок: они не дописывают новую ревизию поверх чужой правки."""
+        for edited in ("json", "md"):
+            with self.subTest(edited=edited), tempfile.TemporaryDirectory() as directory:
+                _, jp, cj, cm, old = self.start(directory)
+                with self.fail_replace(lambda name, n: n == 3), self.assertRaises(OSError):
+                    conspect.rerender(jp, self.NAME)
+                path = {"json": cj, "md": cm}[edited]
+                path.write_bytes(b"external-edit")
+                snapshot = (cj.read_bytes(), cm.read_bytes())
+                journal = conspect._journal_path(jp)
+                journal_bytes = journal.read_bytes()
+                for attempt in (self.recover, self.materialize, lambda path: conspect.rerender(path, self.NAME)):
+                    with self.assertRaisesRegex(ValueError, "изменились после сбоя"):
+                        attempt(jp)
+                    self.assertEqual((cj.read_bytes(), cm.read_bytes()), snapshot)
+                    self.assertEqual(journal.read_bytes(), journal_bytes)
+                self.assertEqual(path.read_bytes(), b"external-edit")
+                self.assertEqual(self.outbox(jp)[0], (1, "synced"))
+                self.assertEqual(self.outbox(jp)[-1], (self.saved(jp)["revision"], "pending"))
+
+    def test_interrupted_recovery_is_idempotent(self):
+        """Было: сбой самого отката оставляет журнал, повторный откат возвращает пару. Теперь выгрузка дописывается."""
+        with tempfile.TemporaryDirectory() as directory:
+            _, jp, cj, cm, old = self.start(directory)
+            with self.fail_replace(lambda name, n: n == 3), self.assertRaises(OSError):
+                conspect.rerender(jp, self.NAME)
+            with self.fail_replace(lambda name, n: name.endswith(".conspect.md")), self.assertRaises(OSError):
+                self.recover(jp)
+            self.assertTrue(conspect._journal_path(jp).exists())
+            self.assertEqual((cj.read_bytes(), cm.read_bytes()), old)   # .json уже возвращён, .md не менялся
+            with self.fail_replace(lambda name, n: name.endswith(".conspect.md")), self.assertRaises(OSError):
+                self.materialize(jp)                # выгрузка начинается с отката: сбой отката не пишет новое
+            self.assertEqual((cj.read_bytes(), cm.read_bytes()), old)
+            self.assertTrue(self.recover(jp))
+            self.assertEqual((cj.read_bytes(), cm.read_bytes()), old)
+            self.assertFalse(conspect._journal_path(jp).exists())
+            self.assertFalse(self.recover(jp))          # повторять нечего
+            self.assertEqual(self.materialize(jp), [(self.saved(jp)["conspect_id"], 2)])
+            self.assert_exported(jp, cj, cm, 2)
+
+    def test_next_export_recovers_before_writing(self):
+        """Было: следующая публичная запись сперва откатывает прерванную. Теперь — следующая пересборка конспекта."""
+        with tempfile.TemporaryDirectory() as directory:
+            _, jp, cj, cm, old = self.start(directory)
+            with self.fail_replace(lambda name, n: n == 3), self.assertRaises(OSError):
+                conspect.rerender(jp, self.NAME)
+            self.assertTrue(conspect._journal_path(jp).exists())
+            events = []
+            real_recover, real_write = conspect.recover_pending, conspect._write_files_raw
+
+            def recover(path):
+                events.append(("recover", (cj.read_bytes(), cm.read_bytes()) == old))
+                result = real_recover(path)
+                events.append(("recovered", result))
+                return result
+
+            def write(*args, **kwargs):
+                events.append(("write", conspect._journal_path(jp).exists()))
+                return real_write(*args, **kwargs)
+
+            with patch.object(conspect, "recover_pending", side_effect=recover), \
+                    patch.object(conspect, "_write_files_raw", side_effect=write):
+                conspect.rerender(jp, self.NAME)
+            self.assertEqual(events[:2], [("recover", False), ("recovered", True)])   # пара была наполовину новой
+            self.assertTrue(all(kind != "write" or journal is False for kind, journal in events))
+            self.assertIn("write", [kind for kind, _ in events])
+            self.assert_exported(jp, cj, cm, self.saved(jp)["revision"])
+            self.assertEqual(self.outbox(jp)[0], (1, "synced"))
+
+    def test_next_save_after_interrupted_creation_recovers_then_refuses_second_text(self):
+        """Было: после прерванного первого создания следующая запись создаёт пару с новым текстом. Теперь иначе:
+        первый текст уже ревизия 1 в базе, второй `save_linked` откатывает обломок, но отказывает («уже есть»);
+        пару с первым текстом дописывает выгрузка."""
+        with tempfile.TemporaryDirectory() as directory:
+            shared_store(self, directory)
+            jp, _, _ = DB.new_record(self, {"segments": [], "review": []}, directory, "demo")
+            cj, cm = conspect.path_for(jp, self.NAME)
+            with self.fail_replace(lambda name, n: n == 3), self.assertRaises(OSError):
+                conspect.save_linked(jp, self.NAME, "Первый текст")
+            self.assertTrue(conspect._journal_path(jp).exists())
+            self.assertTrue(cj.exists())
+            with self.assertRaisesRegex(storage.Conflict, "already exists"):
+                conspect.save_linked(jp, self.NAME, "Второй текст")
+            self.assertFalse(conspect._journal_path(jp).exists())     # откат был до отказа
+            self.assertFalse(cj.exists())
+            self.assertFalse(cm.exists())
+            saved = self.saved(jp)
+            self.assertEqual((saved["revision"], saved["payload"]["template"]), (1, "Первый текст"))
+            self.assertEqual(self.outbox(jp), [(1, "pending")])
+            self.assertEqual(self.materialize(jp), [(saved["conspect_id"], 1)])
+            self.assert_exported(jp, cj, cm, 1)
+            self.assertTrue(cm.read_text(encoding="utf-8").endswith("\n\nПервый текст"))

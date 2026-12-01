@@ -302,7 +302,7 @@ class SpeakerCardTypedAnswers(Base):
         cases = [
             ("это Анна", "Анна", None),
             ("Борис говорит только слово «вот»", "Борис", True),
-            ("Борис: вот", "Борис", False),
+            ("Анна: вот", "Анна", False),
         ]
         for text, expected_speaker, needs_human in cases:
             with self.subTest(text=text), files("sqlite", data, questions) as (jp, md, version):

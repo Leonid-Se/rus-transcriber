@@ -199,7 +199,7 @@ def _legacy_redirect(job_id, s):
     перенесённой копии с тем же содержимым нет, статус прежний с `migration_hint`; отказ с той же подсказкой
     даст `recordings.open_for_document`.
     """
-    if settings.recording_backend() != "sqlite" or not Path(paths.STATE_DB).is_file():
+    if not Path(paths.STATE_DB).is_file():
         return s
     import recordings
     import storage
@@ -393,15 +393,8 @@ def start_transcription(audio_path, num_speakers=0, emotions=True, vocab_path=""
     if names_list:
         args += ["--names", ",".join(names_list)]
     # новые записи хранятся только в базе (Л-4а): проверка — после аргументов и до запуска тяжёлой задачи
-    hint = ("Выберите хранение в базе: `rt.py db-init` (создаст базу, если её нет, и выберет её); "
+    hint = ("Проверьте базу командой `rt.py db-init`; "
             "старые записи в базу не переносятся, их файлы можно прочитать: rt.py legacy-read.")
-    try:
-        backend = settings.recording_backend()
-    except ValueError as ex:
-        raise CoreError("Неверное значение recording_backend в config.json. " + hint) from ex
-    if backend != "sqlite":
-        raise CoreError("Новые записи хранятся только в базе, а в настройках выбрано хранение в файлах "
-                        "(recording_backend). " + hint)
     import recordings
     import storage
     if not recordings.SQLITE_RUNTIME_READY:
@@ -850,8 +843,6 @@ def _workflow_start_preflight(audio_path, policy):
     -> предупреждения для ответа.
 
     Отдельно — чтобы «Запустить снова» прошло их до отмены прежнего запроса (T274b-2)."""
-    if settings.recording_backend() != "sqlite":
-        raise CoreError("Для сохранённого процесса требуется явно выбранный SQLite backend")
     import product_policy
     import paths
     warnings = []
@@ -1515,12 +1506,9 @@ def settings_info():
     import storage
     result = {"data_dir": str(paths.DATA_DIR), "config_file": str(paths.CONFIG_FILE),
               "overrides": settings.load_overrides(), "effective": settings.load_config(),
-              "recording_backend": settings.recording_backend(), "groups": paths.list_groups(),
+              "recording_backend": "sqlite", "groups": paths.list_groups(),
               # объём гипотез моделей (те же числа, что у очистки без отбора): записи с гипотезами, прогоны, байты
               "hypotheses": _hypotheses_summary()}
-    backend_warning = settings.recording_backend_warning()   # У-2б, В-1 а: legacy_files читается как sqlite
-    if backend_warning:
-        result["recording_backend_warning"] = backend_warning
     try:    # БД-8а: папка данных или резервов в облаке или на сетевом диске — предупреждение, не отказ
         import cloudpaths
         found = cloudpaths.data_dir_warnings(paths.DATA_DIR)

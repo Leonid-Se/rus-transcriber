@@ -215,7 +215,7 @@ Whisper). Multilingual второй сохраняет времена слов; 
   берутся из `config.json` песочницы, решает конвейер при запуске (`asr3_skipped`).
 - `settings` — прочие настройки `settings.py` (опечатка в имени — ошибка). Нельзя менять
   настройки общих этапов и заданные лабораторией: `diar_*`, `torch_threads`, `voices`,
-  `voices_debug`, `default_group`, `pipeline`, `recording_backend`, `emotions`,
+  `voices_debug`, `default_group`, `pipeline`, `emotions`,
   `max_heavy_jobs`, `word_win_near_change`.
 - Лаборатория всегда ставит `emotions: false`, `pipeline: "words"`.
 - `estimate_sec_per_audio_hour` — свои оценки секунд счёта на час звука по ключам

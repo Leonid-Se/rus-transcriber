@@ -132,7 +132,7 @@ class CoreSplitTests(unittest.TestCase):
                     self.assertIn("ok", result.stdout)
 
     def test_apply_mocks_target_the_module_where_the_names_are_used(self):
-        names = {"_answer_source_snapshot", "_apply_answers_files_locked"}
+        names = {"_answer_source_snapshot", "_apply_answers_files_locked", "_apply_answers_files_once", "apply_answers_files"}
         old_paths = {f"core.{name}" for name in names}
         stale = []
         for path in sorted((REPO / "tests").glob("test_*.py")):

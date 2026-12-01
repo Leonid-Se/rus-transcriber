@@ -1070,8 +1070,10 @@ def _config_readable():
         return False
 
 
-def prepare_installation_store(check_only=False):
+def prepare_installation_store(check_only=False, *, new_display_name=None):
     """Базы нет — создать её штатно и выбрать `sqlite`; база есть — не трогать, только выбрать `sqlite`.
+
+    new_display_name — явное создание из MCP: имя нового пользователя, существующая база не принимается.
 
     Выбран `sqlite`, а базы нет — отказ (`ok=False`): это потеря базы, пустая скрыла бы её.
 
@@ -1088,11 +1090,7 @@ def prepare_installation_store(check_only=False):
     result = {"database": str(db), "check_only": bool(check_only), "changed": []}
 
     def done(case, ok, message):
-        result.update(case=case, ok=ok, message=message)
-        try:
-            result["recording_backend"] = settings.recording_backend()
-        except ValueError:
-            result["recording_backend"] = None
+        result.update(case=case, ok=ok, message=message, recording_backend="sqlite")
         return result
 
     def failed(what, ex):
@@ -1101,12 +1099,12 @@ def prepare_installation_store(check_only=False):
     if not _config_readable():
         return done("error", False, f"База записей не готова: {paths.CONFIG_FILE} не читается. Исправьте файл (в нём и "
                     "выбор теста скорости) и запустите `rt.py db-init` снова. Ничего не изменено.")
-    # «база выбрана?» — по самому ключу config.json, не по recording_backend(): умолчание теперь sqlite (У-2б), и
-    # новая установка без ключа иначе выглядела бы потерей базы. Явное "sqlite" без файла — потеря; нет ключа,
-    # "legacy_files" или неверное значение — база создаётся (или выбирается) и ключ пишется явно.
+    # Историческое имя ключа: значение sqlite означает, что база уже создавалась.
     selected = settings.load_overrides().get("recording_backend") == "sqlite"
     created = False
     if db.exists():
+        if new_display_name is not None:
+            return failed("база уже существует", FileExistsError(db))
         try:
             store = open_store(db, readonly=True)
             try:
@@ -1127,17 +1125,20 @@ def prepare_installation_store(check_only=False):
         if check_only:
             return done("created", True, f"Будет создана база записей: {db}. Примечание: {LEGACY_FILES_HINT}.")
         try:
-            initialize_store(db, display_name="").close()
+            store = initialize_store(db, display_name="" if new_display_name is None else new_display_name)
+            try:
+                if new_display_name is not None:
+                    result["identity"] = store.current_identity()
+            finally:
+                store.close()
         except (OSError, ValueError, sqlite3.Error, storage.StorageError) as ex:
             return failed(f"не удалось создать {db}", ex)
         result["changed"].append("state.sqlite3")
         created = True
-    # Выбор пишется только в config.json: база уже проверена чтением (или только что создана), а
-    # set_recording_backend открыл бы её на запись и при остаточном -wal слил бы журнал в основной файл.
     try:
         if not SQLITE_RUNTIME_READY:
             raise RuntimeError("SQLite backend is unavailable until all recording writers are routed")
-        # explicit: ключ пишется, хотя совпадает с умолчанием, — по нему db-init отличает потерю базы от новой установки
+        # Исторический ключ означает, что база уже создавалась, и записывается только здесь.
         settings.update(explicit=("recording_backend",), recording_backend="sqlite")
     except (OSError, ValueError, RuntimeError, sqlite3.Error, storage.StorageError) as ex:
         return failed(f"база {db} есть, но выбрать её не удалось; запустите `rt.py db-init` снова", ex)

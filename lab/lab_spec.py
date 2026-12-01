@@ -17,7 +17,7 @@ SCHEMA = "lab-experiment-1"
 # или выключены лабораторией: в конфигурации их менять нельзя, иначе общий этап не был бы общим.
 SHARED_KEYS = frozenset({
     "diar_embeddings", "diar_ov_device", "diar_chunks_per_batch", "diar_segmentation_batch",
-    "torch_threads", "voices", "voices_debug", "default_group", "pipeline", "recording_backend",
+    "torch_threads", "voices", "voices_debug", "default_group", "pipeline",
     "emotions", "max_heavy_jobs", "word_win_near_change",
 })
 # Настройки, которые лаборатория ставит всегда: эмоции не нужны для опыта и могут потребовать

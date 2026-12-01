@@ -65,38 +65,22 @@ class StartTranscriptionRefusesWithoutStore(unittest.TestCase):
         self.assertNotIn("legacy-migration", str(ctx.exception))
         self.launch.assert_not_called()
 
-    def test_legacy_files_choice_is_refused_before_launch(self):
-        with mock.patch.object(settings, "recording_backend", return_value="legacy_files"), \
-                self.assertRaises(core.CoreError) as ctx:
-            core.start_transcription(str(self.src))
-        self.assertIn("только в базе", str(ctx.exception))
-        self.assert_refused_with_hint(ctx)
-
-    def test_invalid_choice_is_refused_before_launch(self):
-        with mock.patch.object(settings, "recording_backend", side_effect=ValueError("bad")), \
-                self.assertRaises(core.CoreError) as ctx:
-            core.start_transcription(str(self.src))
-        self.assert_refused_with_hint(ctx)
-
     def test_missing_store_is_refused_before_launch(self):
-        with mock.patch.object(settings, "recording_backend", return_value="sqlite"), \
-                mock.patch.object(recordings, "open_store", side_effect=storage.StorageError("нет базы")), \
+        with mock.patch.object(recordings, "open_store", side_effect=storage.StorageError("нет базы")), \
                 self.assertRaises(core.CoreError) as ctx:
             core.start_transcription(str(self.src))
         self.assertIn("База записей", str(ctx.exception))
         self.assert_refused_with_hint(ctx)
 
     def test_argument_errors_come_before_the_storage_check(self):
-        with mock.patch.object(settings, "recording_backend", return_value="legacy_files"), \
-                self.assertRaises(core.CoreError) as ctx:
+        with self.assertRaises(core.CoreError) as ctx:
             core.start_transcription(str(self.src), whisper="лишнее")
         self.assertIn("whisper", str(ctx.exception))
 
     def test_store_launches_worker_with_context_and_without_backend_flag(self):
         db = self.root / "state.sqlite3"
         recordings.initialize_store(db, display_name="Инициатор").close()
-        with mock.patch.object(settings, "recording_backend", return_value="sqlite"), \
-                mock.patch.object(recordings, "open_store", side_effect=lambda: storage.open_store(db)):
+        with mock.patch.object(recordings, "open_store", side_effect=lambda: storage.open_store(db)):
             started = core.start_transcription(str(self.src), tag="t1")
         self.assertEqual(started["job_id"], "job-synthetic")
         script, args, _src, kind = self.launch.call_args.args

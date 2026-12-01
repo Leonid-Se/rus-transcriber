@@ -678,7 +678,7 @@ def learn(prof, folder, embedder, load_audio, names=None, limit=6, only=None, gr
     в prof["quarantine"] (resolve_voice: тот же человек или другой).
     quality_policy: warn — только измерить и предупредить; reject_clipping — не учитывать источник
     с клиппингом. quality_report получает измерение последнего источника и признак отбраковки.
-    sqlite_mode (автопополнение при recording_backend = sqlite, без only): источники — записи базы, чьё аудио
+    sqlite_mode (автопополнение из базы, без only): источники — записи базы, чьё аудио
     лежит в папке folder (voice_sources.folder_sources), на одно аудио — самая свежая ревизия; старые файлы
     стенограмм папки пропускаются (legacy_file_in_sqlite_mode). Запись, перенесённая из старого файла, чей ключ
     уже есть в профиле, автоматически не трогается: учтена или ждёт просмотра."""

@@ -3,8 +3,7 @@
 Часть документации rus-transcriber: обзор и указатель документов — в [`README.md`](../README.md).
 
 ## Как пользоваться
-**Сохранённый процесс (режим SQLite):** нужна созданная база и выбранный режим
-`recording_backend = "sqlite"`. Их готовит команда `rt.py db-init` (базы нет — создаёт, есть — проверяет чтением и выбирает `sqlite`); установщик её
+**Сохранённый процесс:** нужна база записей. Её готовит команда `rt.py db-init`. При первой установке команда создаёт базу, существующую проверяет чтением. При потере ранее созданной базы предлагает восстановить её из резерва. Установщик команду
 не запускает, а на шаге 8 «База записей» только печатает с путями установки. Тогда `start_workflow` (или `rt.py workflow-start`)
 сохраняет процесс и запускает обработку без голосовых профилей (если не заданы подсказки «кто на записи»:
 `--speakers N [--approx]`, `--participants "Анна=Аня/Анне, Борис"`, `--group`, `--stray-voices`, `--no-enroll`
@@ -87,7 +86,7 @@ OpenAI `gpt-6-luna` без открытого чата, **только при я
 - сохранённый процесс: `start_workflow`, `workflow_status`, `workflow_list`, `workflow_questions`, `workflow_change_policy`,
   `workflow_mark_reviewed`, `workflow_abandon_request`, модельные задания `workflow_model_task`,
   `workflow_model_part`, `workflow_model_part_result`, `workflow_model_result`, `workflow_execute_model`, `workflow_repair_quotes`;
-- записи в SQLite: `initialize_recording_store`, `set_recording_backend`, `set_recording_display_name`,
+- записи в SQLite: `initialize_recording_store`, `set_recording_display_name`,
   `find_recording_results`, `read_recording_result`, `recording_history`, `read_recording_revision`,
   `restore_recording_revision`, `sync_recording_documents`, `list_document_conflicts`, `resolve_document_conflict`,
   `list_conspect_conflicts`, `resolve_conspect_conflict`, `request_review_answer_verification`, `backup_state`;

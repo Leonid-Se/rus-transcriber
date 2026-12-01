@@ -465,20 +465,16 @@ def voice_refresh_plan(group=""):
         raise core.CoreError("группа не найдена")
     groups = [group] if group else paths.list_groups()
     jobs = _voice_job_map()
+    store = _refresh_store()
     try:
-        sqlite_mode = settings.recording_backend() == "sqlite"
-    except (ValueError, OSError):
-        sqlite_mode = False
-    store = _refresh_store() if sqlite_mode else None
-    try:
-        return _voice_refresh_groups(groups, jobs, store, sqlite_mode)
+        return _voice_refresh_groups(groups, jobs, store)
     finally:
         if store is not None:
             store.close()
 
 
 def _refresh_store():
-    """База только на чтение (только при хранении в базе); недоступна — None."""
+    """Открывает базу только на чтение; возвращает None, если она недоступна."""
     import voice_sources
     try:
         return voice_sources._open_store_readonly()
@@ -549,7 +545,7 @@ def _refresh_migrated_copy(store, key, stored, profile, entry, audio_key):
     return audio_key
 
 
-def _voice_refresh_groups(groups, jobs, store, sqlite_mode):
+def _voice_refresh_groups(groups, jobs, store):
     import voices
     import voice_sources
     out = []
@@ -565,7 +561,7 @@ def _voice_refresh_groups(groups, jobs, store, sqlite_mode):
             continue
         entries = []
         for key, stored in sorted((data.get("sources") or {}).items()):
-            if sqlite_mode and key.startswith(voice_sources.RECORDING_PREFIX):
+            if key.startswith(voice_sources.RECORDING_PREFIX):
                 entry, audio_key = _refresh_recording_entry(store, key, stored, data)
             else:
                 jp = Path(key)
@@ -604,7 +600,7 @@ def _voice_refresh_groups(groups, jobs, store, sqlite_mode):
                                                                           for k in transcript_keys)
                                     if all(stored.get(k) is not None for k in audio_keys):
                                         entry["audio_changed"] = any(stored[k] != current[k] for k in audio_keys)
-                if sqlite_mode and store is not None:
+                if store is not None:
                     audio_key = _refresh_migrated_copy(store, key, stored, data, entry, audio_key)
             versions = []
             if audio_key:
@@ -646,7 +642,7 @@ def _voice_refresh_groups(groups, jobs, store, sqlite_mode):
                                     "стенограммы и прежнее аудио невозможно. Нужен просмотр.")
             elif entry["status"] == "changed" and entry["comparison_basis"] == "unavailable":
                 entry["meaning"] = "Прежние данные источника не позволяют выполнить сравнение; нужен просмотр."
-            elif (sqlite_mode and entry["comparison_basis"] == "legacy_mtime"
+            elif (entry["comparison_basis"] == "legacy_mtime"
                   and entry["status"] == "legacy_baseline_pending"):
                 entry["meaning"] = ("Отпечатка нет; при работе с базой старый файл в обучение не идёт: нужна его "
                                     "единственная копия в базе и подтверждённое обновление.")

@@ -227,16 +227,10 @@ def _redirect(legacy_path):
         store.close()
 
 
-def _file_source(json_path, data):
-    p = Path(json_path)
-    return Source("file", p, data, str(p.resolve()), p.name, file_hash(p), str(p))
-
-
 def open_document(json_path):
     """Источник по пути стенограммы (из job_json, rt.py или воркера)."""
     import json
     import recordings
-    import settings
     import storage
     p = Path(json_path)
     try:
@@ -250,11 +244,9 @@ def open_document(json_path):
     try:
         store, binding = recordings.open_for_document(p, readonly=True)
     except storage.Conflict:
-        if export or settings.recording_backend() != "sqlite":
+        if export:
             raise
         return _redirect(p)
-    if store is None:
-        return _file_source(p, data)
     try:
         return _sqlite_source(store, binding["recording_id"])
     finally:

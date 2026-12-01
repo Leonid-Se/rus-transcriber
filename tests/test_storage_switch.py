@@ -1,8 +1,5 @@
 """У-2б: выключатель файлового режима хранения. Записи хранятся только в базе.
 
-- умолчание `recording_backend` — `sqlite`; прежнее `legacy_files` в config.json читается как `sqlite` и даёт одну
-  строку предупреждения в самопроверке и `get_settings` (В-1 а);
-- `settings.set_recording_backend("legacy_files")` отказывает, config.json не меняется (В-2 а);
 - `recordings.open_for_document` больше не отдаёт `(None, None)`: базы нет — StorageError, путь не в базе — Conflict
   с подсказкой переадресации;
 - «установщик на пустой папке данных»: `rt.py db-init` в пустой папке создаёт базу и пишет ключ `sqlite` явно.
@@ -48,57 +45,22 @@ class Isolated(unittest.TestCase):
 
 
 class BackendSettingTests(Isolated):
-    def test_default_without_config_is_sqlite(self):
-        self.assertFalse(self.config.exists())
-        self.assertEqual(settings.recording_backend(), "sqlite")
-        self.assertEqual(settings.DEFAULTS["recording_backend"], "sqlite")
-        self.assertIsNone(settings.recording_backend_warning())
+    def test_db_init_marker_is_not_an_effective_setting(self):
+        for value in ("legacy_files", "sqlite", "other"):
+            with self.subTest(value=value):
+                self.write_config({"recording_backend": value})
+                before = self.config.read_bytes()
+                self.assertNotIn("recording_backend", settings.load_config())
+                self.assertEqual(self.config.read_bytes(), before)
 
-    def test_legacy_files_reads_as_sqlite_with_one_warning(self):
-        self.write_config({"recording_backend": "legacy_files"})
-        self.assertEqual(settings.recording_backend(), "sqlite")
-        warning = settings.recording_backend_warning()
-        self.assertIn("больше не поддерживается", warning)
-        self.assertIn("legacy-read", warning)
+    def test_saving_other_settings_keeps_db_init_marker(self):
         self.write_config({"recording_backend": "sqlite"})
-        self.assertIsNone(settings.recording_backend_warning())
-
-    def test_wrong_value_is_still_refused(self):
-        self.write_config({"recording_backend": "other"})
-        with self.assertRaises(ValueError):
-            settings.recording_backend()
-
-    def test_set_legacy_files_is_refused_and_config_unchanged(self):
-        for before in (None, {"recording_backend": "sqlite", "asr_device": "GPU"}):
-            with self.subTest(before=before):
-                if before is None:
-                    self.config.unlink(missing_ok=True)
-                else:
-                    self.write_config(before)
-                raw = self.config.read_bytes() if self.config.exists() else None
-                with self.assertRaises(ValueError) as caught:
-                    settings.set_recording_backend("legacy_files")
-                self.assertIn("больше не поддерживается", str(caught.exception))
-                self.assertEqual(self.config.read_bytes() if self.config.exists() else None, raw)
-
-    def test_set_sqlite_writes_key_explicitly(self):
-        recordings.initialize_store(self.db, display_name="").close()
-        settings.set_recording_backend("sqlite")
+        settings.update(asr_device="CPU")
         self.assertEqual(json.loads(self.config.read_text(encoding="utf-8"))["recording_backend"], "sqlite")
-
-    def test_settings_info_and_selfcheck_show_the_warning(self):
-        import core
-        import selfcheck
-        self.write_config({"recording_backend": "legacy_files"})
-        info = core.settings_info()
-        self.assertEqual(info["recording_backend"], "sqlite")
-        self.assertEqual(info["recording_backend_warning"], settings.LEGACY_BACKEND_WARNING)
-        report = selfcheck.run_storage()
-        self.assertIn(settings.LEGACY_BACKEND_WARNING, report["warnings"])
-        self.assertTrue(any("legacy_files" in label for label in report["labels"]))
-        self.write_config({"recording_backend": "sqlite"})
-        self.assertNotIn("recording_backend_warning", core.settings_info())
-        self.assertNotIn(settings.LEGACY_BACKEND_WARNING, selfcheck.run_storage()["warnings"])
+        report = recordings.prepare_installation_store()
+        self.assertFalse(report["ok"])
+        self.assertIn("Восстановите базу из резерва", report["message"])
+        self.assertFalse(self.db.exists())
 
 
 class OpenForDocumentTests(Isolated):
@@ -128,8 +90,7 @@ class OpenForDocumentTests(Isolated):
 
 
 class LegacyFilesHintWithoutDatabaseTests(Isolated):
-    """S281-1: базы нет — экран (список записей и конфликтов) называет старые файлы и `rt.py legacy-read`, хотя
-    `recording_backend()` теперь всегда `sqlite` (раньше подсказка зависела от `legacy_files`)."""
+    """S281-1: базы нет — экран (список записей и конфликтов) называет старые файлы и `rt.py legacy-read`, при любом старом значении ключа в настройках."""
 
     def test_screen_lists_name_legacy_read_when_database_is_missing(self):
         import core_conflicts

@@ -683,8 +683,7 @@ class EntryTests(Base):
     def core_patches(self, store_path):
         import core
         import recordings
-        return [mock.patch.object(core.settings, "recording_backend", return_value="sqlite"),
-                mock.patch.object(recordings, "SQLITE_RUNTIME_READY", True),
+        return [mock.patch.object(recordings, "SQLITE_RUNTIME_READY", True),
                 mock.patch.object(recordings, "open_store", side_effect=lambda *a, **k: storage.open_store(store_path)),
                 mock.patch.object(recordings, "operation_context", return_value={"actor_kind": "model"}),
                 mock.patch.object(storage.Store, "current_identity", return_value={})]

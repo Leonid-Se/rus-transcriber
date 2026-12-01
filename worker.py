@@ -1483,11 +1483,6 @@ def prepare_group_voice_profile(group, src, embedder, names, quality, enroll=Tru
             # галочка «пополнять профиль группы» снята на экране: только сопоставление, профиль не пишется
             quality["voice_auto_learn"] = {"enabled": False, "reason": "enroll_off"}
         elif profile_ok:
-            try:
-                sqlite_mode = settings.recording_backend() == "sqlite"
-            except (ValueError, OSError):
-                sqlite_mode = False
-
             def run_learn():
                 try:
                     policy = settings.group_voice_settings(group).get("audio_quality_policy", "warn")
@@ -1495,17 +1490,16 @@ def prepare_group_voice_profile(group, src, embedder, names, quality, enroll=Tru
                     policy = "warn"
                 return voices.learn(prof, src.parent, embedder, load_audio, names=names or None, group=group,
                                     selection_report=selection_report, quality_policy=policy,
-                                    quality_report=quality_report, sqlite_mode=sqlite_mode,
+                                    quality_report=quality_report, sqlite_mode=True,
                                     stop_when=lambda: voices.profile_sufficiency(prof, names)["sufficient"])
 
             def save():
                 with (write_guard() if write_guard else contextlib.nullcontext()):
                     # при работе с базой (решение владельца 25.11.2026) — резерв перед автозаписью; не вышел — не пишем
-                    if sqlite_mode:
-                        try:
-                            voices.backup_profile(ppath)
-                        except OSError as ex:
-                            raise _ProfileBackupFailed(str(ex)) from ex
+                    try:
+                        voices.backup_profile(ppath)
+                    except OSError as ex:
+                        raise _ProfileBackupFailed(str(ex)) from ex
                     voices.save_profile(ppath, prof)
 
             try:

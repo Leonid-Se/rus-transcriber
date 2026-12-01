@@ -244,7 +244,6 @@ class WorkflowTests(unittest.TestCase):
         self.store.close()
         dbpath = self.root / "state.sqlite3"
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
-             mock.patch("settings.recording_backend", return_value="sqlite"), \
              mock.patch("core.start_transcription", return_value={"job_id": "stub"}) as launch:
             started = core.start_workflow(self.source, {"require_conspect": True})
             self.assertFalse(launch.call_args.kwargs["voices"])
@@ -271,7 +270,6 @@ class WorkflowTests(unittest.TestCase):
             raise OSError("synthetic process creation failure")
 
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
-             mock.patch("settings.recording_backend", return_value="sqlite"), \
              mock.patch.object(core, "JOBS", jobs), \
              mock.patch.object(core, "launch", side_effect=failed_launch):
             started = core.start_workflow(self.source)
@@ -424,7 +422,6 @@ class WorkflowTests(unittest.TestCase):
         target = {"root_id": root_id, "paths": paths, "context": request["context"]}
         dbpath = self.root / "state.sqlite3"
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
-                mock.patch("settings.recording_backend", return_value="sqlite"), \
                 mock.patch.object(core, "start_workflow", return_value={"request_id": "new", "job_id": "j"}) as start:
             done = core.workflow_launch_again(request_id, False)
             self.assertEqual(done["replaced_request_id"], request_id)
@@ -467,7 +464,6 @@ class WorkflowTests(unittest.TestCase):
         dbpath = self.root / "state.sqlite3"
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
                 mock.patch.object(paths, "GROUPS", groups), \
-                mock.patch.object(settings, "recording_backend", return_value="sqlite"), \
                 mock.patch.object(voices, "learn", side_effect=learn), \
                 mock.patch.object(voices, "backup_profile") as backup, \
                 mock.patch.object(voices, "save_profile") as save, \
@@ -613,7 +609,6 @@ class WorkflowTests(unittest.TestCase):
         dbpath = self.root / "state.sqlite3"
         before = {row["request_id"] for row in self.store.db.execute("SELECT request_id FROM workflow_requests")}
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
-                mock.patch("settings.recording_backend", return_value="sqlite"), \
                 mock.patch.object(workflow, "claim_start", side_effect=storage.StorageError("synthetic failure")), \
                 mock.patch.object(core, "start_transcription") as launch:
             with self.assertRaises(core.CoreError) as caught:
@@ -656,7 +651,6 @@ class WorkflowTests(unittest.TestCase):
 
         dbpath = self.root / "state.sqlite3"
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
-                mock.patch("settings.recording_backend", return_value="sqlite"), \
                 mock.patch.object(workflow, "get", side_effect=get_after_cancel), \
                 mock.patch.object(core, "start_transcription") as launch:
             with self.assertRaises(core.WorkflowNotStarted) as caught:
@@ -681,7 +675,6 @@ class WorkflowTests(unittest.TestCase):
 
         dbpath = self.root / "state.sqlite3"
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
-                mock.patch("settings.recording_backend", return_value="sqlite"), \
                 mock.patch.object(core, "start_transcription", side_effect=cancel_then_fail):
             result = core.start_workflow(self.source, {})
         self.assertEqual(result["state"], "failed")
@@ -693,7 +686,6 @@ class WorkflowTests(unittest.TestCase):
     def start_with_launch(self, launch):
         dbpath = self.root / "state.sqlite3"
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
-                mock.patch("settings.recording_backend", return_value="sqlite"), \
                 mock.patch.object(core, "_cloud_require", return_value=([], False)), \
                 mock.patch.object(core, "start_transcription", side_effect=launch):
             return core.start_workflow(self.source, {})
@@ -762,14 +754,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(workflow.get(self.store, request_id)["state"], "interrupted")
 
     def test_launch_again_preflight_uses_the_same_checks_as_start(self):
-        with mock.patch("settings.recording_backend", return_value="sqlite"):
-            with self.assertRaises(core.CoreError):
-                core._workflow_start_preflight(self.source, {"speaker_hints": {"group": "плохое имя",
-                                                                               "enroll_profile": True}})
-            self.assertEqual(core._workflow_start_preflight(self.source, {}), [])
-        with mock.patch("settings.recording_backend", return_value="files"):
-            with self.assertRaises(core.CoreError):
-                core._workflow_start_preflight(self.source, {})
+        with self.assertRaises(core.CoreError):
+            core._workflow_start_preflight(self.source, {"speaker_hints": {"group": "плохое имя",
+                                                                           "enroll_profile": True}})
+        self.assertEqual(core._workflow_start_preflight(self.source, {}), [])
 
     def test_abandon_cannot_discard_already_committed_recording(self):
         request = workflow.create(self.store, self.source)
@@ -1183,7 +1171,6 @@ class WorkflowTests(unittest.TestCase):
     def test_one_start_through_worker_client_and_status(self):
         dbpath = self.root / "state.sqlite3"
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)), \
-             mock.patch("settings.recording_backend", return_value="sqlite"), \
              mock.patch("core.launch", side_effect=lambda *args, **kwargs: kwargs["job_id"]) as launch:
             started = core.start_workflow(self.source, {"require_conspect": True})
             initial = launch.call_args.kwargs["initial_state"]

@@ -132,7 +132,8 @@ class CoreSplitTests(unittest.TestCase):
                     self.assertIn("ok", result.stdout)
 
     def test_apply_mocks_target_the_module_where_the_names_are_used(self):
-        names = {"_answer_source_snapshot", "_apply_answers_files_locked", "_apply_answers_files_once", "apply_answers_files"}
+        # apply_answers_files здесь нет: это живое имя (его зовёт review_page, подменять его в тестах верно)
+        names = {"_answer_source_snapshot", "_apply_answers_files_locked", "_apply_answers_files_once"}
         old_paths = {f"core.{name}" for name in names}
         stale = []
         for path in sorted((REPO / "tests").glob("test_*.py")):

@@ -99,5 +99,73 @@ class RaceWithAppend(Base):
             self.assert_applied_kept(jp, rep)
 
 
+class Cleanup(Base):
+    """Остатки аудита №309–№315: соединение закрывается при любом исходе, вызов вне черновика — понятный отказ."""
+
+    def test_connection_is_closed_when_answers_state_raises(self):
+        import core_apply
+        import recordings
+        with files("sqlite", data()) as (jp, md, version):
+            opened = []
+            real_open = recordings.open_for_document
+
+            def spy(*args, **kwargs):
+                store, binding = real_open(*args, **kwargs)
+                opened.append(store)
+                return store, binding
+
+            closes = []
+            real_close = storage.Store.close
+
+            def counting_close(store_self):
+                closes.append(1)
+                return real_close(store_self)
+
+            with mock.patch.object(recordings, "open_for_document", side_effect=spy),                     mock.patch.object(storage.Store, "close", counting_close),                     mock.patch.object(review_pack, "answers_state", side_effect=RuntimeError("сбой чтения ответов")):
+                with self.assertRaises(RuntimeError):
+                    core_apply._apply_once(jp, md)
+            self.assertEqual(len(opened), 1)
+            self.assertEqual(closes, [1])               # ровно одно закрытие
+            with self.assertRaises(Exception):          # закрытое соединение sqlite отказывает на любом запросе
+                opened[0].current_identity()
+
+    def test_unknown_origin_refusal_still_closes_the_connection_once(self):
+        import core_apply
+        import recordings
+        with files("sqlite", data()) as (jp, md, version):
+            self.press(jp, version, "Заменить на «тот»", "r4")
+            opened = []
+            real_open = recordings.open_for_document
+
+            def spy(*args, **kwargs):
+                store, binding = real_open(*args, **kwargs)
+                opened.append(store)
+                return store, binding
+
+            state = review_pack.answers_state(jp, {"answers": {}})
+            forged = {"answers": {aid: {k: v for k, v in a.items() if k not in ("actor_kind", "confirmation_context")}
+                                  for aid, a in state["answers"].items()}}
+            closes = []
+            real_close = storage.Store.close
+
+            def counting_close(store_self):
+                closes.append(1)
+                return real_close(store_self)
+
+            with mock.patch.object(recordings, "open_for_document", side_effect=spy),                     mock.patch.object(storage.Store, "close", counting_close),                     mock.patch.object(review_pack, "answers_state", return_value=forged):
+                with self.assertRaises(core_apply.CoreError):
+                    core_apply._apply_once(jp, md)
+            self.assertEqual(closes, [1])
+            with self.assertRaises(Exception):
+                opened[0].current_identity()
+
+    def test_apply_locked_outside_a_draft_is_a_clear_refusal(self):
+        import core_apply
+        with files("sqlite", data()) as (jp, md, version):
+            with self.assertRaises(core_apply.CoreError) as caught:
+                core_apply._apply_locked(jp, md)
+            self.assertIn("черновик", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

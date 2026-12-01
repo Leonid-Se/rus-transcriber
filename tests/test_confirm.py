@@ -41,6 +41,32 @@ class ConfirmTests(unittest.TestCase):
     def log_rows(self):
         return [json.loads(l) for l in confirm.LOG.read_text(encoding="utf-8").splitlines()] if confirm.LOG.exists() else []
 
+    def test_log_failure_is_visible_and_does_not_change_the_decision(self):
+        import contextlib
+        import io
+        before = confirm.log_failures
+        err = io.StringIO()
+        with cfg(confirm_mode="off"), mock.patch("builtins.open", side_effect=PermissionError(13, "нет доступа", "D:/секрет/путь")),                 contextlib.redirect_stderr(err):
+            self.assertEqual(confirm.require("Очистка", {"d": 1}, ["x"]), "off")      # решение не меняется
+        self.assertEqual(confirm.log_failures, before + 1)
+        self.assertIn("не записано в журнал", err.getvalue())
+        self.assertIn("PermissionError", err.getvalue())
+        for private in ("секрет", "путь", "Очистка"):                 # ни пути, ни действия в сообщении нет
+            self.assertNotIn(private, err.getvalue())
+        self.assertTrue(confirm._log("Очистка", "разрешено", "off"))   # без сбоя — запись сделана
+        self.assertEqual(confirm.log_failures, before + 1)
+
+    def test_log_failure_without_stderr_writes_nothing_to_stdout(self):
+        """T316-1: stderr нет (pythonw) — print(file=None) писал бы в stdout, а это поток протокола MCP."""
+        import contextlib
+        import io
+        before = confirm.log_failures
+        out = io.StringIO()
+        with cfg(confirm_mode="off"), mock.patch("builtins.open", side_effect=PermissionError(13, "нет доступа")),                 mock.patch.object(sys, "stderr", None), contextlib.redirect_stdout(out):
+            self.assertEqual(confirm.require("Очистка", {"d": 1}, ["x"]), "off")      # решение прежнее
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(confirm.log_failures, before + 1)
+
     def test_key_depends_on_action_and_args(self):
         a = confirm.key_of("Удаление группы", {"group": "g", "permanent": False})
         self.assertEqual(a, confirm.key_of("Удаление группы", {"permanent": False, "group": "g"}))

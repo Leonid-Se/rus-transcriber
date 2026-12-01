@@ -113,19 +113,22 @@ def _apply_once(jp, md):
     import review_answers
     import review_pack
     store, binding = recordings.open_for_document(jp)
-    state = review_pack.answers_state(jp, {"answers": {}})
-    applied = review_answers.applied_map(state)
-    # Р-4: ответ с пометкой переноса «место уже решено» (только событие legacy_import/already_decided) не
-    # применяется (review_pack.decisions) и подтверждения не ждёт; любой другой ответ без автора — как прежде
-    if any(answer.get("kind") not in ("skip", "repeat") and
-           applied.get(aid) != review_answers.answer_signature(answer) and
-           answer.get("actor_kind") != "human" and
-           (answer.get("confirmation_context") or {}).get("actor_kind") != "human" and
-           not review_pack.legacy_decided(state, aid, answer)
-           for aid, answer in state.get("answers", {}).items()):
+    try:      # соединение закрывается и при исключении до основного try
+        state = review_pack.answers_state(jp, {"answers": {}})
+        applied = review_answers.applied_map(state)
+        # Р-4: ответ с пометкой переноса «место уже решено» (только событие legacy_import/already_decided) не
+        # применяется (review_pack.decisions) и подтверждения не ждёт; любой другой ответ без автора — как прежде
+        if any(answer.get("kind") not in ("skip", "repeat") and
+               applied.get(aid) != review_answers.answer_signature(answer) and
+               answer.get("actor_kind") != "human" and
+               (answer.get("confirmation_context") or {}).get("actor_kind") != "human" and
+               not review_pack.legacy_decided(state, aid, answer)
+               for aid, answer in state.get("answers", {}).items()):
+            raise CoreError("Ответ неизвестного происхождения нельзя применять как человеческий; "
+                            "необходимо явное подтверждение")
+    except BaseException:
         store.close()
-        raise CoreError("Ответ неизвестного происхождения нельзя применять как человеческий; "
-                        "необходимо явное подтверждение")
+        raise
     try:
         with conspect.write_lock(jp):
             import transcript
@@ -247,6 +250,9 @@ def _apply_locked(jp, md, revision_conflicts=None):
     import transcript
     import recordings
     draft = recordings.answer_draft_for(jp)
+    if draft is None:
+        raise CoreError("Ответы можно применять только внутри черновика ответов (по замку записи); "
+                        "вызов вне черновика не поддерживается")
     if revision_conflicts is None:
         revision_conflicts = draft.get("revision_conflicts")
     revision_conflicts = dict(revision_conflicts or {})

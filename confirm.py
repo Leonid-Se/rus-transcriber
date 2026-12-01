@@ -69,14 +69,30 @@ def clean(text, limit=1400):
     return out if len(out) <= limit else out[:limit] + "\n…"
 
 
+log_failures = 0      # сколько записей журнала не удалось сделать за жизнь процесса (видно вызывающему и тестам)
+
+
 def _log(action, decision, how):
+    """Записать решение в журнал. Сбой записи не мешает решению человека (оно не меняется и не блокируется),
+    но и не скрывается: счётчик log_failures и одна строка в stderr — только тип ошибки, без пути, действия
+    и текста (в них могут быть имена файлов и стенограмма). -> True, если запись сделана."""
+    global log_failures
     try:
         LOG.parent.mkdir(parents=True, exist_ok=True)
         with open(LOG, "a", encoding="utf-8") as f:
             f.write(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "action": action,
                                 "decision": decision, "how": how}, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+        return True
+    except OSError as ex:
+        log_failures += 1
+        # stderr нет (pythonw): print(file=None) писал бы в stdout, а это поток протокола MCP — тогда молчим
+        if sys.stderr is not None:
+            try:
+                print(f"rus-transcriber: решение человека не записано в журнал подтверждений ({type(ex).__name__}); "
+                      "само решение действует как прежде", file=sys.stderr, flush=True)
+            except (OSError, ValueError, AttributeError):    # stderr закрыт
+                pass
+        return False
 
 
 def _read(p):

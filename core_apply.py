@@ -22,7 +22,7 @@ def _merge_free_reports(parts):
     return merged
 
 
-def apply_answers_files(jp, md):
+def apply_answers(jp, md):
     """Применить ответы к указанной паре файлов готовой задачи.
 
     После применения (и после фиксации в sqlite) карточки ответов с исходом applied_open получают новую
@@ -32,7 +32,7 @@ def apply_answers_files(jp, md):
 
     Применение держит `conspect.write_lock`. При записи сверяются ожидаемые ревизии, чтобы изменения из другой
     операции сохранились. Проигравшая операция получает `storage.Conflict`."""
-    report = _apply_answers_files_once(jp, md)
+    report = _apply_once(jp, md)
     return _replace_open_cards(jp, report)
 
 
@@ -107,7 +107,7 @@ def refresh_unapplicable_cards(jp, report):
     return report
 
 
-def _apply_answers_files_once(jp, md):
+def _apply_once(jp, md):
     import conspect
     import recordings
     import review_answers
@@ -143,7 +143,7 @@ def _apply_answers_files_once(jp, md):
             anchors = _legacy_anchor_conflicts(store, binding["recording_id"], initial, manifest, state)
             with recordings.answer_draft(jp, initial, state, context) as draft:
                 draft["revision_conflicts"] = {**anchors, **guard}
-                report = _apply_answers_files_locked(jp, md)
+                report = _apply_locked(jp, md)
                 candidate = recordings.merge_answer_draft(draft["data"], draft["state"])
             if candidate == initial:
                 return _answers_synced(store, binding["recording_id"], jp, report)
@@ -241,7 +241,7 @@ def _answer_revision_conflicts(current, manifest, state, source, *, sources=None
     return review_pack.answer_revision_conflicts(current, manifest, state, source, sources=sources)
 
 
-def _apply_answers_files_locked(jp, md, revision_conflicts=None):
+def _apply_locked(jp, md, revision_conflicts=None):
     import review_answers
     import review_pack as P
     import transcript

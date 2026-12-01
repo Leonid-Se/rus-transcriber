@@ -1201,41 +1201,25 @@ def start_review_page(job_id, port=8765):
 def describe_conspect_confirmation(job_id, name):
     """Снимок для подтверждения: хэши обоих файлов связывают разрешение с их содержимым."""
     import hashlib
-    import conspect
     jp = Path(_done_json(job_id)["json"])
     import recordings
     store, binding = recordings.open_for_document(jp)
-    if store is not None:
-        try:
-            saved = recordings.conspect_for_document(jp, name)
-            if saved is None:
-                raise CoreError("конспект не найден")
-            document = store.get_document(
-                binding["recording_id"], binding["document_revision"])
-            current = store.get_current(binding["recording_id"])
-            obj = saved["payload"]
-            if obj.get("recording_id") != binding["recording_id"]:
-                raise CoreError("конспект относится к другой записи")
-            return {"job_id": job_id, "name": name, "recording_id": binding["recording_id"],
-                    "source_revision": current["transcript"]["revision"],
-                    "source_hash": hashlib.sha256(document["json"]).hexdigest(),
-                    "conspect_hash": saved["json_hash"]}
-        finally:
-            store.close()
-    cj, _ = conspect.path_for(jp, name)
     try:
-        source_bytes, conspect_bytes = jp.read_bytes(), cj.read_bytes()
-        data, obj = json.loads(source_bytes), json.loads(conspect_bytes)
-        if not obj.get("recording_id") or obj.get("recording_id") != data.get("recording_id"):
-            raise CoreError("конспект относится к другой или неизвестной записи")
-        if data.get("source_revision") is None:
-            raise CoreError("ревизия источника неизвестна")
-        return {"job_id": job_id, "name": name, "recording_id": data["recording_id"],
-                "source_revision": data["source_revision"],
-                "source_hash": hashlib.sha256(source_bytes).hexdigest(),
-                "conspect_hash": hashlib.sha256(conspect_bytes).hexdigest()}
-    except (OSError, ValueError, KeyError) as ex:
-        raise CoreError("не удалось прочитать стенограмму или конспект") from ex
+        saved = recordings.conspect_for_document(jp, name)
+        if saved is None:
+            raise CoreError("конспект не найден")
+        document = store.get_document(
+            binding["recording_id"], binding["document_revision"])
+        current = store.get_current(binding["recording_id"])
+        obj = saved["payload"]
+        if obj.get("recording_id") != binding["recording_id"]:
+            raise CoreError("конспект относится к другой записи")
+        return {"job_id": job_id, "name": name, "recording_id": binding["recording_id"],
+                "source_revision": current["transcript"]["revision"],
+                "source_hash": hashlib.sha256(document["json"]).hexdigest(),
+                "conspect_hash": saved["json_hash"]}
+    finally:
+        store.close()
 
 
 def preview_conspect_candidates(job_id, text):
@@ -1790,13 +1774,13 @@ from core_apply import (  # noqa: E402,F401
     _answer_source_snapshot,
     _answers_refreshed,
     _answers_synced,
-    _apply_answers_files_locked,
-    _apply_answers_files_once,
+    _apply_locked as _apply_answers_files_locked,
+    _apply_once as _apply_answers_files_once,
     _card_errors,
     _legacy_anchor_conflicts,
     _merge_free_reports,
     _replace_open_cards,
     _require_answers_written,
-    apply_answers_files,
+    apply_answers as apply_answers_files,
     refresh_unapplicable_cards,
 )

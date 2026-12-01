@@ -125,7 +125,7 @@ def _transcript(jp, data, sha, offset, limit):
 
 
 def _refusal(state):
-    """То же условие, что у файлового «Применить» (core._apply_answers_files_once) перед любым изменением."""
+    """То же условие, что в проверках «Применить» (core_apply._apply_once) перед любым изменением."""
     applied = RP._applied_map(state)
     for aid, answer in (state.get("answers") or {}).items():
         if (answer.get("kind") not in ("skip", "repeat") and applied.get(aid) != RP._sig(answer) and
@@ -163,7 +163,7 @@ def _preview(it, answer, data):
 
 def _verdict(it, answer, ctx):
     """(words_in_place|not_applied|check, почему) для ответа, который «Применить» попробует внести. Порядок
-    проверок — как в review_pack.decisions; проверки core._apply_answers_files_locked и transcript.apply_review
+    проверок — как в review_pack.decisions; проверки core_apply._apply_locked и transcript.apply_review
     при внесении (правка человека, пересечения по времени, закрытое место и др.) чтение не повторяет — поэтому
     words_in_place говорит только о словах карточки."""
     aid = it.get("id")

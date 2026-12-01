@@ -294,6 +294,30 @@ class AgentLeavesToHuman(Base):
             self.assertEqual(self.place_of(jp, "r2")["status"], "human")
 
 
+class SpeakerCardTypedAnswers(Base):
+    def test_speaker_card_typed_answers(self):
+        questions = [{"id": "r2", "question": "Кто говорит «вот»?", "answer_mode": "speaker", "options": [AS_IS]}]
+        data = six.two_replies()
+        data["review"][1]["speaker"] = "Борис"
+        cases = [
+            ("это Анна", "Анна", None),
+            ("Борис говорит только слово «вот»", "Борис", True),
+            ("Борис: вот", "Борис", False),
+        ]
+        for text, expected_speaker, needs_human in cases:
+            with self.subTest(text=text), files("sqlite", data, questions) as (jp, md, version):
+                self.assertEqual(self.card(jp, "r2")["answer_mode"], "speaker")
+                self.save(jp, version, "r2", text=text)
+                core.apply_answers_files(jp, md)
+                words = [(s["speaker"], w["w"]) for s in transcript.load(jp)["segments"] for w in s["words"]]
+                self.assertEqual(words, [("Анна", "начало"), (expected_speaker, "вот"),
+                                         ("Борис", "дальше"), ("Борис", "та")])
+                if needs_human is not None:
+                    place = self.place_of(jp, "r2")
+                    self.assertEqual(place["status"] == "human", needs_human)
+                    self.assertEqual("подтверждения говорящего" in (place.get("note") or ""), needs_human)
+
+
 class ListenMismatch(Base):
     """К-3/К-4: кнопка прослушивания против слов интервала — свой исход и уточнение под карточкой."""
 

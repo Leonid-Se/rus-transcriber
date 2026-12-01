@@ -344,9 +344,6 @@ def operation_scope(store, actor_kind):
 @contextmanager
 def operation_for_document(document_path, actor_kind):
     store, binding = open_for_document(document_path)
-    if store is None:
-        yield None
-        return
     try:
         with operation_scope(store, actor_kind):
             yield binding
@@ -364,8 +361,6 @@ def current_operation_context(store):
 
 def context_for_document(document_path):
     store, binding = open_for_document(document_path)
-    if store is None:
-        return None
     try:
         return current_operation_context(store)
     finally:
@@ -533,8 +528,6 @@ def write_review_pack_state(document_path, state):
         draft["state"] = copy.deepcopy(state)
         return {"draft": True}
     store, binding = open_for_document(document_path)
-    if store is None:
-        return None
     try:
         expected, review, changed = _review_from_state(store, binding, state)
         context = current_operation_context(store)
@@ -631,12 +624,10 @@ def append_review_event(document_path, event, state=None):
 
     state — состояние пакета, когда событие меняет прослушанные отрезки (heard): тогда в той же транзакции
     пишется ревизия разбора. Если таблицы нет и резерв перед её созданием не удался — событие не записывается,
-    прослушанные отрезки записываются ревизией разбора, ответ несёт предупреждение. None — запись не в SQLite."""
+    прослушанные отрезки записываются ревизией разбора, ответ несёт предупреждение. state=None — прослушанные отрезки не изменились."""
     if answer_draft_for(document_path) is not None:
         raise RuntimeError("card events are not written inside an answer draft")
     store, binding = open_for_document(document_path)
-    if store is None:
-        return None
     try:
         recording_id = binding["recording_id"]
         context = current_operation_context(store)
@@ -662,8 +653,6 @@ def append_review_event(document_path, event, state=None):
 def save_conspect_files(document_path, files, *, create=False):
     """Зафиксировать пару файлов конспекта как ревизию SQLite-записи."""
     store, binding = open_for_document(document_path)
-    if store is None:
-        return None
     try:
         json_entries = [(Path(path), value) for path, value in files
                         if Path(path).name.endswith(".conspect.json")]
@@ -713,8 +702,6 @@ def save_conspect_files(document_path, files, *, create=False):
 def conspect_for_document(document_path, name):
     """Прочитать authoritative conspect revision, не полагаясь на materialized JSON."""
     store, binding = open_for_document(document_path)
-    if store is None:
-        return None
     try:
         for saved in store.list_conspects(binding["recording_id"]):
             if saved["name"] == name:

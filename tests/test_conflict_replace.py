@@ -1497,8 +1497,12 @@ class ConflictMCPCompatibilityTests(ScreenCase):
                     self.assertEqual((shown["materialized"], shown["outcome"]), (False, "later"))
                     self.assertIn(case.path.name, shown["reason"])
                     continue
-                self.assertTrue(answer.startswith("Ошибка:"), answer)
-                self.assertIn("synthetic busy file", answer)
+                # решение записано, файл свёртки нет: об этом сказано словами, без английской причины и путей
+                self.assertTrue(answer.startswith("Ошибка: Решение записано, но файл ещё не обновлён"), answer)
+                self.assertNotIn("synthetic busy file", answer)
+                self.assertNotIn("Errno", answer)
+                self.assertNotIn(case.path.name, answer)
+                self.assertEqual(core.list_conspect_conflicts(case.rid), [])      # решение действительно в базе
 
 
 class LegacyPromiseTests(ScreenCase):

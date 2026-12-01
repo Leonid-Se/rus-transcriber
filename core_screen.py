@@ -418,7 +418,9 @@ def restore_recording_revision(snapshot):
                                        snapshot["review_revision"])
     if current != snapshot:
         raise core.CoreError("состояние записи изменилось после запроса возврата")
+    import core_conflicts
     store = recordings.open_store()
+    recorded = False
     try:
         store.current_identity()
         documents.guard_before_write(store, snapshot["recording_id"])
@@ -427,6 +429,7 @@ def restore_recording_revision(snapshot):
             snapshot["expected_versions"], str(uuid.uuid4()), snapshot["context"],
             root_id=snapshot["root_id"],
             generated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        recorded = True
         completed = recordings.materialize_recording(store, snapshot["recording_id"])
         failure = documents.unsynced(store, snapshot["recording_id"], result["document_revision"], completed)
         result["materialized"] = failure is None
@@ -435,7 +438,10 @@ def restore_recording_revision(snapshot):
             result["reason"] = str(failure)
         return result
     except (OSError, ValueError, KeyError) as ex:
-        raise core.CoreError(f"возврат не выполнен или формирование не завершено: {ex}") from ex
+        if recorded:
+            raise core.CoreError("Версия возвращена в базе, но файл ещё не обновлён: "
+                                 + core_conflicts.failure_words(ex, True)) from ex
+        raise core.CoreError("Возврат не выполнен: " + core_conflicts.failure_words(ex, False)) from ex
     finally:
         store.close()
 

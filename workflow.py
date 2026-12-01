@@ -1058,7 +1058,7 @@ def _ensure_conspect_materialized(store, request):
     row = store.db.execute("SELECT current_revision FROM conspects WHERE conspect_id=?", (ident,)).fetchone()
     if row is None:
         raise storage.StorageError("сохранённый конспект отсутствует")
-    completed = recordings.materialize_conspects(store, request["recording_id"], conspect_id=ident)
+    completed = recordings.materialize_saved_conspect(store, request["recording_id"], ident)
     if (ident, row["current_revision"]) in completed:
         return
     state = store.db.execute("SELECT state FROM conspect_outbox WHERE conspect_id=? AND revision=?",
@@ -1633,7 +1633,7 @@ def _accept_model_result_once(store, request_id, result):
                          "(SELECT run_id FROM workflow_runs WHERE request_id=? AND kind='model' "
                          "AND state='completed') AND state='waiting_model'",
                          (now, request_id))
-    completed = recordings.materialize_conspects(store, request["recording_id"], conspect_id=conspect_id)
+    completed = recordings.materialize_saved_conspect(store, request["recording_id"], conspect_id)
     if (conspect_id, saved["conspect_revision"]) not in completed:
         raise storage.StorageError("конспект сохранён в БД; формирование файлов не завершено")
     return accepted
@@ -2012,7 +2012,7 @@ def repair_quotes(store, request_id, *, via, snapshot=None, allow_cloud_model=Fa
     finally:
         _record_cleanup_warnings(store, run_id, cleanup)
     if changed:
-        completed = recordings.materialize_conspects(store, request["recording_id"], conspect_id=conspect_id)
+        completed = recordings.materialize_saved_conspect(store, request["recording_id"], conspect_id)
         if (conspect_id, revision) not in completed:
             raise storage.StorageError("сохранено в базе; файлы свёртки не записаны: решите конфликт на экране")
     return {"request_id": request_id, **counts, "conspect_revision": revision}

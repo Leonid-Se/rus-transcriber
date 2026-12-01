@@ -1049,8 +1049,10 @@ class WorkerSnapshotTests(unittest.TestCase):
                 self.assertEqual(store.list_conspects(draft_id)[0]["context"]["actor_kind"], "human")
                 with mock.patch.object(settings.paths, "STATE_DB", base / "state.sqlite3"), \
                         mock.patch.object(conspect, "_write_files_raw", side_effect=OSError("synthetic disk error")):
-                    with self.assertRaises(OSError):
+                    with self.assertRaises(documents.NotSynced) as caught:   # понятная ошибка, не голый OSError
                         conspect.rerender(json_path, "Краткий")
+                self.assertIsInstance(caught.exception.__cause__, OSError)
+                self.assertIn("Свёртка записана в базу, но её файлы не обновлены", str(caught.exception))
                 pending = store.list_conspects(draft_id)[0]
                 self.assertEqual(pending["current_revision"], 4)
                 self.assertEqual(store.db.execute(
@@ -1071,8 +1073,9 @@ class WorkerSnapshotTests(unittest.TestCase):
 
                 with mock.patch.object(settings.paths, "STATE_DB", base / "state.sqlite3"), \
                         mock.patch.object(conspect, "_replace_bytes", side_effect=interrupt_replace):
-                    with self.assertRaisesRegex(OSError, "synthetic interruption"):
+                    with self.assertRaises(documents.NotSynced) as caught:
                         conspect.rerender(json_path, "Краткий")
+                self.assertRegex(str(caught.exception.__cause__), "synthetic interruption")
                 with mock.patch.object(settings.paths, "STATE_DB", base / "state.sqlite3"):
                     self.assertEqual(recordings.materialize_conspects(store, draft_id),
                                      [(pending["conspect_id"], 5)])

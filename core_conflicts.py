@@ -41,6 +41,16 @@ _KNOWN_CONFLICTS = {
     "restore copy requires explicit rebind": "Восстановленная копия требует явного подключения папок.",
     "external file too large to preserve; manual resolution required":
         "Файл слишком велик для сохранения копии: нужен отдельный ручной разбор.",
+    "external conspect file disappeared after confirmation":
+        "Файл свёртки пропал с прежнего места после того, как вы подтвердили решение по конфликту, и программа "
+        "его не записала. Откройте экран конфликтов (rt.py screen): у этого решённого конфликта скачайте "
+        "сохранённую копию («Скачать мою правку»), переименуйте её в имя пропавшего файла, положите в папку "
+        "записи и нажмите «Повторить».",
+    "external document disappeared after confirmation":
+        "Файл документа записи пропал с прежнего места после того, как вы подтвердили решение по конфликту, и "
+        "программа его не записала. Откройте экран конфликтов (rt.py screen): у этого решённого конфликта скачайте "
+        "сохранённую копию («Скачать мою правку»), переименуйте её в имя пропавшего файла, положите в папку "
+        "записи и нажмите «Повторить».",
 }
 
 
@@ -1769,9 +1779,29 @@ def list_document_conflicts(recording_id):
         store.close()
 
 
+def failure_words(ex, recorded):
+    """Причина сбоя для сообщения о решении или возврате: по-русски, без путей и без английского текста.
+
+    recorded — решение или возврат уже в базе: тогда говорим, что программа допишет файл."""
+    import recordings
+    if isinstance(ex, recordings.JournalStop):
+        return ("файлы свёртки менялись вне программы после прерванной записи (или повреждён журнал записи), и "
+                "программа не продолжает сама. Повтор не поможет, и на экране конфликтов такого случая нет: нужно "
+                "ручное восстановление файлов свёртки и журнала вне программы.")
+    if isinstance(ex, OSError):
+        words = ("с файлом или папкой не удалось работать (возможно, файл открыт в другой программе, защищён от "
+                 "записи или недоступен). Закройте программы, где открыты файлы записи, и повторите действие ")
+        if recorded:
+            return (words + "позже: программа допишет файл при следующей записи (или запустите "
+                    "sync_recording_documents).")
+        return words + "позже."
+    return explain_error(ex)
+
+
 def _resolve_for_agent(scope, recording_id, conflict_id):
     """MCP: после подтверждения в окне заменить файл версией программы. Ответ и ошибки прежние;
-    новое одно: если файла на месте нет, отказ до записи решения."""
+    новое одно: если файла на месте нет, отказ до записи решения. Сбой до записи решения — «Конфликт не
+    разрешён», после — «Решение записано, но файл ещё не обновлён» (решение уже в базе)."""
     import documents
     import recordings
     import storage
@@ -1781,6 +1811,7 @@ def _resolve_for_agent(scope, recording_id, conflict_id):
         owner = ("SELECT c.recording_id FROM conspect_conflicts f JOIN conspects c USING(conspect_id) "
                  "WHERE f.conflict_id=?")
     store = recordings.open_store()
+    recorded = False
     try:
         store.current_identity()
         found = store.db.execute(owner, (conflict_id,)).fetchone()
@@ -1798,6 +1829,7 @@ def _resolve_for_agent(scope, recording_id, conflict_id):
         if scope == "document":
             result = store.resolve_document_conflict(
                 conflict_id, str(uuid.uuid4()), recordings.operation_context(store, "human"), **extra)
+            recorded = True
             completed = recordings.materialize_recording(store, recording_id)
             failure = documents.unsynced(store, recording_id, result["document_revision"], completed)
             result["materialized"] = failure is None
@@ -1806,11 +1838,17 @@ def _resolve_for_agent(scope, recording_id, conflict_id):
         else:
             result = store.resolve_conspect_conflict(
                 conflict_id, str(uuid.uuid4()), recordings.operation_context(store, "human"), **extra)
+            recorded = True
             completed = recordings.materialize_conspects(store, recording_id, conspect_id=result["conspect_id"])
-            result["materialized"] = (result["conspect_id"], result["revision"]) in completed
+            failure = recordings.conspect_unsynced(store, result["conspect_id"], result["revision"], completed)
+            result["materialized"] = failure is None
+            if failure is not None:       # решение принято, файл не дописан: исход словами, а не голое false
+                result["outcome"], result["reason"] = failure.status, str(failure)
         return result
     except (OSError, ValueError, storage.StorageError) as ex:
-        raise core.CoreError(f"конфликт не разрешён или формирование не завершено: {ex}") from ex
+        if recorded:
+            raise core.CoreError("Решение записано, но файл ещё не обновлён: " + failure_words(ex, True)) from ex
+        raise core.CoreError("Конфликт не разрешён: " + failure_words(ex, False)) from ex
     finally:
         store.close()
 

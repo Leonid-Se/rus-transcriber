@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import core
+import documents
 import model_tasks
 import recordings
 import storage
@@ -208,8 +209,10 @@ class WorkflowTests(unittest.TestCase):
         answer = {"source_revision": task["source_revision"],
                   "sections": [{"text": "Краткий итог.", "evidence": [task["words"][0]["word_id"]]}]}
         with mock.patch("recordings.materialize_conspects", side_effect=OSError("synthetic failure")):
-            with self.assertRaises(OSError):
+            with self.assertRaises(documents.NotSynced) as caught:     # понятная ошибка программы, не голый OSError
                 workflow.accept_model_result(self.store, request, answer)
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+        self.assertIn("Свёртка записана в базу, но её файлы не обновлены", str(caught.exception))
         self.assertEqual(workflow.get(self.store, request)["state"], "completed")
         workflow.accept_model_result(self.store, request, answer)
         self.assertEqual(len(self.store.list_conspects(recording)), 1)

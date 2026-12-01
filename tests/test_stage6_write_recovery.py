@@ -14,11 +14,13 @@ import json
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 import conspect
 import core
+import documents
 import paths
 import recordings
 import review_answers
@@ -246,6 +248,16 @@ class ConspectExportRecovery(unittest.TestCase):
 
         return patch.object(os, "replace", side_effect=replace)
 
+    @contextmanager
+    def export_fails(self):
+        """Сбой записи файлов после фиксации ревизии в базе: понятная ошибка программы (NotSynced), причина — OSError.
+        Раньше наружу уходил голый OSError; состояние файлов, журнала и базы проверяют сами тесты."""
+        with self.assertRaises(documents.NotSynced) as caught:
+            yield
+        self.assertIsInstance(caught.exception.__cause__, OSError)
+        self.assertEqual(caught.exception.status, "error")
+        self.assertIn("Свёртка записана в базу, но её файлы не обновлены", str(caught.exception))
+
     def outbox(self, jp):
         store, _ = recordings.open_for_document(jp)
         try:
@@ -281,7 +293,7 @@ class ConspectExportRecovery(unittest.TestCase):
         for fail_at in (1, 2, 3):
             with self.subTest(fail_at=fail_at), tempfile.TemporaryDirectory() as directory:
                 _, jp, cj, cm, old = self.start(directory)
-                with self.fail_replace(lambda name, n: n == fail_at), self.assertRaises(OSError):
+                with self.fail_replace(lambda name, n: n == fail_at), self.export_fails():
                     conspect.rerender(jp, self.NAME)
                 new = self.saved(jp)
                 self.assertEqual(new["revision"], 2)
@@ -304,7 +316,7 @@ class ConspectExportRecovery(unittest.TestCase):
                 shared_store(self, directory)
                 jp, _, _ = DB.new_record(self, {"segments": [], "review": []}, directory, "demo")
                 cj, cm = conspect.path_for(jp, self.NAME)
-                with self.fail_replace(lambda name, n: n == fail_at), self.assertRaises(OSError):
+                with self.fail_replace(lambda name, n: n == fail_at), self.export_fails():
                     conspect.save_linked(jp, self.NAME, "Первый текст")
                 self.assertTrue(conspect._journal_path(jp).exists())
                 self.assertEqual((cj.exists(), cm.exists()), (fail_at == 3, False))   # прерывание достигнуто
@@ -354,7 +366,7 @@ conspect.rerender(sys.argv[1], "demo")
         for edited in ("json", "md"):
             with self.subTest(edited=edited), tempfile.TemporaryDirectory() as directory:
                 _, jp, cj, cm, old = self.start(directory)
-                with self.fail_replace(lambda name, n: n == 3), self.assertRaises(OSError):
+                with self.fail_replace(lambda name, n: n == 3), self.export_fails():
                     conspect.rerender(jp, self.NAME)
                 path = {"json": cj, "md": cm}[edited]
                 path.write_bytes(b"external-edit")
@@ -374,7 +386,7 @@ conspect.rerender(sys.argv[1], "demo")
         """Было: сбой самого отката оставляет журнал, повторный откат возвращает пару. Теперь выгрузка дописывается."""
         with tempfile.TemporaryDirectory() as directory:
             _, jp, cj, cm, old = self.start(directory)
-            with self.fail_replace(lambda name, n: n == 3), self.assertRaises(OSError):
+            with self.fail_replace(lambda name, n: n == 3), self.export_fails():
                 conspect.rerender(jp, self.NAME)
             with self.fail_replace(lambda name, n: name.endswith(".conspect.md")), self.assertRaises(OSError):
                 self.recover(jp)
@@ -394,7 +406,7 @@ conspect.rerender(sys.argv[1], "demo")
         """Было: следующая публичная запись сперва откатывает прерванную. Теперь — следующая пересборка конспекта."""
         with tempfile.TemporaryDirectory() as directory:
             _, jp, cj, cm, old = self.start(directory)
-            with self.fail_replace(lambda name, n: n == 3), self.assertRaises(OSError):
+            with self.fail_replace(lambda name, n: n == 3), self.export_fails():
                 conspect.rerender(jp, self.NAME)
             self.assertTrue(conspect._journal_path(jp).exists())
             events = []
@@ -427,7 +439,7 @@ conspect.rerender(sys.argv[1], "demo")
             shared_store(self, directory)
             jp, _, _ = DB.new_record(self, {"segments": [], "review": []}, directory, "demo")
             cj, cm = conspect.path_for(jp, self.NAME)
-            with self.fail_replace(lambda name, n: n == 3), self.assertRaises(OSError):
+            with self.fail_replace(lambda name, n: n == 3), self.export_fails():
                 conspect.save_linked(jp, self.NAME, "Первый текст")
             self.assertTrue(conspect._journal_path(jp).exists())
             self.assertTrue(cj.exists())

@@ -94,7 +94,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.01.3"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.01.4"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -817,7 +817,17 @@ def conspect_link(job_id: str, conspect_text: str, name: str = "конспект
     s = _status(job_id)
     if not s or s.get("state") != "done" or "json" not in s:
         return "Расшифровка не найдена или ещё не готова"
-    return json.dumps(conspect.save_linked(s["json"], name, conspect_text), ensure_ascii=False, indent=1)
+    try:
+        return json.dumps(conspect.save_linked(s["json"], name, conspect_text), ensure_ascii=False, indent=1)
+    except storage.Conflict as ex:
+        if str(ex) == "conspect already exists":
+            return ("Ошибка: конспект с таким названием уже есть (возможно, он сохранён при прошлой попытке, "
+                    "а сбой случился при записи его файлов). Прочитать его или пересобрать из текущей "
+                    "стенограммы можно через conspect_render с тем же названием; чтобы сохранить новый "
+                    "текст отдельно, повторите conspect_link с другим названием.")
+        return f"Ошибка: {core.say_error(ex)}"
+    except (storage.StorageError, ValueError, OSError) as ex:
+        return f"Ошибка: {core.say_error(ex)}"
 
 
 @mcp.tool()
@@ -829,12 +839,15 @@ def conspect_render(job_id: str, name: str = "конспект", include_markdow
     s = _status(job_id)
     if not s or s.get("state") != "done" or "json" not in s:
         return "Расшифровка не найдена или ещё не готова"
-    rep = conspect.rerender(s["json"], name)
-    if include_markdown:
-        for k, r in rep.items():
-            if isinstance(r, dict) and r.get("conspect_md"):
-                r["markdown"] = Path(r["conspect_md"]).read_text(encoding="utf-8")
-    return json.dumps(rep, ensure_ascii=False, indent=1)
+    try:
+        rep = conspect.rerender(s["json"], name)
+        if include_markdown:
+            for k, r in rep.items():
+                if isinstance(r, dict) and r.get("conspect_md"):
+                    r["markdown"] = Path(r["conspect_md"]).read_text(encoding="utf-8")
+        return json.dumps(rep, ensure_ascii=False, indent=1)
+    except (storage.StorageError, ValueError, OSError) as ex:
+        return f"Ошибка: {core.say_error(ex)}"
 
 
 @mcp.tool()

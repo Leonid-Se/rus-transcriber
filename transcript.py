@@ -986,6 +986,9 @@ def _refresh_conspects(json_path):
         import conspect
         return conspect.rerender(json_path)
     except Exception as ex:
+        import documents
+        if isinstance(ex, documents.NotSynced):     # свёртка в базе, файлы не обновлены: сказано словами, без имени класса
+            return {"error": str(ex)}
         return {"error": f"{type(ex).__name__}: {ex}"}
 
 

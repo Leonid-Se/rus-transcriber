@@ -1460,22 +1460,6 @@ class BackendSelectionTests(unittest.TestCase):
         for filename in ("recordings.py", "storage.py", "documents.py"):
             self.assertIn(filename, shipped)
 
-    def test_sqlite_backend_requires_explicit_initialized_store(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            db_path = root / "state.sqlite3"
-            config = root / "config.json"
-            with mock.patch.object(settings.paths, "STATE_DB", db_path), \
-                    mock.patch.object(settings.paths, "CONFIG_FILE", config), \
-                    mock.patch.object(settings.paths, "DATA_DIR", root):
-                with self.assertRaises(storage.StorageError):
-                    settings.set_recording_backend("sqlite")
-                self.assertFalse(config.exists())        # отказ ничего не записал (умолчание — уже sqlite, У-2б)
-                store = recordings.initialize_store(db_path, display_name="Синтетический")
-                store.close()
-                settings.set_recording_backend("sqlite")
-                self.assertEqual(settings.recording_backend(), "sqlite")
-
     def test_worker_adapter_commits_before_materializing(self):
         import worker
 

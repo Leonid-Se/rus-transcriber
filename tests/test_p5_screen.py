@@ -21,7 +21,6 @@ import documents
 import model_tasks
 import paths
 import recordings
-import settings
 import storage
 import workflow
 
@@ -320,14 +319,12 @@ class ScreenRecordingListTests(unittest.TestCase):
     def test_without_store_the_list_explains_why_it_is_empty(self):
         self.store.close()
         (self.base / "state.sqlite3").unlink()
-        with mock.patch.object(settings, "recording_backend", return_value="legacy_files"):
-            listed = core_screen.recording_list()
+        listed = core_screen.recording_list()
         self.assertEqual((listed["available"], listed["items"], listed["total"]), (False, [], 0))
         self.assertIn("Базы записей ещё нет", listed["reason"])
         self.assertIn("rt.py legacy-read", listed["reason"])          # переноса нет (У-1), только чтение
         self.assertNotIn("legacy-migration", listed["reason"])
-        with mock.patch.object(settings, "recording_backend", return_value="sqlite"):
-            self.assertNotIn("в файлах", core_screen.recording_list()["reason"])
+        self.assertNotIn("в файлах", core_screen.recording_list()["reason"])
 
     def test_empty_store_lists_nothing(self):
         listed = core_screen.recording_list()
@@ -922,8 +919,7 @@ class P5ScreenHTTPTests(unittest.TestCase):
         started = {"request_id": "new", "job_id": "j"}
         for bad in ("yes", None, 1):
             self.assertEqual(self.post("api/launch/again", {"request_id": request, "allow_cloud_model": bad})[0], 400)
-        with mock.patch.object(core, "start_workflow", return_value=dict(started)) as start, \
-                mock.patch.object(settings, "recording_backend", return_value="sqlite"):
+        with mock.patch.object(core, "start_workflow", return_value=dict(started)) as start:
             status, done = self.post("api/launch/again", {"request_id": request, "allow_cloud_model": False})
             self.assertEqual(status, 200)
             self.assertEqual((done["request_id"], done["replaced_request_id"]), ("new", request))
@@ -946,8 +942,7 @@ class P5ScreenHTTPTests(unittest.TestCase):
         self.assertEqual(self.get(f"api/status?request_id={request}")[1]["state"], "interrupted")
         question = {"text": "Запись лежит в облачной папке.", "client": "x", "scopes": [], "folder": "f",
                     "folder_path": "p"}
-        with mock.patch.object(settings, "recording_backend", return_value="sqlite"), \
-                mock.patch.object(core, "_cloud_require", side_effect=core.CloudQuestion(question)), \
+        with mock.patch.object(core, "_cloud_require", side_effect=core.CloudQuestion(question)), \
                 mock.patch.object(core, "start_workflow") as start:
             status, error = self.post("api/launch/again", {"request_id": request, "allow_cloud_model": False})
             self.assertEqual(status, 400)

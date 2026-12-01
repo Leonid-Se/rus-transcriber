@@ -29,7 +29,6 @@ import core  # noqa: E402
 import documents  # noqa: E402
 import paths  # noqa: E402
 import recordings  # noqa: E402
-import settings  # noqa: E402
 import storage  # noqa: E402
 import transcript  # noqa: E402
 
@@ -72,9 +71,7 @@ class Fixture(unittest.TestCase):
         self.jobs = self.root / "jobs"
         self.jobs.mkdir()
         self.legacy = self.root / "meeting.transcript.json"
-        self.backend = "sqlite"
-        for item in (patch.object(paths, "STATE_DB", self.db), patch.object(core, "JOBS", self.jobs),
-                     patch.object(settings, "recording_backend", side_effect=lambda: self.backend)):
+        for item in (patch.object(paths, "STATE_DB", self.db), patch.object(core, "JOBS", self.jobs)):
             item.start()
             self.addCleanup(item.stop)
 

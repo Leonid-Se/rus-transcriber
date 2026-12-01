@@ -126,17 +126,11 @@ def recording_list():
     Сводка без текста, имён говорящих и путей к аудио (только имя файла). Не больше RECORDING_LIST_LIMIT строк."""
     import paths
     import recordings
-    import settings
-    try:
-        backend = settings.recording_backend()
-    except ValueError:
-        backend = None
     if not Path(paths.STATE_DB).is_file():
-        # S281-1: признак — «базы нет», не recording_backend() (он после У-2б всегда sqlite)
         reason = ("Базы записей ещё нет: показывать нечего. Записи прежнего файлового режима здесь не видны: "
                   + recordings.LEGACY_FILES_HINT + ".")
         return {"available": False, "items": [], "total": 0, "truncated": False, "reason": reason,
-                "backend": backend}
+                "backend": "sqlite"}
     store = recordings.open_store(readonly=True)    # только чтение (query_only)
     try:
         store.current_identity()
@@ -151,7 +145,7 @@ def recording_list():
             if store.db.in_transaction:
                 store.db.execute("ROLLBACK")
         return {"available": True, "items": items, "total": total, "truncated": total > len(items),
-                "reason": None, "backend": backend}
+                "reason": None, "backend": "sqlite"}
     finally:
         store.close()
 

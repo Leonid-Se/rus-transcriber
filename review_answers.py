@@ -482,7 +482,7 @@ def _reject_keep(store, ans, why):
 
 
 def _add_answers(json_path, answers, source, trusted_actor="unknown"):
-    """Сводит ответы в answers.json. answers: [{id, version, kind|option|text|audio, ts?}].
+    """Сохраняет ответы на карточки в базе записей. answers: [{id, version, kind|option|text|audio, ts?}].
     Голосовые ответы без текста распознаются GigaAM (отдельный процесс) и сопоставляются с вариантами."""
     import recordings
     context = recordings.context_for_document(json_path)
@@ -524,11 +524,8 @@ def _add_answers(json_path, answers, source, trusted_actor="unknown"):
         ans = {"id": aid, "version": a["version"], "source": source, "ts": a.get("ts") or _now()}
         if card_rev(it) != 1:
             ans["rev"] = card_rev(it)        # ответ без rev — к первой редакции (answer_is_current)
-        if context is not None:
-            ans.update(actor_kind=context["actor_kind"], author_ref=context["author_ref"],
-                       initiated_by=context["initiated_by"])
-        else:
-            ans["actor_kind"] = trusted_actor
+        ans.update(actor_kind=context["actor_kind"], author_ref=context["author_ref"],
+                   initiated_by=context["initiated_by"])
         if it.get("diagnostic_id"):
             ans["diagnostic_id"] = it["diagnostic_id"]
         if isinstance(a.get("text"), str):          # пометки сомнения ⟦…⟧ из скопированной стенограммы

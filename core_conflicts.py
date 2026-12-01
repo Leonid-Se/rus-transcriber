@@ -297,22 +297,16 @@ def list_all_conflicts():
     """Открытые и решённые конфликты всей базы для экрана; ничего не пишет и не требует запроса."""
     import paths
     import recordings
-    import settings
-    try:
-        backend = settings.recording_backend()
-    except ValueError:
-        backend = None
     if not Path(paths.STATE_DB).is_file():
-        # S281-1: признак — «базы нет»; файлового режима записи после У-2б нет, старые файлы только читаются
         reason = ("Базы записей ещё нет: конфликтов нет, показывать нечего. Записи прежнего файлового режима "
                   "здесь не видны: " + recordings.LEGACY_FILES_HINT + ".")
-        return {"available": False, "items": [], "reason": reason, "backend": backend}
+        return {"available": False, "items": [], "reason": reason, "backend": "sqlite"}
     store = recordings.open_store()
     try:
         store.current_identity()
         by_scope = {scope: _conflict_rows(store, scope) for scope in CONFLICT_SCOPES}
         cache = {}
-        return {"available": True, "reason": None, "backend": backend,
+        return {"available": True, "reason": None, "backend": "sqlite",
                 "items": [_conflict_item(store, row, rows, cache) for rows in by_scope.values() for row in rows]}
     finally:
         store.close()

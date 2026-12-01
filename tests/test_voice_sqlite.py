@@ -27,7 +27,6 @@ import documents  # noqa: E402
 import core_voices  # noqa: E402
 import paths  # noqa: E402
 import recordings  # noqa: E402
-import settings  # noqa: E402
 import storage  # noqa: E402
 import transcript  # noqa: E402
 import voice_sources  # noqa: E402
@@ -451,8 +450,7 @@ class ManualSqlitePath(SyntheticStore):
         self.assertEqual(voices.load_profile(self.profile_path)["speakers"]["Анна"]["parts"], {})
 
     def test_old_job_id_redirects_only_to_single_unchanged_copy(self):
-        with patch.object(settings, "recording_backend", return_value="sqlite"), \
-                patch.object(core, "job_json", return_value=(str(self.legacy_path), None)):
+        with patch.object(core, "job_json", return_value=(str(self.legacy_path), None)):
             snapshot = core.prepare_voice_action("old-job")
             self.assertEqual(snapshot["report"]["source"]["redirected_from"], self.legacy_path.name)
             self.assertEqual(snapshot["source_ref"], self.ref)
@@ -464,8 +462,7 @@ class ManualSqlitePath(SyntheticStore):
                 core.preview_voice_learning("old-job")
         lonely = self.root / "other.transcript.json"
         lonely.write_text(json.dumps(legacy_data(self.audio)), encoding="utf-8")
-        with patch.object(settings, "recording_backend", return_value="sqlite"), \
-                patch.object(core, "job_json", return_value=(str(lonely), None)), \
+        with patch.object(core, "job_json", return_value=(str(lonely), None)), \
                 self.assertRaisesRegex(core.CoreError, r"нет единственной копии в базе \(найдено 0\)"):
             core.preview_voice_learning("old-job")
 
@@ -477,7 +474,7 @@ class ManualSqlitePath(SyntheticStore):
         (jobs / f"{job_id}.json").write_text(json.dumps(
             {"state": "done", "kind": "transcribe", "file": str(self.audio), "json": str(self.legacy_path)},
             ensure_ascii=False), encoding="utf-8")
-        with patch.object(settings, "recording_backend", return_value="sqlite"), patch.object(core, "JOBS", jobs):
+        with patch.object(core, "JOBS", jobs):
             self.assertEqual(core.job_status(job_id)["recording_id"], self.rid)
             snapshot = core.prepare_voice_action(job_id)
         self.assertEqual(snapshot["source_ref"], self.ref)
@@ -527,8 +524,7 @@ class AutoLearnSqlite(SyntheticStore):
             ensure_ascii=False), encoding="utf-8")
         self.profile_path = self.group / "voices.json"
         for item in (patch.object(paths, "STATE_DB", self.db), patch.object(paths, "GROUPS", self.groups),
-                     patch.object(paths, "JOBS", self.root / "jobs"),
-                     patch.object(settings, "recording_backend", return_value="sqlite")):
+                     patch.object(paths, "JOBS", self.root / "jobs")):
             item.start()
             self.addCleanup(item.stop)
 

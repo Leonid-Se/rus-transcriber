@@ -71,8 +71,7 @@ class WorkflowTransitionTests(unittest.TestCase):
                           "steps": [("asr", "running", None)]})
 
     def test_launch_failure_marks_running_asr_interrupted(self):
-        with self.open_store(), mock.patch("settings.recording_backend", return_value="sqlite"), \
-                mock.patch.object(core, "start_transcription", side_effect=OSError("synthetic spawn failure")):
+        with self.open_store(), mock.patch.object(core, "start_transcription", side_effect=OSError("synthetic spawn failure")):
             started = core.start_workflow(self.source)
         self.assertEqual(started["state"], "interrupted")
         self.assertEqual(started["note"], "Исход запуска неизвестен; автоматический повтор отключён.")

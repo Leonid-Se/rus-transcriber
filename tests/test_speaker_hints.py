@@ -84,7 +84,7 @@ class StartWorkflowTests(unittest.TestCase):
         if hints is not None:
             hints = product_policy.normalize_speaker_hints(hints)
         policy = {"speaker_hints": hints} if hints is not None else {}
-        with mock.patch.object(core.settings, "recording_backend", return_value="sqlite"),              mock.patch("recordings.open_store"), mock.patch("workflow.create", return_value="r"),              mock.patch("workflow.claim_start", return_value="j"),              mock.patch("workflow.get", return_value={"source": "a.wav", "context": {}, "policy": policy}),              mock.patch.object(paths, "list_groups", return_value=list(groups)),              mock.patch.object(core, "start_transcription") as start:
+        with mock.patch("recordings.open_store"), mock.patch("workflow.create", return_value="r"),              mock.patch("workflow.claim_start", return_value="j"),              mock.patch("workflow.get", return_value={"source": "a.wav", "context": {}, "policy": policy}),              mock.patch.object(paths, "list_groups", return_value=list(groups)),              mock.patch.object(core, "start_transcription") as start:
             result = core.start_workflow("a.wav", policy)
         return result, start
 
@@ -125,8 +125,7 @@ class LaunchArgsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             audio = Path(d) / "a.wav"
             audio.touch()
-            with mock.patch.object(core.settings, "recording_backend", return_value="sqlite"), \
-                 mock.patch("recordings.open_store"), \
+            with mock.patch("recordings.open_store"), \
                  mock.patch.object(core, "launch", return_value="j") as launch:
                 core.start_transcription(audio, workflow_context={"x": 1}, **kw)
                 return launch.call_args.args[1]

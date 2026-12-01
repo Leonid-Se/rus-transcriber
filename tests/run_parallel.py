@@ -27,15 +27,10 @@
 `tests/parallel_durations.json` (только для баланса: устаревшая таблица портит скорость, не результат);
 обновить: `--update-table` (после прогона) или `--table-from ЖУРНАЛ` (из сохранённого вывода с `--durations`).
 
-Запись в файловом режиме (`legacy_files`) будет убрана. В таблице два столбца: `modules` — секунды сейчас,
-`after_legacy_removal` — оценка после ухода этого режима; раскладка строится по их среднему, поэтому ровна и до, и
-после. Оценка считается при пересчёте таблицы по тексту тестов (`classify_tests`): тест, гоняющий оба режима, даёт
-после ухода долю SQLITE_COST/(1+SQLITE_COST) своего времени; тест только для файлового режима — 0; остальные — как были.
-Когда `legacy_files` из тестов исчезнет, пересчёт сам даст «после» = «сейчас» (одна команда, без ручной правки).
-`--plan` печатает раскладку и ожидаемую нагрузку групп в обоих состояниях, ничего не запуская.
+
+`--plan` печатает раскладку и ожидаемую нагрузку групп, ничего не запуская.
 """
 import argparse
-import ast
 import fnmatch
 import json
 import os
@@ -62,7 +57,6 @@ SUMMARY_STATUS = re.compile(r"^(OK|FAILED)(?: \((.*)\))?\s*$", re.M)
 SETUP_SKIPPED = re.compile(r"(setUpClass|setUpModule) \(([\w.]+)\) \.\.\. skipped")
 DURATION_LINE = re.compile(r"(?:^|\s)(\d+\.\d+)s\s+\S+ \(([\w.]+)\)\s*$", re.M)
 DATA_SUBDIR = "data"                  # папка данных группы внутри её TEMP
-SQLITE_COST = 4.5                     # цена варианта в режиме sqlite к варианту legacy_files (К-2 плана: 0,42 против 0,09 с)
 
 
 # ---------- модули и раскладка ----------
@@ -95,23 +89,14 @@ def load_table(path):
     return _seconds(data.get("modules")), [list(g) for g in (data.get("together") or []) if isinstance(g, list)]
 
 
-def load_after(path):
-    """Оценка секунд по модулям после ухода режима legacy_files (пусто, если в таблице её нет)."""
-    return _seconds(_read_table(path).get("after_legacy_removal"))
+def plan_groups(modules, seconds, jobs, together=(), seed=None):
+    """Делит модули на группы по ожидаемому времени; пустые группы исключаются.
 
-
-def plan_groups(modules, seconds, jobs, together=(), seed=None, after=None):
-    """Делит модули на группы по ожидаемому времени. -> список списков имён (пустых групп нет).
-
-    Два состояния набора: «сейчас» (`seconds`) и «после ухода legacy_files» (`after`, если дана). Кусок ставится в ту
-    группу, где после него наибольшая нагрузка в любом из двух состояний меньше всего (при одном состоянии это
-    правило «в самую лёгкую группу»). Куски идут от самого тяжёлого, а затем перестановками и переносами убирается
-    остаточный перекос в обоих состояниях — состав групп детерминирован и не зависит от seed. Seed перемешивает только
-    порядок модулей внутри каждой группы (скрытая зависимость соседей по набору проявится, а нагрузка групп не меняется)."""
+    Сначала каждый кусок идёт в самую лёгкую группу, затем переносы и обмены уменьшают перекос.
+    Seed меняет порядок модулей внутри групп, а состав групп остаётся детерминированным."""
     known = [seconds[m] for m in modules if m in seconds]
     default = (sum(known) / len(known)) if known else 1.0
     now = {m: seconds.get(m, default) for m in modules}
-    then = {m: (after or {}).get(m, now[m]) for m in modules}
     left, units = set(modules), []
     for glue in together:
         part = [m for m in glue if m in left]
@@ -120,23 +105,19 @@ def plan_groups(modules, seconds, jobs, together=(), seed=None, after=None):
             left -= set(part)
     units += [[m] for m in sorted(left)]
     jobs = max(1, min(jobs, len(units)))
-    weight = {tuple(u): (sum(now[m] for m in u), sum(then[m] for m in u)) for u in units}
-    units.sort(key=lambda u: (-max(weight[tuple(u)]), u[0]))
-    groups, load = [[] for _ in range(jobs)], [[0.0, 0.0] for _ in range(jobs)]
+    weight = {tuple(u): sum(now[m] for m in u) for u in units}
+    units.sort(key=lambda u: (-weight[tuple(u)], u[0]))
+    groups, load = [[] for _ in range(jobs)], [0.0] * jobs
     for unit in units:
-        a, b = weight[tuple(unit)]
-        score = [max(load[i][0] + a, load[i][1] + b) for i in range(jobs)]
-        i = score.index(min(score))
-        groups[i].append(unit)
-        load[i][0] += a
-        load[i][1] += b
+        index = load.index(min(load))
+        groups[index].append(unit)
+        load[index] += weight[tuple(unit)]
 
     def cost(loads):
-        return (max(max(x[0] for x in loads), max(x[1] for x in loads)),
-                sum(x[0] ** 2 + x[1] ** 2 for x in loads))
+        return max(loads), sum(value ** 2 for value in loads)
 
     for _ in range(200):                         # доводка: перенос или обмен кусков, пока что-то улучшается
-        loads = [[sum(weight[tuple(u)][0] for u in g), sum(weight[tuple(u)][1] for u in g)] for g in groups]
+        loads = [sum(weight[tuple(u)] for u in g) for g in groups]
         best, move = cost(loads), None
         for gi in range(jobs):
             for ui, u in enumerate(groups[gi]):
@@ -144,16 +125,16 @@ def plan_groups(modules, seconds, jobs, together=(), seed=None, after=None):
                 for gj in range(jobs):
                     if gj == gi:
                         continue
-                    trial = [x[:] for x in loads]
-                    trial[gi] = [trial[gi][0] - wu[0], trial[gi][1] - wu[1]]
-                    trial[gj] = [trial[gj][0] + wu[0], trial[gj][1] + wu[1]]
+                    trial = loads.copy()
+                    trial[gi] -= wu
+                    trial[gj] += wu
                     if len(groups[gi]) > 1 and cost(trial) < best:
                         best, move = cost(trial), ("move", gi, ui, gj, None)
                     for vi, v in enumerate(groups[gj]):
                         wv = weight[tuple(v)]
-                        swap = [x[:] for x in loads]
-                        swap[gi] = [swap[gi][0] - wu[0] + wv[0], swap[gi][1] - wu[1] + wv[1]]
-                        swap[gj] = [swap[gj][0] + wu[0] - wv[0], swap[gj][1] + wu[1] - wv[1]]
+                        swap = loads.copy()
+                        swap[gi] += wv - wu
+                        swap[gj] += wu - wv
                         if cost(swap) < best:
                             best, move = cost(swap), ("swap", gi, ui, gj, vi)
         if not move:
@@ -226,64 +207,21 @@ def module_durations(text):
     return out
 
 
-def classify_tests(tests_dir):
-    """Тесты, связанные с режимом legacy_files, по тексту тестов. -> {модуль.Класс.тест: "both" | "legacy"}.
-
-    "both" — тест гоняет оба режима (`BACKENDS` или оба названия режимов в теле, в том числе через помощник
-    класса или модуля); "legacy" — только файловый режим (название в теле или `backend = "legacy_files"` у класса)."""
-    result = {}
-    for path in sorted(Path(tests_dir).glob(PATTERN)):
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (OSError, SyntaxError, ValueError):
-            continue
-
-        def facts(fn):
-            strings = {n.value for n in ast.walk(fn) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
-            names = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)}
-            calls = {n.func.attr for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
-            calls |= {n.func.id for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-            both = "BACKENDS" in names or ("legacy_files" in strings and "sqlite" in strings)
-            return both, "legacy_files" in strings, calls
-
-        module_funcs = {n.name: facts(n) for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-        for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
-            pinned = any(isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "backend" for t in n.targets)
-                         and isinstance(n.value, ast.Constant) and n.value.value == "legacy_files" for n in cls.body)
-            funcs = {n.name: facts(n) for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-            both_by_helper = {name for name, (b, _l, _c) in {**module_funcs, **funcs}.items() if b}
-            for name, (b, legacy, calls) in funcs.items():
-                if not name.startswith("test"):
-                    continue
-                if b or (calls & both_by_helper):
-                    result[f"{path.stem}.{cls.name}.{name}"] = "both"
-                elif legacy or pinned:
-                    result[f"{path.stem}.{cls.name}.{name}"] = "legacy"
-    return result
+def build_table(test_times, together=()):
+    """Таблица длительностей модулей из секунд по тестам."""
+    seconds = {}
+    for test_id, duration in test_times.items():
+        module = test_id.split(".")[0]
+        seconds[module] = seconds.get(module, 0.0) + duration
+    return {"modules": {module: round(value, 1) for module, value in sorted(seconds.items())},
+            "together": [list(group) for group in together]}
 
 
-def build_table(test_times, tests_dir, together=()):
-    """Таблица длительностей из секунд по тестам: `modules` (сейчас) и `after_legacy_removal` (оценка)."""
-    kinds = classify_tests(tests_dir)
-    now, after = {}, {}
-    for test_id, secs in test_times.items():
-        mod = test_id.split(".")[0]
-        keep = {"both": SQLITE_COST / (1 + SQLITE_COST), "legacy": 0.0}.get(kinds.get(test_id), 1.0)
-        now[mod] = now.get(mod, 0.0) + secs
-        after[mod] = after.get(mod, 0.0) + secs * keep
-    return {"modules": {m: round(v, 1) for m, v in sorted(now.items())},
-            "after_legacy_removal": {m: round(after[m], 1) for m in sorted(after)},
-            "together": [list(g) for g in together]}
-
-
-def keep_old_seconds(table, seconds, after, modules):
-    """Модуль набора, которого не было в журнале, остаётся с прежними числами; модуль, которого в наборе уже нет
-    (удалён или переименован), из таблицы уходит."""
-    for m in set(seconds) & set(modules) - set(table["modules"]):
-        table["modules"][m] = round(seconds[m], 1)
-        table["after_legacy_removal"][m] = round(after.get(m, seconds[m]), 1)
-    for section in ("modules", "after_legacy_removal"):
-        table[section] = {m: v for m, v in table[section].items() if m in modules}
+def keep_old_seconds(table, seconds, modules):
+    """Сохраняет прежнее время для модулей вне журнала и исключает удалённые модули."""
+    for module in set(seconds) & set(modules) - set(table["modules"]):
+        table["modules"][module] = round(seconds[module], 1)
+    table["modules"] = {module: value for module, value in table["modules"].items() if module in modules}
     return table
 
 
@@ -487,33 +425,30 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
     py = sys.executable
 
     seconds, together = load_table(table_path)
-    after = load_after(table_path)
     if args.table_from:
         times = test_durations(Path(args.table_from).read_text(encoding="utf-8", errors="replace"))
         if not times:
             print("в журнале нет блока «Slowest test durations»: запустите с --durations", file=out)
             return 2
-        table = build_table(times, tests_dir, together)
-        keep_old_seconds(table, seconds, after, modules)
+        table = build_table(times, together)
+        keep_old_seconds(table, seconds, modules)
         write_table(table_path, table)
-        print(f"таблица пересчитана из журнала: {len(table['modules'])} модулей, {sum(table['modules'].values()):.0f} с "
-              f"сейчас, {sum(table['after_legacy_removal'].values()):.0f} с после ухода legacy_files (оценка)", file=out)
+        print(f"таблица пересчитана из журнала: {len(table['modules'])} модулей, "
+              f"{sum(table['modules'].values()):.0f} с", file=out)
         return 0
     if args.plan:
-        plan = plan_groups(modules, seconds, jobs, together, seed, after)
-
-        def load(g, table):
-            return sum(table.get(m, seconds.get(m, 0.0)) for m in g)
-        for i, g in enumerate(plan, 1):
-            print(f"g{i}: модулей {len(g)}, сейчас {load(g, seconds):.0f} с, после ухода legacy_files "
-                  f"{load(g, after):.0f} с (оценка)", file=out)
-        print(f"самая длинная группа: сейчас {max(load(g, seconds) for g in plan):.0f} с, "
-              f"после {max(load(g, after) for g in plan):.0f} с", file=out)
+        plan = plan_groups(modules, seconds, jobs, together, seed)
+        known = [seconds[module] for module in modules if module in seconds]
+        default = sum(known) / len(known) if known else 1.0
+        loads = [sum(seconds.get(module, default) for module in group) for group in plan]
+        for i, (group, load) in enumerate(zip(plan, loads), 1):
+            print(f"g{i}: модулей {len(group)}, {load:.0f} с", file=out)
+        print(f"самая длинная группа: {max(loads):.0f} с", file=out)
         return 0
     if args.sequential:
         groups = []
     else:
-        groups = plan_groups(modules, seconds, jobs, together, seed, after)
+        groups = plan_groups(modules, seconds, jobs, together, seed)
         if mutate:
             groups = mutate(groups)
         plan_problems = verify_plan(modules, groups)
@@ -609,8 +544,8 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
             times = {}
             for r in runs:
                 times.update(test_durations(r.output))
-            table = build_table(times, tests_dir, together)
-            keep_old_seconds(table, seconds, after, modules)
+            table = build_table(times, together)
+            keep_old_seconds(table, seconds, modules)
             write_table(table_path, table)
             say(f"таблица длительностей записана: {table_path.name}")
         for r in bad:

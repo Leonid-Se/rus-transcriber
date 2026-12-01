@@ -167,7 +167,6 @@ class World:
 
     def __init__(self, ctx, group="g"):
         import tempfile
-        import settings
         box = sandboxed.root()
         self.data, self.temp = box / "data", box / "temp"
         for got, want, what in ((paths.DATA_DIR, self.data, "папка данных"),
@@ -181,7 +180,6 @@ class World:
         for folder in (paths.GROUPS, paths.JOBS, paths.BENCH):
             folder.mkdir(parents=True, exist_ok=True)
         DB.open_db().close()
-        ctx.enter(mock.patch.object(settings, "recording_backend", return_value="sqlite"))
 
     # ---------- голоса и записи ----------
     def voice(self, name, like=None, sim=None):

@@ -83,7 +83,6 @@ import documents
 import paths
 import recordings
 import server
-import settings
 import storage
 import workflow_page
 
@@ -123,7 +122,6 @@ def failing_replace(target):
 
 
 class ScreenCase(unittest.TestCase):
-    backend = "sqlite"
     with_database = True
 
     def setUp(self):
@@ -138,10 +136,9 @@ class ScreenCase(unittest.TestCase):
                 shutil.rmtree(self.base, ignore_errors=True)
         self.addCleanup(remove)
         self.database = self.base / "state.sqlite3"
-        for patcher in (mock.patch.object(paths, "STATE_DB", self.database),
-                        mock.patch.object(settings, "recording_backend", return_value=self.backend)):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(paths, "STATE_DB", self.database)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.count = 0
         if self.with_database:
             self.store = storage.initialize(self.database, initial_display_name="Тест")
@@ -1333,17 +1330,13 @@ class ConflictMCPTests(ScreenCase):
 
 
 class NoDatabaseTests(ScreenCase):
-    backend = "legacy_files"
     with_database = False
 
     def test_screen_list_explains_and_creates_nothing(self):
-        for backend in ("legacy_files", "sqlite"):
-            with self.subTest(backend=backend), \
-                    mock.patch.object(settings, "recording_backend", return_value=backend):
-                data = self.listing()
-                self.assertEqual((data["available"], data["items"]), (False, []))
-                self.assertRegex(data["reason"], CYRILLIC)
-                self.assertEqual(list(self.base.iterdir()), [])
+        data = self.listing()
+        self.assertEqual((data["available"], data["items"]), (False, []))
+        self.assertRegex(data["reason"], CYRILLIC)
+        self.assertEqual(list(self.base.iterdir()), [])
 
     def test_page_lists_and_actions_create_nothing(self):
         self.assertEqual(self.request("GET", "")[0], 200)
@@ -1358,7 +1351,6 @@ class NoDatabaseTests(ScreenCase):
 
 
 class LegacyWithDatabaseTests(ScreenCase):
-    backend = "legacy_files"
 
     def test_existing_database_is_still_listed(self):
         case = self.conflict("document")
@@ -1512,7 +1504,6 @@ class ConflictMCPCompatibilityTests(ScreenCase):
 class LegacyPromiseTests(ScreenCase):
     """Базы нет: раздел не обещает защиты записям вне базы. После У-2б файлового режима записи нет (S281-1):
     вместо предупреждения «перезаписывает» раздел говорит, что старые файлы здесь не видны и как их прочитать."""
-    backend = "legacy_files"          # прежнее значение config.json: читается как sqlite, признак — «базы нет»
     with_database = False
 
     def test_legacy_mode_does_not_promise_protection(self):

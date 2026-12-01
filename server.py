@@ -941,7 +941,8 @@ def get_settings() -> str:
 
 @mcp.tool()
 def initialize_recording_store(display_name: str = "") -> str:
-    """Явно создать новую пустую SQLite-БД и локальную identity; существующие файлы не мигрируются."""
+    """Явно создать новую пустую SQLite-базу и локального пользователя. Для подготовки базы при установке
+    и сохранения признака её создания используйте rt.py db-init. Старые файлы не переносятся."""
     import recordings
     try:
         store = recordings.initialize_store(display_name=display_name)
@@ -950,7 +951,7 @@ def initialize_recording_store(display_name: str = "") -> str:
         finally:
             store.close()
         return json.dumps({"initialized": True, "database": str(paths.STATE_DB),
-                           "identity": identity, "recording_backend": settings.recording_backend()},
+                           "identity": identity, "recording_backend": "sqlite"},
                           ensure_ascii=False, indent=2)
     except (OSError, ValueError, storage.StorageError) as ex:
         return json.dumps({"initialized": False, "error": core.say_error(ex)}, ensure_ascii=False)
@@ -1118,16 +1119,6 @@ def set_recording_display_name(display_name: str) -> str:
 
 
 @mcp.tool()
-def set_recording_backend(backend: str) -> str:
-    """Выбрать legacy_files или подготовленный SQLite backend; старые записи не перемещаются."""
-    try:
-        settings.set_recording_backend(backend)
-        return json.dumps({"recording_backend": settings.recording_backend()}, ensure_ascii=False)
-    except (ValueError, RuntimeError, OSError, storage.StorageError) as ex:
-        return json.dumps({"error": core.say_error(ex)}, ensure_ascii=False)
-
-
-@mcp.tool()
 async def self_check(tests: bool = True) -> str:
     """Самопроверка программы на этом компьютере — после обновления или при подозрении на сбой: тесты (в отдельном
     процессе, с отдельной временной папкой данных — настоящие данные не трогаются), проверка файлов программы на
@@ -1290,7 +1281,7 @@ def review_pack_info(job_id: str, include_manifest: bool = False) -> str:
 def start_review_page(job_id: str, port: int = 8765) -> str:
     """Открывает локальную страницу карточек разбора (http://127.0.0.1:<порт>/, только этот компьютер):
     клипы, варианты касанием, озвучка вопроса, голосовой ответ с микрофона (распознаётся GigaAM).
-    Ответы — в answers.json пакета (source=local). Возвращает job_id; адрес — в transcription_status."""
+    Ответы сохраняются в базе записей (source=local). Возвращает job_id; адрес — в transcription_status."""
     try:
         return json.dumps(core.start_review_page(job_id, port), ensure_ascii=False)
     except core.CoreError as ex:
@@ -1496,12 +1487,10 @@ def resolve_voice(name: str, recording: str, decision: str, profile: str = "") -
 
 @mcp.tool()
 def import_answers(job_id: str, answers: list[dict], source: str = "cloud") -> str:
-    """Сводит ответы в answers.json пакета. answers: [{"id", "version", "rev" (редакция карточки; без него —
-    только к неизменённой карточке), "option" (с 0) | "kind" (human/skip/recommended/free) | "text", "audio"
-    (путь к голосовому ответу на этом компьютере), "ts", "played" (true — страница проиграла весь отрезок места:
+    """Сохраняет ответы на карточки в базе записей. answers: [{"id", "version", "rev" (редакция карточки; без него —
+    только к неизменённой карточке), "option" (с 0) | "kind" (human/skip/recommended/free) | "text", "ts", "played" (true — страница проиграла весь отрезок места:
     программа отмечает его прослушанным; без него кнопка «Я прослушал…» применяется, только если место уже
-    прослушано)}]. Голосовые ответы распознаются GigaAM и сопоставляются
-    с вариантами. Ответ на прежнюю version или прежнюю редакцию карточки («вопрос обновлён») не принимается;
+    прослушано)}]. Пути к аудиофайлам импорт не принимает; используйте локальный голосовой разбор. Ответ на прежнюю version или прежнюю редакцию карточки («вопрос обновлён») не принимается;
     на одно место из двух режимов побеждает более поздний, расхождение — в conflicts."""
     import review_pack as P
     if any(isinstance(answer, dict) and answer.get("audio") for answer in answers):

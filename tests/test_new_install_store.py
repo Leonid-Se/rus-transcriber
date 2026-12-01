@@ -128,7 +128,6 @@ class InstallationStoreTests(unittest.TestCase):
                 report = recordings.prepare_installation_store()
                 self.assertEqual((report["case"], report["ok"], report["changed"]), ("selected", True, ["config.json"]))
                 self.assertEqual(_digest(self.db), before_db)
-                self.assertEqual(settings.recording_backend(), "sqlite")
                 # У-2б: ключ пишется явно, хотя совпадает с умолчанием, — иначе потерю базы потом не отличить
                 # от новой установки
                 saved = json.loads(self.config.read_text(encoding="utf-8"))

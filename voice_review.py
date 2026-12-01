@@ -5,7 +5,7 @@
 Понимает: «первый»/«второй»/«1»… (и рядом с подтверждением: «верно, второй»), имя или слова из варианта,
 «повтори», «пропусти», «оставь человеку». Остальное сохраняется как свой ответ, в том числе «да», «верно»,
 «согласен»: их разбирает та же таблица коротких ответов, что и набранный текст (рекомендацию они не выбирают).
-Ответы пишутся в answers.json пакета с source=local.
+Ответы сохраняются в базе записей с source=local.
 
     python voice_review.py <...transcript.json> --status <файл статуса> [--seconds 5] [--ids r3,r7]
 """
@@ -108,7 +108,7 @@ def main():
             results.append({"id": it["id"], "heard": text, **(acc or {})})
         V.speak("Разбор закончен.")
         st.set(state="done", stage="готово", progress=100, done=f"{len(todo)}/{len(todo)}", results=results,
-               answers=("SQLite review history" if "_expected_versions" in store else str(pd / "answers.json")))
+               answers="SQLite review history")
     except Exception as ex:
         import traceback
         st.set(state="error", stage="ошибка", error=f"{type(ex).__name__}: {ex}", trace=traceback.format_exc()[-1500:])

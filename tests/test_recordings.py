@@ -72,53 +72,52 @@ class AnswerRevisionGuardTests(unittest.TestCase):
 
     def test_unrelated_edit_then_answer_and_undo(self):
         helper, data = self.fixture()
-        with helper.answer_files("sqlite", data) as (jp, md):
+        with helper.answer_files(data) as (jp, md):
             pack = self.build(jp)
             manifest = copy.deepcopy(review_pack.manifest(jp))
             transcript.edit_span(jp, md, 0.8, 1.0, "последний", by="human")
             self.answer(jp, pack)
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
             self.assertEqual(result["applied_from_answers"], 1)
             self.assertEqual(helper.card_state(jp)[0], ["первый", "два", "последний"])
             self.assertEqual(review_pack.manifest(jp), manifest)
             review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "kind": "revert"}],
                                     "local", trusted_actor="human")
-            self.assertEqual(core.apply_answers_files(jp, md)["reverted"], ["r1"])
+            self.assertEqual(core_apply.apply_answers(jp, md)["reverted"], ["r1"])
             self.assertEqual(helper.card_state(jp)[0], ["один", "два", "последний"])
 
     def test_late_edit_blocks_option_and_free(self):
         for free in (False, True):
             helper, data = self.fixture()
-            with self.subTest(free=free), helper.answer_files("sqlite", data) as (jp, md):
+            with self.subTest(free=free), helper.answer_files(data) as (jp, md):
                 pack = self.build(jp)
                 transcript.edit_span(jp, md, 0.2, 0.4, "ручной", by="human")
                 before = copy.deepcopy(transcript.load(jp)["segments"])
                 self.answer(jp, pack, free=free)
-                result = core.apply_answers_files(jp, md)
+                result = core_apply.apply_answers(jp, md)
                 self.assertEqual(transcript.load(jp)["segments"], before)
                 self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
                 self.assertEqual(result["applied_from_answers"], 0)
                 self.assertTrue(result.get("revision_conflicts"))
 
     def test_missing_id_blocks_without_retargeting(self):
-        for backend in ("sqlite",):           # У-2а-1: файловый режим убран
-            helper, data = self.fixture()
-            with self.subTest(backend=backend), helper.answer_files(backend, data) as (jp, md):
-                pack = self.build(jp)
-                transcript.edit_span(jp, md, 0.2, 0.7, "вместе", by="human")
-                before = copy.deepcopy(transcript.load(jp)["segments"])
-                self.answer(jp, pack)
-                result = core.apply_answers_files(jp, md)
-                self.assertEqual(transcript.load(jp)["segments"], before)
-                self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
-                self.assertTrue(result.get("revision_conflicts"))
+        helper, data = self.fixture()
+        with helper.answer_files(data) as (jp, md):
+            pack = self.build(jp)
+            transcript.edit_span(jp, md, 0.2, 0.7, "вместе", by="human")
+            before = copy.deepcopy(transcript.load(jp)["segments"])
+            self.answer(jp, pack)
+            result = core_apply.apply_answers(jp, md)
+            self.assertEqual(transcript.load(jp)["segments"], before)
+            self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
+            self.assertTrue(result.get("revision_conflicts"))
 
     def test_pruned_refs_target_and_model_doubts(self):
         for partial in (True, False):
             helper, data = self.fixture()
             data["review"] = [data["review"][0]]
             data["review"][0].update(t2=1.0, word_ids=["w1", "w2"] if partial else ["w1"])
-            with self.subTest(partial=partial), helper.answer_files("sqlite", data) as (jp, md):
+            with self.subTest(partial=partial), helper.answer_files(data) as (jp, md):
                 review_pack.build(jp, [{"id": "r1", "question": "Проверьте", "options": [
                     {"label": "Оставить", "decision": {}}]}])
                 manifest = copy.deepcopy(review_pack.manifest(jp))
@@ -147,25 +146,25 @@ class AnswerRevisionGuardTests(unittest.TestCase):
 
     def test_missing_source_revision_is_a_conflict(self):
         helper, data = self.fixture()
-        with helper.answer_files("sqlite", data) as (jp, md):
+        with helper.answer_files(data) as (jp, md):
             pack = self.build(jp)
             self.answer(jp, pack)
             before = copy.deepcopy(transcript.load(jp)["segments"])
             with mock.patch.object(core_apply, "_answer_source_snapshot", return_value=None):
-                result = core.apply_answers_files(jp, md)
+                result = core_apply.apply_answers(jp, md)
             self.assertTrue(result["revision_conflicts"])
             self.assertEqual(transcript.load(jp)["segments"], before)
             self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
 
     def test_free_answer_cannot_change_neighbor(self):
         helper, data = self.fixture()
-        with helper.answer_files("sqlite", data) as (jp, md):
+        with helper.answer_files(data) as (jp, md):
             pack = self.build(jp)
             review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
                                           "kind": "free", "text": "один другой три"}],
                                     "local", trusted_actor="human")
             before = copy.deepcopy(transcript.load(jp)["segments"])
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
             self.assertTrue(result.get("revision_conflicts"))
             self.assertEqual(transcript.load(jp)["segments"], before)
             self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
@@ -196,7 +195,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
         ]
         for edit, decision in cases:
             helper, data = self.fixture()
-            with self.subTest(edit=edit), helper.answer_files("sqlite", data) as (jp, md):
+            with self.subTest(edit=edit), helper.answer_files(data) as (jp, md):
                 pack = review_pack.build(jp, [{
                     "id": "r1", "question": "Проверьте", "options": [
                         {"label": "Вариант", "decision": decision}]}])
@@ -205,7 +204,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
                 before = copy.deepcopy(transcript.load(jp)["segments"])
                 review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 0}],
                                         "local", trusted_actor="human")
-                result = core.apply_answers_files(jp, md)
+                result = core_apply.apply_answers(jp, md)
                 self.assertEqual(transcript.load(jp)["segments"], before)
                 self.assertEqual(result["applied_from_answers"], 0)
                 self.assertTrue(result.get("revision_conflicts"))
@@ -213,7 +212,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
 
     def test_legacy_card_without_ids_blocks_insertion_in_window(self):
         helper, data = self.fixture()
-        with helper.answer_files("sqlite", data) as (jp, md):
+        with helper.answer_files(data) as (jp, md):
             pack = self.build(jp)
             self.strip_word_ids(jp)
             transcript.apply_word_edits(jp, md, [{
@@ -221,7 +220,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
                 "speaker": "Глеб", "after_id": "w1", "card": "вставка"}], by="human")
             before = copy.deepcopy(transcript.load(jp)["segments"])
             self.answer(jp, pack)
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
             self.assertEqual(transcript.load(jp)["segments"], before)
             self.assertEqual(result["applied_from_answers"], 0)
             self.assertTrue(result.get("revision_conflicts"))
@@ -229,12 +228,12 @@ class AnswerRevisionGuardTests(unittest.TestCase):
 
     def test_legacy_card_without_ids_allows_unrelated_edit(self):
         helper, data = self.fixture()
-        with helper.answer_files("sqlite", data) as (jp, md):
+        with helper.answer_files(data) as (jp, md):
             pack = self.build(jp)
             self.strip_word_ids(jp)
             transcript.edit_span(jp, md, 0.8, 1.0, "последний", by="human")
             self.answer(jp, pack)
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
             self.assertEqual(result["applied_from_answers"], 1)
             self.assertEqual(helper.card_state(jp)[0], ["первый", "два", "последний"])
 
@@ -342,7 +341,7 @@ class WorkerSnapshotTests(unittest.TestCase):
             {"label": "Третье слово", "decision": {"text": "третье"}}]}
 
     @contextlib.contextmanager
-    def answer_files(self, backend, data=None, with_pack=False, stage=None, stage_name=""):
+    def answer_files(self, data=None, with_pack=False, stage=None, stage_name=""):
         """Пара файлов стенограммы в выбранном режиме хранения: (jp, md). Папка и база — временные.
 
         with_pack=True — в записи уже собран пакет вопросов (его берёт answer_card через self.stage_result);
@@ -353,17 +352,17 @@ class WorkerSnapshotTests(unittest.TestCase):
         data = copy.deepcopy(data or self.answer_result())
         if self._world_base is None:                      # вспомогательный экземпляр: запись на один вызов
             with tempfile.TemporaryDirectory() as temp:
-                world = self.prepare_world(backend, data, Path(temp), stage)
+                world = self.prepare_world(data, Path(temp), stage)
                 self.stage_result = world.extra
                 with self.world_patches(world):
                     yield world.jp, world.md
             return
-        key = (backend, json.dumps(data, ensure_ascii=False, sort_keys=True), stage_name)
+        key = (json.dumps(data, ensure_ascii=False, sort_keys=True), stage_name)
         world = self._worlds.get(key)
         if world is None:
             root = self._world_base / f"world{len(self._worlds)}"
             root.mkdir()
-            world = self._worlds[key] = self.prepare_world(backend, data, root, stage)
+            world = self._worlds[key] = self.prepare_world(data, root, stage)
         world.restore()
         self.stage_result = world.extra
         with self.world_patches(world):
@@ -376,7 +375,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                 mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
             yield
 
-    def prepare_world(self, backend, data, root, stage=None):
+    def prepare_world(self, data, root, stage=None):
         """Настоящий путь программы: фиксация результата и файлы стенограммы; затем stage; база закрыта."""
         db, audio = root / "state.sqlite3", root / "sample.wav"
         audio.write_bytes(b"synthetic")
@@ -387,19 +386,15 @@ class WorkerSnapshotTests(unittest.TestCase):
         with mock.patch.object(settings.paths, "STATE_DB", db), \
                 mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):
             try:
-                if backend == "sqlite":
-                    store = recordings.initialize_store(db, display_name="Тест")
-                    root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
-                    rid = str(uuid.uuid4())
-                    recordings.commit_worker_result(
-                        store, data, audio, root_id, recordings.operation_context(store, "model"),
-                        recording_id=rid, operation_id=str(uuid.uuid4()),
-                        generated_at="2026-11-16T00:00:00Z", document_paths=targets)
-                    recordings.materialize_recording(store, rid)
-                    jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
-                else:
-                    jp, md = layout["root"] / layout["paths"]["json"], layout["root"] / layout["paths"]["md"]
-                    transcript.save(data, jp, md)
+                store = recordings.initialize_store(db, display_name="Тест")
+                root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
+                rid = str(uuid.uuid4())
+                recordings.commit_worker_result(
+                    store, data, audio, root_id, recordings.operation_context(store, "model"),
+                    recording_id=rid, operation_id=str(uuid.uuid4()),
+                    generated_at="2026-11-16T00:00:00Z", document_paths=targets)
+                recordings.materialize_recording(store, rid)
+                jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
             finally:
                 if store:
                     store.close()
@@ -420,7 +415,7 @@ class WorkerSnapshotTests(unittest.TestCase):
             else:
                 row.update(text=answer[0], heard=answer[1])
             review_pack.add_answers(jp, [row], "local", trusted_actor="human")
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
         return result
 
     @staticmethod
@@ -429,7 +424,7 @@ class WorkerSnapshotTests(unittest.TestCase):
         return ([w["w"] for s in d["segments"] for w in s["words"]],
                 [s["speaker"] for s in d["segments"]], d["review"][0].get("status"))
 
-    def test_names_and_labels_in_both_storage_modes(self):
+    def test_names_and_labels(self):
         # Различий между режимами хранения в разборе ответа нет: один и тот же ожидаемый итог для обоих.
         cases = [
             ("Спикер 1:", "name", "Спикер 1"),
@@ -449,102 +444,89 @@ class WorkerSnapshotTests(unittest.TestCase):
             ("не Спикер 1: тест", "unmatched", None),
             ("Спикер 3: тест", "unmatched", None),
         ]
-        for backend in ("sqlite",):           # У-2а-1: файловый режим убран
-            with self.subTest(backend=backend), self.answer_files(backend) as (jp, _md):
-                loaded = transcript.load(jp)
-                man = {"items": [dict(loaded["review"][0])]}
-                for text, kind, speaker in cases:
-                    with self.subTest(backend=backend, answer=text):
-                        edits, reports, _, _ = freeform.plan(man, {"r1": {"text": text}}, loaded)
-                        self.assertEqual(reports[0]["kind"], kind)
-                        if speaker:
-                            self.assertEqual([e["speaker"] for e in edits], [speaker])
-                        if kind == "unmatched":
-                            self.assertFalse(edits)
-                            self.assertTrue(reports[0]["human"])
+        with self.answer_files() as (jp, _md):
+            loaded = transcript.load(jp)
+            man = {"items": [dict(loaded["review"][0])]}
+            for text, kind, speaker in cases:
+                with self.subTest(answer=text):
+                    edits, reports, _, _ = freeform.plan(man, {"r1": {"text": text}}, loaded)
+                    self.assertEqual(reports[0]["kind"], kind)
+                    if speaker:
+                        self.assertEqual([e["speaker"] for e in edits], [speaker])
+                    if kind == "unmatched":
+                        self.assertFalse(edits)
+                        self.assertTrue(reports[0]["human"])
 
-    def test_name_answers_applied_in_both_storage_modes(self):
-        # Сквозной путь: ответ сохранён и применён. Итог одинаков для sqlite и legacy_files.
+    def test_name_answers_applied(self):
+        # Сквозной путь: ответ сохранён и применён. Итог проверяется в sqlite.
         named = [("Спикер 1:", "Спикер 1"), ("Спикер 1", "Спикер 1"), ("Спикер 10", "Спикер 10"),
                  ("Анна", "Анна"), ("Анна Петровна", "Анна Петровна"), ("Борис, не Анна", "Борис"),
                  ("не Анна, а Вера", "Вера"), ("нет, не Анна, а Вера", "Вера")]
         to_human = ["это не Анна", "нет, не Анна", "не Анна и не Борис", "ни Анна, ни Борис",
                     "не Анна: тест", "нет, Анна: тест", "Спикер 3: тест"]
-        # Файловый режим (legacy_files) уходит: в нём остаются два представителя — имя и «оставить человеку»; sqlite — все.
-        files_named, files_to_human = {"Анна"}, {"это не Анна"}
-        for backend in ("sqlite",):           # У-2а-1: файловый режим убран
-            for ids in (False, True):
-                for text, speaker in named:
-                    if backend == "legacy_files" and text not in files_named:
-                        continue
-                    with self.subTest(backend=backend, word_ids=ids, answer=text), \
-                            self.answer_files(backend, self.answer_result(ids), with_pack=True) as (jp, md):
-                        self.answer_card(jp, md, [(text, False)], pack=self.stage_result)
-                        self.assertEqual(self.card_state(jp)[:2], (["тест"], [speaker]))
-                        if "не Анна" in text:      # отрицаемое имя не назначено ни одной правкой
-                            edits = transcript.load(jp).get("edits") or []
-                            self.assertNotIn("Анна", json.dumps(edits, ensure_ascii=False).replace(text, ""))
-                for text in to_human:
-                    if backend == "legacy_files" and text not in files_to_human:
-                        continue
-                    with self.subTest(backend=backend, word_ids=ids, answer=text), \
-                            self.answer_files(backend, self.answer_result(ids), with_pack=True) as (jp, md):
-                        result = self.answer_card(jp, md, [(text, False)], pack=self.stage_result)
-                        self.assertEqual(self.card_state(jp), (["тест"], ["Глеб"], "human"))
-                        self.assertTrue(result["free_text"]["left_to_human"])
+        for ids in (False, True):
+            for text, speaker in named:
+                with self.subTest(word_ids=ids, answer=text), \
+                        self.answer_files(self.answer_result(ids), with_pack=True) as (jp, md):
+                    self.answer_card(jp, md, [(text, False)], pack=self.stage_result)
+                    self.assertEqual(self.card_state(jp)[:2], (["тест"], [speaker]))
+                    if "не Анна" in text:      # отрицаемое имя не назначено ни одной правкой
+                        edits = transcript.load(jp).get("edits") or []
+                        self.assertNotIn("Анна", json.dumps(edits, ensure_ascii=False).replace(text, ""))
+            for text in to_human:
+                with self.subTest(word_ids=ids, answer=text), \
+                        self.answer_files(self.answer_result(ids), with_pack=True) as (jp, md):
+                    result = self.answer_card(jp, md, [(text, False)], pack=self.stage_result)
+                    self.assertEqual(self.card_state(jp), (["тест"], ["Глеб"], "human"))
+                    self.assertTrue(result["free_text"]["left_to_human"])
 
-    def test_negative_answers_remain_open_in_both_storage_modes(self):
+    def test_negative_answers_remain_open(self):
         negatives = ("неверно", "не верно", "неправильно", "не согласен",
                      "это неверно", "нет, неверно", "не согласен с этим")
         item = {"id": "r1", "options": [{"label": "верный вариант", "decision": {"text": "другое"}}],
                 "recommended": 0}
-        for backend in ("sqlite",):           # У-2а-1: файловый режим убран
-            with self.subTest(backend=backend), tempfile.TemporaryDirectory() as temp:
-                root = Path(temp)
-                db = root / "state.sqlite3"
-                audio = root / "sample.wav"
-                audio.write_bytes(b"synthetic")
-                data = self.worker_result()
-                data["file"] = str(audio)
-                layout = recordings.document_layout(audio)
-                layout["root"].mkdir()
-                store = None
-                with mock.patch.object(settings.paths, "STATE_DB", db):
-                    try:
-                        if backend == "sqlite":
-                            store = recordings.initialize_store(db, display_name="Тест")
-                            root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
-                            rid = str(uuid.uuid4())
-                            recordings.commit_worker_result(
-                                store, data, audio, root_id, recordings.operation_context(store, "model"),
-                                recording_id=rid, operation_id=str(uuid.uuid4()),
-                                generated_at="2026-11-16T00:00:00Z", document_paths=targets)
-                            recordings.materialize_recording(store, rid)
-                            jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
-                        else:
-                            jp, md = layout["root"] / layout["paths"]["json"], layout["root"] / layout["paths"]["md"]
-                            transcript.save(data, jp, md)
-                        before = transcript.load(jp)
-                        card = dict(before["review"][0])
-                        card.pop("word_ids", None)
-                        man = {"items": [card], "recording_id": before.get("recording_id")}
-                        with mock.patch.object(review_answers, "manifest", return_value=man):
-                            for text in negatives:
-                                for mode in ("typed", "voice"):
-                                    with self.subTest(backend=backend, mode=mode, answer=text):
-                                        if mode == "voice":
-                                            self.assertEqual(review_pack.match(text, item)["kind"], "free")
-                                        result = review_pack.apply_free(jp, md, {"r1": {"text": text}})
-                                        self.assertTrue(result["left_to_human"])
-                                        self.assertIn("слово", result["left_to_human"][0]["why"])
-                                        self.assertEqual(transcript.load(jp), before)
-                        # PR 6б (В8): голос = текст — «всё верно» разбирает таблица слов, рекомендацию не выбирает
-                        self.assertEqual(review_pack.match("всё верно", item)["kind"], "free")
-                    finally:
-                        if store:
-                            store.close()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            db = root / "state.sqlite3"
+            audio = root / "sample.wav"
+            audio.write_bytes(b"synthetic")
+            data = self.worker_result()
+            data["file"] = str(audio)
+            layout = recordings.document_layout(audio)
+            layout["root"].mkdir()
+            store = None
+            with mock.patch.object(settings.paths, "STATE_DB", db):
+                try:
+                    store = recordings.initialize_store(db, display_name="Тест")
+                    root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
+                    rid = str(uuid.uuid4())
+                    recordings.commit_worker_result(
+                        store, data, audio, root_id, recordings.operation_context(store, "model"),
+                        recording_id=rid, operation_id=str(uuid.uuid4()),
+                        generated_at="2026-11-16T00:00:00Z", document_paths=targets)
+                    recordings.materialize_recording(store, rid)
+                    jp, md = layout["root"] / targets["json"], layout["root"] / targets["md"]
+                    before = transcript.load(jp)
+                    card = dict(before["review"][0])
+                    card.pop("word_ids", None)
+                    man = {"items": [card], "recording_id": before.get("recording_id")}
+                    with mock.patch.object(review_answers, "manifest", return_value=man):
+                        for text in negatives:
+                            for mode in ("typed", "voice"):
+                                with self.subTest(mode=mode, answer=text):
+                                    if mode == "voice":
+                                        self.assertEqual(review_pack.match(text, item)["kind"], "free")
+                                    result = review_pack.apply_free(jp, md, {"r1": {"text": text}})
+                                    self.assertTrue(result["left_to_human"])
+                                    self.assertIn("слово", result["left_to_human"][0]["why"])
+                                    self.assertEqual(transcript.load(jp), before)
+                    # PR 6б (В8): голос = текст — «всё верно» разбирает таблица слов, рекомендацию не выбирает
+                    self.assertEqual(review_pack.match("всё верно", item)["kind"], "free")
+                finally:
+                    if store:
+                        store.close()
 
-    def test_negative_does_not_undo_applied_answer_in_both_modes(self):
+    def test_negative_does_not_undo_applied_answer(self):
         question = {"id": "r1", "question": "Проверьте", "options": [
             {"label": "Другое", "decision": {"text": "другое"}}]}
 
@@ -553,35 +535,30 @@ class WorkerSnapshotTests(unittest.TestCase):
             pack = review_pack.build(jp, [question])
             review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 0}],
                                     "local", trusted_actor="human")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             return pack
 
         data = self.worker_result()
         data["review"][0].pop("word_ids", None)
-        # Файловый режим (legacy_files) уходит: в нём остаются две формулировки (оба способа ввода); sqlite — все.
-        files_texts = ("неверно", "неверно: слово")
-        for backend in ("sqlite",):           # У-2а-1: файловый режим убран
-            for text, mode in ((text, mode) for text in ("неверно", "не верно", "неправильно", "не согласен",
-                                                         "это неверно", "нет, неверно", "не согласен с этим",
-                                                         "неверно: слово")
-                               for mode in ("typed", "voice")):
-                if backend == "legacy_files" and text not in files_texts:
-                    continue
-                with self.subTest(backend=backend, answer=text, mode=mode), \
-                        self.answer_files(backend, data, stage=applied_option, stage_name="option applied") as (jp, md):
-                    pack = self.stage_result
-                    before = transcript.load(jp)
-                    self.assertEqual(before["segments"][0]["words"][0]["w"], "другое")
-                    review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
-                                                  "text": text, "heard": mode == "voice"}],
-                                            "local", trusted_actor="human")
-                    result = core.apply_answers_files(jp, md)
-                    after = transcript.load(jp)
-                    self.assertEqual(after["segments"], before["segments"])
-                    self.assertEqual(after["review"], before["review"])
-                    self.assertEqual(after["edits"], before["edits"])
-                    self.assertFalse(result["reverted"])
-                    self.assertIn("слово", result["free_text"]["left_to_human"][0]["why"])
+        for text, mode in ((text, mode) for text in ("неверно", "не верно", "неправильно", "не согласен",
+                                                     "это неверно", "нет, неверно", "не согласен с этим",
+                                                     "неверно: слово")
+                           for mode in ("typed", "voice")):
+            with self.subTest(answer=text, mode=mode), \
+                    self.answer_files(data, stage=applied_option, stage_name="option applied") as (jp, md):
+                pack = self.stage_result
+                before = transcript.load(jp)
+                self.assertEqual(before["segments"][0]["words"][0]["w"], "другое")
+                review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
+                                              "text": text, "heard": mode == "voice"}],
+                                        "local", trusted_actor="human")
+                result = core_apply.apply_answers(jp, md)
+                after = transcript.load(jp)
+                self.assertEqual(after["segments"], before["segments"])
+                self.assertEqual(after["review"], before["review"])
+                self.assertEqual(after["edits"], before["edits"])
+                self.assertFalse(result["reverted"])
+                self.assertIn("слово", result["free_text"]["left_to_human"][0]["why"])
 
     # Ответы на карточку «тест» у Глеба с рекомендацией «другое» (вариант 1) и вариантом 2 «третье».
     # Закрытый список отрицаний: печатью и голосом — стенограмма не меняется, место открыто.
@@ -590,35 +567,26 @@ class WorkerSnapshotTests(unittest.TestCase):
                  "совсем не верно", "нет-нет, неверно", "абсолютно неправильно", "неверно: слово",
                  "не согласен: слово", "НЕВЕРНО", "Неверно!")
 
-    def test_negative_answers_keep_place_open_in_both_modes(self):
-        # Файловый режим (legacy_files) уходит: в нём остаются три формулировки (обычная, с «:», регистр и «!»); sqlite — все.
-        files_texts = ("неверно", "не согласен: слово", "Неверно!")
-        for backend in ("sqlite",):           # У-2а-1: файловый режим убран
-            for text in self.NEGATIVES:
-                if backend == "legacy_files" and text not in files_texts:
-                    continue
-                for heard in (False, True):
-                    with self.subTest(backend=backend, answer=text, voice=heard), \
-                            self.answer_files(backend, with_pack=True) as (jp, md):
-                        result = self.answer_card(jp, md, [(text, heard)], pack=self.stage_result)
-                        self.assertEqual(self.card_state(jp), (["тест"], ["Глеб"], "open"))
-                        self.assertIn("слово", result["free_text"]["left_to_human"][0]["why"])
+    def test_negative_answers_keep_place_open(self):
+        for text in self.NEGATIVES:
+            for heard in (False, True):
+                with self.subTest(answer=text, voice=heard), \
+                        self.answer_files(with_pack=True) as (jp, md):
+                    result = self.answer_card(jp, md, [(text, heard)], pack=self.stage_result)
+                    self.assertEqual(self.card_state(jp), (["тест"], ["Глеб"], "open"))
+                    self.assertIn("слово", result["free_text"]["left_to_human"][0]["why"])
 
-    def test_negative_then_correct_answer_in_both_modes(self):
-        # Файловый режим (legacy_files) уходит: в нём остаётся одна формулировка (текстом и вариантом); sqlite — все.
-        for backend in ("sqlite",):           # У-2а-1: файловый режим убран
-            for negative in ("неверно", "совсем не верно", "неверно: слово"):
-                if backend == "legacy_files" and negative != "неверно":
-                    continue
-                for heard in (False, True):
-                    with self.subTest(backend=backend, answer=negative, voice=heard, then="text"), \
-                            self.answer_files(backend, with_pack=True) as (jp, md):
-                        self.answer_card(jp, md, [(negative, heard), ("слово", False)], pack=self.stage_result)
-                        self.assertEqual(self.card_state(jp)[0], ["слово"])
-                    with self.subTest(backend=backend, answer=negative, voice=heard, then="option"), \
-                            self.answer_files(backend, with_pack=True) as (jp, md):
-                        self.answer_card(jp, md, [(negative, heard), {"option": 1}], pack=self.stage_result)
-                        self.assertEqual(self.card_state(jp)[0], ["третье"])
+    def test_negative_then_correct_answer(self):
+        for negative in ("неверно", "совсем не верно", "неверно: слово"):
+            for heard in (False, True):
+                with self.subTest(answer=negative, voice=heard, then="text"), \
+                        self.answer_files(with_pack=True) as (jp, md):
+                    self.answer_card(jp, md, [(negative, heard), ("слово", False)], pack=self.stage_result)
+                    self.assertEqual(self.card_state(jp)[0], ["слово"])
+                with self.subTest(answer=negative, voice=heard, then="option"), \
+                        self.answer_files(with_pack=True) as (jp, md):
+                    self.answer_card(jp, md, [(negative, heard), {"option": 1}], pack=self.stage_result)
+                    self.assertEqual(self.card_state(jp)[0], ["третье"])
 
     # Остальные ответы — как до закрытого списка отрицаний: (ответ, итог печатью, итог голосом),
     # итог — (слова карточки, говорящий, статус места). «наверно» голосом больше не подтверждает рекомендацию.
@@ -667,20 +635,14 @@ class WorkerSnapshotTests(unittest.TestCase):
         ("наверно", ("наверно", "resolved"), ("наверно", "resolved")),
     )
 
-    def test_other_answers_behave_as_before_in_both_modes(self):
-        # Файловый режим (legacy_files) уходит: в нём остаются пять представителей — подсказка, свой текст, подтверждение,
-        # человеку, выбор варианта (печать и голос расходятся); sqlite — все 41.
-        files_texts = ("согласен", "принимаю", "верно", "Борис Иванович", "вариант 2: да")
-        for backend in ("sqlite",):           # У-2а-1: файловый режим убран
-            for text, typed, voice in self.AS_BEFORE:
-                if backend == "legacy_files" and text not in files_texts:
-                    continue
-                for heard, (word, status) in ((False, typed), (True, voice)):
-                    with self.subTest(backend=backend, answer=text, voice=heard), \
-                            self.answer_files(backend, with_pack=True) as (jp, md):
-                        self.answer_card(jp, md, [(text, heard)], pack=self.stage_result)
-                        words, speakers, got = self.card_state(jp)
-                        self.assertEqual((" ".join(words), speakers, got), (word, ["Глеб"], status))
+    def test_other_answers_behave_as_before(self):
+        for text, typed, voice in self.AS_BEFORE:
+            for heard, (word, status) in ((False, typed), (True, voice)):
+                with self.subTest(answer=text, voice=heard), \
+                        self.answer_files(with_pack=True) as (jp, md):
+                    self.answer_card(jp, md, [(text, heard)], pack=self.stage_result)
+                    words, speakers, got = self.card_state(jp)
+                    self.assertEqual((" ".join(words), speakers, got), (word, ["Глеб"], status))
 
     def test_maps_worker_output_and_preserves_runtime_metadata(self):
         source = self.worker_result()
@@ -1264,10 +1226,10 @@ class BackendSelectionTests(unittest.TestCase):
                                                "options": [{"label": "Оставить", "decision": {}}]}])
                 review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 0}],
                                         "local", trusted_actor="human")
-                self.assertEqual(core.apply_answers_files(jp, md)["applied_from_answers"], 1)
+                self.assertEqual(core_apply.apply_answers(jp, md)["applied_from_answers"], 1)
                 review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "kind": "revert"}],
                                         "local", trusted_actor="human")
-                self.assertEqual(core.apply_answers_files(jp, md)["reverted"], ["r1"])
+                self.assertEqual(core_apply.apply_answers(jp, md)["reverted"], ["r1"])
                 conspect.save_linked(jp, "Краткий", "Обсуждается «тест».")
                 with mock.patch.object(core, "job_status", side_effect=AssertionError("job is unavailable")):
                     independent = core.read_recording_result(result["recording_id"])
@@ -1358,7 +1320,7 @@ class BackendSelectionTests(unittest.TestCase):
                     self.assertEqual(public_answer["option"], 0)
                     self.assertEqual(public_answer["initiated_by"]["user_name_snapshot"], "Первый")
                     with self.assertRaisesRegex(core.CoreError, "неизвестного происхождения"):
-                        core.apply_answers_files(jp, md)
+                        core_apply.apply_answers(jp, md)
                     import server
                     import confirm
                     with mock.patch.object(confirm, "require", side_effect=confirm.NotConfirmed("отказ")):
@@ -1372,7 +1334,7 @@ class BackendSelectionTests(unittest.TestCase):
                     before = store.get_current(rid)
                     with mock.patch.object(recordings, "commit_recording_data", side_effect=OSError("failure")):
                         with self.assertRaises(OSError):
-                            core.apply_answers_files(jp, md)
+                            core_apply.apply_answers(jp, md)
                     self.assertEqual(store.get_current(rid), before)
                     original_apply = core_apply._apply_locked
 
@@ -1389,12 +1351,12 @@ class BackendSelectionTests(unittest.TestCase):
 
                     with mock.patch.object(core_apply, "_apply_locked", side_effect=concurrent_change):
                         with self.assertRaises(storage.Conflict):
-                            core.apply_answers_files(jp, md)
+                            core_apply.apply_answers(jp, md)
                     concurrent = store.get_current(rid)
                     self.assertEqual(concurrent["transcript"]["payload"], before["transcript"]["payload"])
                     self.assertEqual(concurrent["review"]["payload"]["interaction_events"][-1]["type"], "concurrent")
                     self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
-                    result = core.apply_answers_files(jp, md)
+                    result = core_apply.apply_answers(jp, md)
                     self.assertEqual(result["applied_from_answers"], 1)
                     current = store.get_current(rid)
                     self.assertEqual(current["transcript"]["operation_id"], current["review"]["operation_id"])
@@ -1413,7 +1375,7 @@ class BackendSelectionTests(unittest.TestCase):
                     human_answer = review_pack.answers_state(jp)["answers"]["r1"]
                     self.assertEqual(human_answer["actor_kind"], "human")
                     self.assertEqual(human_answer["author_ref"]["user_name_snapshot"], "Второй")
-                    changed = core.apply_answers_files(jp, md)
+                    changed = core_apply.apply_answers(jp, md)
                     # К-В3, было: новый ответ ждал отмены прежнего (pending_new). Стало: одно «Применить» снимает
                     # прежний по снимку и вносит новый; отмена ниже снимает уже новый.
                     self.assertEqual(changed["pending_new"], [])
@@ -1421,35 +1383,35 @@ class BackendSelectionTests(unittest.TestCase):
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "другое")
                     review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
                                                   "kind": "revert"}], "local", trusted_actor="human")
-                    undone = core.apply_answers_files(jp, md)
+                    undone = core_apply.apply_answers(jp, md)
                     self.assertEqual(undone["reverted"], ["r1"])
                     self.assertEqual(transcript.load(jp)["review"][0]["status"], "open")
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "тест")
                     self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
                     review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
                                                   "kind": "free", "text": "новое"}], "local", trusted_actor="human")
-                    free = core.apply_answers_files(jp, md)
+                    free = core_apply.apply_answers(jp, md)
                     self.assertIn("r1", free["free_text"]["successful_ids"])
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "новое")
                     review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
                                                   "kind": "revert"}], "local", trusted_actor="human")
-                    self.assertEqual(core.apply_answers_files(jp, md)["reverted"], ["r1"])
+                    self.assertEqual(core_apply.apply_answers(jp, md)["reverted"], ["r1"])
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "тест")
                     review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
                                                   "option": 0}], "local", trusted_actor="human")
                     with mock.patch.object(recordings, "materialize_recording", return_value=[]):
                         with self.assertRaisesRegex(core.CoreError, "документа не завершено"):
-                            core.apply_answers_files(jp, md)
+                            core_apply.apply_answers(jp, md)
                     committed = store.get_current(rid)
                     self.assertIn("r1", review_pack.answers_state(jp)["applied_answers"])
-                    retried = core.apply_answers_files(jp, md)
+                    retried = core_apply.apply_answers(jp, md)
                     self.assertEqual(retried["document_sync"], "synced")
                     self.assertEqual(store.get_current(rid), committed)
                     with mock.patch.object(recordings, "refresh_conspects",
                                            side_effect=OSError("synthetic failure")):
                         with self.assertRaisesRegex(core.CoreError, "конспекты не обновлены"):
-                            core.apply_answers_files(jp, md)
-                    self.assertEqual(core.apply_answers_files(jp, md)["document_sync"], "synced")
+                            core_apply.apply_answers(jp, md)
+                    self.assertEqual(core_apply.apply_answers(jp, md)["document_sync"], "synced")
                     self.assertEqual(store.get_current(rid), committed)
             finally:
                 store.close()

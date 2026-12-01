@@ -58,11 +58,11 @@ class SaveRecordingIdTests(unittest.TestCase):
 
     def test_foreign_recording_id_is_refused_and_nothing_is_written(self):
         with tempfile.TemporaryDirectory() as directory:
-            jp, md, _ = DB.new_record(self, DB.EMPTY, directory, "demo")
+            jp, _, _ = DB.new_record(self, DB.EMPTY, directory, "demo")
             before = transcript.load(jp)
             foreign = dict(before, recording_id="чужая-запись")
             with self.assertRaisesRegex(RuntimeError, "recording_id"):
-                transcript.save(foreign, jp, md)
+                transcript.save(foreign, jp)
             after = transcript.load(jp)
             self.assertEqual((after["recording_id"], after["source_revision"], after["review_revision"]),
                              (before["recording_id"], before["source_revision"], before["review_revision"]))

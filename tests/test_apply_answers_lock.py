@@ -15,7 +15,7 @@ import storage
 import test_pause_buttons_short_answers as six
 from test_pause_buttons_short_answers import files
 
-core = six.core
+core_apply = six.core_apply
 review_pack = six.review_pack
 
 # место r5 (слово w1) есть в стенограмме, но не в пакете: его карточку дописывает второй поток
@@ -81,7 +81,7 @@ class RaceWithAppend(Base):
             worker.start()
             self.assertTrue(read.wait(WAIT), "дописывание не дошло до резки клипа")
             try:
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
             finally:
                 done.set()
             worker.join(WAIT * 2)
@@ -89,7 +89,7 @@ class RaceWithAppend(Base):
         return rep, result
 
     def test_sqlite_loser_gets_conflict_nothing_lost_and_retry_works(self):
-        with files("sqlite", data()) as (jp, md, version):
+        with files(data()) as (jp, md, version):
             self.press(jp, version, "Заменить на «тот»", "r4")
             rep, other = self.race(jp, md)
             self.assertIsInstance(other.get("error"), storage.Conflict, other)
@@ -103,9 +103,8 @@ class Cleanup(Base):
     """Остатки аудита №309–№315: соединение закрывается при любом исходе, вызов вне черновика — понятный отказ."""
 
     def test_connection_is_closed_when_answers_state_raises(self):
-        import core_apply
         import recordings
-        with files("sqlite", data()) as (jp, md, version):
+        with files(data()) as (jp, md, version):
             opened = []
             real_open = recordings.open_for_document
 
@@ -130,9 +129,8 @@ class Cleanup(Base):
                 opened[0].current_identity()
 
     def test_unknown_origin_refusal_still_closes_the_connection_once(self):
-        import core_apply
         import recordings
-        with files("sqlite", data()) as (jp, md, version):
+        with files(data()) as (jp, md, version):
             self.press(jp, version, "Заменить на «тот»", "r4")
             opened = []
             real_open = recordings.open_for_document
@@ -160,8 +158,7 @@ class Cleanup(Base):
                 opened[0].current_identity()
 
     def test_apply_locked_outside_a_draft_is_a_clear_refusal(self):
-        import core_apply
-        with files("sqlite", data()) as (jp, md, version):
+        with files(data()) as (jp, md, version):
             with self.assertRaises(core_apply.CoreError) as caught:
                 core_apply._apply_locked(jp, md)
             self.assertIn("черновик", str(caught.exception))

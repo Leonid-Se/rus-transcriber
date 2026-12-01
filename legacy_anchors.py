@@ -411,7 +411,7 @@ def repair_plan(store, recording_id):
     return plan
 
 
-def _undo_marks(jp, md, aid, snapshot):
+def _undo_marks(jp, aid, snapshot):
     """marks_only_undo и, как у transcript.undo_answer, место открыто, подсказки словаря от ответа сняты."""
     data = T.load(jp)
     segments = marks_only_undo(data, aid, snapshot)
@@ -424,7 +424,7 @@ def _undo_marks(jp, md, aid, snapshot):
             item.pop("note", None)
     data["vocab_suggestions"] = [v for v in data.get("vocab_suggestions") or [] if v.get("card") != aid]
     data["review_done"] = T.review_finished(data)
-    T.save(data, jp, md)
+    T.save(data, jp)
     return True
 
 
@@ -479,7 +479,7 @@ def _repair_recording(store, recording_id, actor, confirmed=None):
                         continue
                     snapshot = draft["state"]["undo_snapshots"][aid]
                     if not T.undo_answer(jp, md, aid, snapshot).get("reverted") and \
-                            not _undo_marks(jp, md, aid, snapshot):
+                            not _undo_marks(jp, aid, snapshot):
                         fix.pop(aid)
                         cards = [x for x in cards if x != aid]
                         res["left"].append({"id": aid, "why": LEFT_NO_SNAPSHOT})
@@ -497,7 +497,7 @@ def _repair_recording(store, recording_id, actor, confirmed=None):
                         if place.get("id") in fix:
                             place["word_ids"] = list(fix[place["id"]])
                             place[REPAIRED] = True
-                    T.save(data, jp, md)
+                    T.save(data, jp)
                     res["fixed"] = list(fix)
                 if cards:
                     items = {it.get("id"): it for it in (P.manifest(jp) or {}).get("items") or []}

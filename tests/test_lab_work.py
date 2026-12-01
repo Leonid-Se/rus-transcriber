@@ -1,7 +1,7 @@
 """Анализ обычной работы лаборатории (шаг 3а, PR-Б): гипотезы моделей и ответы человека по копии prepare --work.
 
 Только синтетика во временной папке: запись в базе и карточки — штатными recordings, review_pack и
-core.apply_answers_files; правка вне карточки — core.edit_span_files от человека; гипотезы — файл hyp-2 со
+core_apply.apply_answers; правка вне карточки — core.edit_span_files от человека; гипотезы — файл hyp-2 со
 словами трёх ролей и протоколом голосования words.combine_hypotheses. Затем prepare --work и analyze.
 Установщик папку lab/ не ставит: в установленной копии (selfcheck.py) набор пропускается.
 """
@@ -34,6 +34,7 @@ if HAVE_LAB:
     import lab_work  # noqa: E402
 
 import core  # noqa: E402
+import core_apply  # noqa: E402
 import hypotheses  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
@@ -139,7 +140,7 @@ class Source:
                                               "ts": f"2026-11-25T10:00:{k:02d}", **row}], where,
                                         trusted_actor=actor)
             try:
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
             except core.CoreError:
                 pass       # ответ неизвестного автора программа как человеческий не применяет — он сохранён
             if edit:

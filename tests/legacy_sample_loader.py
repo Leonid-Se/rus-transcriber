@@ -2,7 +2,7 @@
 
 Образец — один JSON-файл в tests/legacy_samples/: все файлы папки записи рядом с аудио (стенограмма, её MD,
 папка разбора с ответами и вопросами) как тексты. Их один раз собрала программа штатными вызовами файлового
-режима (review_pack.build, add_answers, apply_answers_files, add_interaction_event, transcript.save) на
+режима (review_pack.build, add_answers, core_apply.apply_answers, add_interaction_event, transcript.save) на
 синтетической записи; разовый скрипт — в описании PR Л-3.1 (после Л-5 он уже не запустится). Настоящих путей в
 образцах нет: путь к аудио — метка {AUDIO}, путь к стенограмме — {JOBJSON}; `load` подставляет пути записи теста.
 Имена файлов внутри образца содержат «.transcript.», а на диске репозитория таких файлов быть не должно

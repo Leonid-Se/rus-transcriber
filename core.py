@@ -28,6 +28,7 @@ sys.path.insert(0, str(HERE))
 import paths  # noqa: E402  (дочерние процессы унаследуют HF_HOME и др.)
 import settings  # noqa: E402
 import data_io  # noqa: E402
+import core_apply  # noqa: E402
 from core_apply import CoreError  # noqa: E402,F401
 
 JOBS = paths.JOBS
@@ -1396,7 +1397,7 @@ def apply_answers(job_id):
     jp, md = job_json(job_id)
     if not jp:
         raise CoreError("Расшифровка не найдена или ещё не готова")
-    return apply_answers_files(jp, md)
+    return core_apply.apply_answers(jp, md)
 
 
 def edit_span(job_id, t1, t2, text, speaker="", note="", by=None):
@@ -1762,13 +1763,10 @@ from core_apply import (  # noqa: E402,F401
     _answer_source_snapshot,
     _answers_refreshed,
     _answers_synced,
-    _apply_locked as _apply_answers_files_locked,
-    _apply_once as _apply_answers_files_once,
     _card_errors,
     _legacy_anchor_conflicts,
     _merge_free_reports,
     _replace_open_cards,
     _require_answers_written,
-    apply_answers as apply_answers_files,
     refresh_unapplicable_cards,
 )

@@ -253,13 +253,13 @@ class WrittenButFileChangedMeanwhile(unittest.TestCase):
             real(store, recording_id)
             binding = recordings.document_binding(store, recording_id)
             (binding["root"] / binding["paths"]["md"]).write_bytes(b"external")     # правка после сверки
-        with self.helper.answer_files("sqlite", self.helper.answer_result(word_ids=True)) as (jp, md):
+        with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):
             data = transcript.load(jp)
             data["segments"][0]["words"][0]["w"] = "правка"
             data["segments"][0]["text"] = "правка"
             with mock.patch.object(documents, "guard_before_write", guard_then_edit):
                 with self.assertRaises(documents.NotSynced) as caught:
-                    transcript.save(data, jp, md)
+                    transcript.save(data, jp)
             self.assertEqual(caught.exception.status, "changed")
             self.assertTrue(str(caught.exception).startswith("Записано в базу"))
             self.assertIn(md.name, str(caught.exception))
@@ -280,7 +280,7 @@ class CardsPageWriteOutcome(unittest.TestCase):
         import review_pack
         question = {"id": "r1", "question": "Проверьте", "options": [
             {"label": "Другое слово", "decision": {"text": "другое"}}]}
-        with self.helper.answer_files("sqlite", self.helper.answer_result(word_ids=True)) as (jp, md):
+        with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):
             pack = review_pack.build(jp, [question])
             row = {"id": "r1", "version": pack["version"], "text": "другое", "heard": False}
             with busy({md.name}):
@@ -297,7 +297,7 @@ class RestoreAnswersHonestly(unittest.TestCase):
         data = transcript.load(jp)
         data["segments"][0]["words"][0]["w"] = "правка"
         data["segments"][0]["text"] = "правка"
-        transcript.save(data, jp, md)
+        transcript.save(data, jp)
         store, binding = recordings.open_for_document(jp)
         try:
             return core.prepare_restore_snapshot(binding["recording_id"], 1, 1), binding
@@ -305,7 +305,7 @@ class RestoreAnswersHonestly(unittest.TestCase):
             store.close()
 
     def test_restore_with_a_busy_file_is_not_a_plain_success(self):
-        with self.helper.answer_files("sqlite", self.helper.answer_result(word_ids=True)) as (jp, md):
+        with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):
             snapshot, binding = self.snapshot(jp, md)
             with busy({md.name}):
                 result = core.restore_recording_revision(snapshot)
@@ -315,7 +315,7 @@ class RestoreAnswersHonestly(unittest.TestCase):
             self.assertTrue(result["reason"].startswith("Записано в базу"))
 
     def test_restore_that_wrote_everything_says_so(self):
-        with self.helper.answer_files("sqlite", self.helper.answer_result(word_ids=True)) as (jp, md):
+        with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):
             snapshot, binding = self.snapshot(jp, md)
             result = core.restore_recording_revision(snapshot)
             self.assertIs(result["materialized"], True)
@@ -422,7 +422,7 @@ class OneRussianTextEverywhere(unittest.TestCase):
         self.assertIn("изменилась", review_page.safe_error(storage.Conflict("stale revisions")))
 
     def test_cards_page_apply_shows_the_outcome_and_not_the_code(self):
-        # путь «Применить ответы»: core.apply_answers_files отдаёт исход как CoreError (тип прежнего отказа)
+        # путь «Применить ответы»: core_apply.apply_answers отдаёт исход как CoreError (тип прежнего отказа)
         message = str(self.NOT_SYNCED)
         with tempfile.TemporaryDirectory(prefix="p5b2-page-", dir=os.environ["TEMP"]) as temp:
             root = Path(temp)
@@ -439,11 +439,11 @@ class OneRussianTextEverywhere(unittest.TestCase):
                      "t1": 0.0, "t2": 0.0, "question": "Как?", "options": [{"label": "да", "decision": {}}]}]})
             env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(tmp), TMP=str(tmp),
                        PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1")
-            code = ("import sys, core, review_page\n"
+            code = ("import sys, core, core_apply, review_page\n"
                     "message = sys.argv[4]\n"
                     "def refused(*a, **k):\n"
                     "    raise core.CoreError(message)\n"
-                    "core.apply_answers_files = refused\n"
+                    "core_apply.apply_answers = refused\n"
                     "sys.argv = ['review_page.py', sys.argv[1], '--status', sys.argv[2], '--markdown', sys.argv[3],"
                     " '--port', sys.argv[5]]\n"
                     "review_page.main()\n")
@@ -520,7 +520,7 @@ class McpWritingToolsSpeakRussian(unittest.TestCase):
 
     @contextlib.contextmanager
     def changed_file(self):
-        with self.helper.answer_files("sqlite", self.helper.answer_result(word_ids=True)) as (jp, md):
+        with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):
             word = transcript.load(jp)["segments"][0]["words"][0]
             md.write_bytes(b"human edit")                          # правка человека рядом с аудио
             with mock.patch.object(core, "_done_json", return_value={"json": str(jp), "markdown": str(md)}):

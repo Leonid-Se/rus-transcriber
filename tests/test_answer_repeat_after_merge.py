@@ -12,10 +12,10 @@ from unittest import mock
 import test_answer_outcomes as base  # noqa: E402  (тот же sandbox и те же правила исходов)
 
 import core  # noqa: E402
+import core_apply  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
 
-BACKENDS = base.BACKENDS
 ORIGINAL_DATA = base.result_data
 
 
@@ -33,10 +33,10 @@ QUESTIONS = [{"id": "r1", "question": "Проверьте", "recommended": 0, "o
 
 
 class RepeatAfterMerge(base.AnswerOutcomeCase):
-    def run_case(self, backend, option, words):
+    def run_case(self, option, words):
         with mock.patch.object(base, "result_data", two_word_card), \
                 mock.patch.object(base, "QUESTIONS", copy.deepcopy(QUESTIONS)), \
-                base.answer_files(backend) as (jp, md, version):
+                base.answer_files() as (jp, md, version):
             self.save(jp, version, option=option)
             rep = self.apply(jp, md)            # второй запуск внутри: без ошибки, ничего не меняется
             self.assertEqual(self.outcomes(rep)["r1"], "applied")
@@ -44,27 +44,21 @@ class RepeatAfterMerge(base.AnswerOutcomeCase):
             return jp, md
 
     def test_repeat_after_merge_into_one_word(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                self.run_case(backend, 0, ["другое"])
+        self.run_case(0, ["другое"])
 
     def test_repeat_after_removing_a_word(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                self.run_case(backend, 1, ["тест"])
+        self.run_case(1, ["тест"])
 
     def test_repeat_without_changes(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                self.run_case(backend, 2, ["тест", "слово"])
+        self.run_case(2, ["тест", "слово"])
 
     def test_document_drops_vanished_refs_but_pack_keeps_them(self):
         with mock.patch.object(base, "result_data", two_word_card), \
                 mock.patch.object(base, "QUESTIONS", copy.deepcopy(QUESTIONS)), \
-                base.answer_files("sqlite") as (jp, md, version):
+                base.answer_files() as (jp, md, version):
             self.save(jp, version, option=0)
-            core.apply_answers_files(jp, md)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
+            core_apply.apply_answers(jp, md)
             store, binding = recordings.open_for_document(jp)
             try:
                 data = recordings.load_recording(store, binding["recording_id"])
@@ -87,24 +81,24 @@ class RepeatAfterMerge(base.AnswerOutcomeCase):
 
         with mock.patch.object(base, "result_data", two_word_card), \
                 mock.patch.object(base, "QUESTIONS", copy.deepcopy(QUESTIONS)), \
-                base.answer_files("sqlite") as (jp, md, version):
+                base.answer_files() as (jp, md, version):
             self.save(jp, version, option=0)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             before = self.pack_state(jp)
             with mock.patch.object(recordings, "merge_answer_draft", old_merge):
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
             self.check_outcomes(jp, rep)
             self.assertEqual(self.pack_state(jp), before)
             self.assertEqual(rep["document_sync"], "synced")
 
     def test_repeat_takes_the_unchanged_branch_without_commit(self):
         # Правка А: повтор после слияния слов идёт веткой «ничего не изменилось», commit не вызывается.
-        with mock.patch.object(base, "result_data", two_word_card),                 mock.patch.object(base, "QUESTIONS", copy.deepcopy(QUESTIONS)),                 base.answer_files("sqlite") as (jp, md, version):
+        with mock.patch.object(base, "result_data", two_word_card),                 mock.patch.object(base, "QUESTIONS", copy.deepcopy(QUESTIONS)),                 base.answer_files() as (jp, md, version):
             self.save(jp, version, option=0)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             with mock.patch.object(recordings, "commit_recording_data",
                                    wraps=recordings.commit_recording_data) as commit:
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
             commit.assert_not_called()
 
     @staticmethod
@@ -114,18 +108,18 @@ class RepeatAfterMerge(base.AnswerOutcomeCase):
 
     def failed_first_then_repeat(self, merge=None):
         """Первое применение: документ не записан на диск (ошибка). Повтор должен дописать его."""
-        with mock.patch.object(base, "result_data", two_word_card),                 mock.patch.object(base, "QUESTIONS", copy.deepcopy(QUESTIONS)),                 base.answer_files("sqlite") as (jp, md, version):
+        with mock.patch.object(base, "result_data", two_word_card),                 mock.patch.object(base, "QUESTIONS", copy.deepcopy(QUESTIONS)),                 base.answer_files() as (jp, md, version):
             self.save(jp, version, option=0)
             with mock.patch.object(recordings, "materialize_recording", return_value=[]):
                 with self.assertRaises(core.CoreError) as ctx:
-                    core.apply_answers_files(jp, md)
+                    core_apply.apply_answers(jp, md)
             self.assertIn("обновление документа не завершено", str(ctx.exception))
             self.assertEqual(self.disk_words(jp), ["тест", "слово"])     # на диске ещё старый документ
             if merge is None:
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
             else:
                 with mock.patch.object(recordings, "merge_answer_draft", merge):
-                    rep = core.apply_answers_files(jp, md)
+                    rep = core_apply.apply_answers(jp, md)
             self.assertEqual(rep["document_sync"], "synced")
             self.assertEqual(self.disk_words(jp), ["другое"])            # документ дописан
             store, binding = recordings.open_for_document(jp)

@@ -91,20 +91,20 @@ class Groups(unittest.TestCase):
 
 class Refusal(Base):
     def test_saved_answer_refuses(self):
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             self.press(jp, version, REPLACE, "r4")
             text = self.refused(jp, "r4")
             self.assertIn("«Применить сохранённые ответы»", text)
 
     def test_revert_pending_refuses(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.applied_r4(jp, md, version)
             self.save(jp, version, "r4", kind="revert")
             self.assertEqual(review_pack.answer_states(jp)["r4"]["state"], "revert_pending")
             self.assertIn("«Не отменять»", self.refused(jp, "r4"))
 
     def test_pending_new_refuses(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.applied_r4(jp, md, version)
             self.save(jp, version, "r4", text="этот")
             # К-В3, было: после «Применить» ответ ждал, выход — «Подготовить отмену» → «Применить». Стало: ждёт до
@@ -116,7 +116,7 @@ class Refusal(Base):
             self.assertEqual(self.outcomes(self.apply(jp, md))["r4"]["outcome"], "applied")
 
     def test_several_waiting_cards_named_in_card_order(self):
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             self.press(jp, version, REPLACE, "r4")
             self.save(jp, version, "r2", text="вон")
             self.refused(jp, "r2", "r4")
@@ -124,7 +124,7 @@ class Refusal(Base):
     def test_answer_saved_while_clips_are_cut_is_refused_under_the_lock(self):
         """Ранняя проверка прошла; ответ сохранён, пока режутся клипы новой сборки. Проверка под замком
         видит его: отказ, ответ цел, папка клипов новой сборки удалена."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             dirs = clip_dirs(jp)
             saved = []
 
@@ -144,7 +144,7 @@ class Refusal(Base):
             self.assertEqual(clip_dirs(jp), dirs, "папка клипов новой сборки осталась")
 
     def test_core_refuses_before_cutting_clips(self):
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             self.press(jp, version, REPLACE, "r4")
             with mock.patch.object(review_pack, "cut_clip") as cut, \
                     mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
@@ -176,7 +176,7 @@ class LockHeld(Base):
                 return fn(*args, **kwargs)
             return call
 
-        with files("sqlite") as (jp, _md, _version):
+        with files() as (jp, _md, _version):
             with mock.patch.object(review_pack, "_answers_lock", side_effect=lock), \
                     mock.patch.object(review_pack, "rebuild_check", side_effect=spy("check", real_check)), \
                     mock.patch.object(review_pack, "_write_answers", side_effect=spy("write", real_write)), \
@@ -189,7 +189,7 @@ class LockHeld(Base):
 
 class Allowed(Base):
     def test_applied_answer_does_not_block_and_undo_lost_is_reported(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.applied_r4(jp, md, version)
             rep = self.rebuild(jp)
             self.assertNotEqual(rep["version"], version)
@@ -198,7 +198,7 @@ class Allowed(Base):
             self.assertEqual(self.word(jp, "w5")["w"], "тот", "применённое снято")
 
     def test_applied_without_snapshot_is_not_counted_as_undo_lost(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.applied_r4(jp, md, version)
             state = review_pack.answers_state(jp)
             state.pop("undo_snapshots", None)
@@ -206,7 +206,7 @@ class Allowed(Base):
             self.assertEqual(self.rebuild(jp)["undo_lost"], 0)
 
     def test_unapplicable_answer_does_not_block_and_is_listed(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.save(jp, version, "r4", text="неверно")
             self.assertEqual(self.outcomes(self.apply(jp, md))["r4"]["outcome"], "negative")
             rep = self.rebuild(jp)
@@ -214,7 +214,7 @@ class Allowed(Base):
             self.assertEqual(rep["undo_lost"], 0)
 
     def test_finished_answer_does_not_block(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.applied_r4(jp, md, version)
             self.save(jp, version, "r4", kind="revert")
             self.assertEqual(self.outcomes(self.apply(jp, md))["r4"]["outcome"], "reverted")
@@ -223,7 +223,7 @@ class Allowed(Base):
 
     def test_answer_of_an_old_card_revision_is_not_waiting(self):
         """Ответ прежней редакции карточки (история 13а) к новому вопросу не применяется — он не ждёт."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             self.press(jp, version, REPLACE, "r4")
             old = copy.deepcopy(review_pack.answers_state(jp)["answers"]["r4"])
             card = dict(next(q for q in six.questions() if q["id"] == "r4"), question="Другой вопрос")
@@ -237,7 +237,7 @@ class Allowed(Base):
             self.assertEqual(self.rebuild(jp)["unapplicable"], [])
 
     def test_fresh_pack_report_has_the_new_fields(self):
-        with files("sqlite") as (jp, _md, _version):
+        with files() as (jp, _md, _version):
             rep = self.rebuild(jp)
             self.assertEqual((rep["unapplicable"], rep["undo_lost"]), ([], 0))
 
@@ -260,7 +260,7 @@ class HistoryAfterRebuild(Base):
 
     def test_previous_answers_stay_readable_in_the_previous_review_revision(self):
         import core_screen
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.applied_r4(jp, md, version)
             old = copy.deepcopy(review_pack.answers_state(jp))
             self.assertIn("r4", old["answers"])

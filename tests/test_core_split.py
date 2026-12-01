@@ -23,9 +23,8 @@ REPO = Path(__file__).resolve().parent.parent
 SPLIT = {
     "core_apply": (
         "CoreError", "REFRESH_OUTCOMES", "_answer_item_sources", "_answer_revision_conflicts", "_answer_source_snapshot",
-        "_answers_refreshed", "_answers_synced", "_apply_answers_files_locked", "_apply_answers_files_once",
-        "_card_errors", "_legacy_anchor_conflicts", "_merge_free_reports", "_replace_open_cards", "_require_answers_written",
-        "apply_answers_files", "refresh_unapplicable_cards",
+        "_answers_refreshed", "_answers_synced", "_card_errors", "_legacy_anchor_conflicts",
+        "_merge_free_reports", "_replace_open_cards", "_require_answers_written", "refresh_unapplicable_cards",
     ),
     "core_voices": (
         "REFRESH_MEANINGS", "_speaker_voice_summary", "_voice_hash", "_voice_job_map", "_voice_vocab_context",
@@ -55,13 +54,6 @@ SPLIT = {
         "replace_conflict_file", "replacement_effect", "resolve_conspect_conflict", "resolve_document_conflict",
         "restore_from_backup", "retry_conflict_file", "say_error", "sync_recording_documents",
     ),
-}
-
-
-CORE_APPLY_RENAMES = {
-    "apply_answers_files": "apply_answers",
-    "_apply_answers_files_once": "_apply_once",
-    "_apply_answers_files_locked": "_apply_locked",
 }
 
 
@@ -100,9 +92,8 @@ class CoreSplitTests(unittest.TestCase):
             module = __import__(module_name)
             for name in names:
                 with self.subTest(module=module_name, name=name):
-                    module_name_for_call = CORE_APPLY_RENAMES.get(name, name)
-                    self.assertTrue(hasattr(module, module_name_for_call), "нет в новом модуле")
-                    moved = getattr(module, module_name_for_call)
+                    self.assertTrue(hasattr(module, name), "нет в новом модуле")
+                    moved = getattr(module, name)
                     self.assertIs(getattr(core, name), moved, "core.X не тот же объект")
                     owner = getattr(moved, "__module__", module_name)
                     self.assertEqual(owner, module_name, "остаточная копия или чужое определение")
@@ -119,8 +110,7 @@ class CoreSplitTests(unittest.TestCase):
 
     def test_either_module_can_be_loaded_first_in_a_clean_process(self):
         for module_name, names in SPLIT.items():
-            exports = [(name, CORE_APPLY_RENAMES.get(name, name)) for name in names]
-            check = f"assert all(getattr(core, old) is getattr(m, new) for old, new in {exports!r}); print('ok')"
+            check = f"assert all(getattr(core, n) is getattr(m, n) for n in {names!r}); print('ok')"
             for label, code in (
                     ("первым core", f"import core; import {module_name} as m; {check}"),
                     ("первым " + module_name, f"import {module_name} as m; import core; {check}"),
@@ -132,8 +122,7 @@ class CoreSplitTests(unittest.TestCase):
                     self.assertIn("ok", result.stdout)
 
     def test_apply_mocks_target_the_module_where_the_names_are_used(self):
-        # apply_answers_files здесь нет: это живое имя (его зовёт review_page, подменять его в тестах верно)
-        names = {"_answer_source_snapshot", "_apply_answers_files_locked", "_apply_answers_files_once"}
+        names = {"_answer_source_snapshot", "apply_answers_files", "_apply_answers_files_locked", "_apply_answers_files_once"}
         old_paths = {f"core.{name}" for name in names}
         stale = []
         for path in sorted((REPO / "tests").glob("test_*.py")):

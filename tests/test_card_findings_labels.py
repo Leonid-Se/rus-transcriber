@@ -24,7 +24,7 @@ import test_pause_buttons_short_answers as six  # noqa: E402
 from test_pause_buttons_short_answers import files  # noqa: E402
 from test_cards_drafts import DOM, page as draft_page  # noqa: E402
 
-core = six.core
+core_apply = six.core_apply
 review_pack = six.review_pack
 PROJECT = six.PROJECT
 REPLACE = "Заменить на «тот»"
@@ -63,11 +63,11 @@ class Texts(unittest.TestCase):
 class RepeatApply(six.Case):
     def test_second_apply_reports_unchanged(self):
         """К-14: повторное «Применить» отдаёт неменявшийся ответ в unchanged; страница — «Новых изменений нет»."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.press(jp, version, REPLACE, "r4")
-            first = core.apply_answers_files(jp, md)
+            first = core_apply.apply_answers(jp, md)
             self.assertNotIn("r4", first.get("unchanged") or [])
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertIn("r4", rep.get("unchanged") or [])
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
             if not shutil.which("node"):

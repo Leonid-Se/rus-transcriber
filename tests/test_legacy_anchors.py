@@ -35,6 +35,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 import core  # noqa: E402
+import core_apply  # noqa: E402
 import legacy_anchors as LA  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
@@ -210,7 +211,7 @@ class ApplyGuard(Case):
         with record() as (jp, md, version, _db, _rid):
             before = transcript.load(jp)["segments"]
             self.answer(jp, version, "r1")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = next(r for r in rep["outcomes"] if r["id"] == "r1")
             self.assertEqual(row["outcome"], "apply_conflict")
             self.assertIn("перенесено из старых файлов", row["detail"])
@@ -222,7 +223,7 @@ class ApplyGuard(Case):
     def test_partial_place_is_left_to_human(self):
         with record() as (jp, md, version, _db, _rid):
             self.answer(jp, version, "r2", option=1)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = next(r for r in rep["outcomes"] if r["id"] == "r2")
             self.assertEqual(row["outcome"], "apply_conflict")
             self.assertIn("«в срок»", row["detail"])
@@ -231,7 +232,7 @@ class ApplyGuard(Case):
     def test_correct_place_of_same_record_applies(self):
         with record() as (jp, md, version, _db, _rid):
             self.answer(jp, version, "r3")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(next(r for r in rep["outcomes"] if r["id"] == "r3")["outcome"], "applied")
             self.assertEqual(self.human_marked(jp), ["хорошо"])
 
@@ -266,13 +267,13 @@ class ReviewFixes(Case):
         with record() as (jp, md, version, _db, _rid):
             self.answer(jp, version, "r1", option=1)
             with mock.patch.object(LA, "card_conflicts", return_value={}):
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
             after = transcript.load(jp)["segments"]
             self.assertIn("другое", self.words(jp))
             self.assertIn("перенесено из старых файлов",
                           review_pack.answer_guard(jp, md, "r1", {"kind": "option", "option": 0, "version": version}))
             self.answer(jp, version, "r1", option=0)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(next(r for r in rep["outcomes"] if r["id"] == "r1")["outcome"], "apply_conflict")
             self.assertEqual(transcript.load(jp)["segments"], after)
             # О265c-1 (= T265c-4): первая строка на странице у отказанной замены — по привязке, не «слова изменились»
@@ -295,14 +296,14 @@ class ReviewFixes(Case):
                 state["answers"]["r1"]["confirmation_context"] = recordings.context_for_document(jp)
                 review_pack._write_answers(jp, state)
             with mock.patch.object(LA, "card_conflicts", return_value={}):
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
             self.assertEqual(next(r for r in rep["outcomes"] if r["id"] == "r1")["outcome"], "applied_check")
             self.assertEqual(self.place(jp, "r1")["status"], "human")
             after = transcript.load(jp)["segments"]
             self.answer(jp, version, "r1", option=1)          # человек подтверждает тот же ответ
             st = review_pack.answers_state(jp)
             self.assertTrue(review_pack.confirms_check(st["answers"]["r1"], st.get("application_events") or []))
-            row = next(r for r in core.apply_answers_files(jp, md)["outcomes"] if r["id"] == "r1")
+            row = next(r for r in core_apply.apply_answers(jp, md)["outcomes"] if r["id"] == "r1")
             self.assertEqual(row["outcome"], "apply_conflict")
             self.assertEqual(row["why"], review_pack.ANCHOR_CONFLICT_WHY)
             self.assertEqual(self.place(jp, "r1")["status"], "human", "место закрыто на чужих словах")
@@ -314,13 +315,13 @@ class ReviewFixes(Case):
             data = transcript.load(jp)
             place = next(r for r in data["review"] if r["id"] == "r1")
             place["word_ids"], place[LA.REPAIRED] = list(mismatches(db, rid)["r1"]["by_time"]), True
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             rep = review_pack.upsert_cards(jp, [copy.deepcopy(QUESTIONS[0])], why="тест: пересборка после ремонта")
             self.assertEqual([r["id"] for r in rep["replaced"]], ["r1"])
             card = next(it for it in review_pack.manifest(jp)["items"] if it["id"] == "r1")
             self.assertEqual(card["word_ids"], place["word_ids"])
             self.answer(jp, version, "r1", option=1, rev=review_pack.card_rev(card))
-            row = next(r for r in core.apply_answers_files(jp, md)["outcomes"] if r["id"] == "r1")
+            row = next(r for r in core_apply.apply_answers(jp, md)["outcomes"] if r["id"] == "r1")
             self.assertEqual(row["outcome"], "applied")
             self.assertIn("другое", self.words(jp))
             self.assertNotIn("подписали", self.words(jp))
@@ -347,14 +348,14 @@ class ReviewFixes(Case):
             review_pack.add_answers(jp, [{"id": "r1", "version": version, "kind": "human",
                                           "ts": f"2026-11-28T10:00:{Case._ts:02d}"}], "local", trusted_actor="human")
             self.assertIsNone(review_pack.answer_guard(jp, md, "r1", {"kind": "human", "version": version}))
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertNotEqual(next(r for r in rep["outcomes"] if r["id"] == "r1")["outcome"], "apply_conflict")
             self.assertEqual(self.place(jp, "r1")["status"], "human")
 
     def test_text_names_transcript_not_audio_and_next_step(self):
         with record() as (jp, md, version, _db, _rid):
             self.answer(jp, version, "r1")
-            detail = next(r for r in core.apply_answers_files(jp, md)["outcomes"] if r["id"] == "r1")["detail"]
+            detail = next(r for r in core_apply.apply_answers(jp, md)["outcomes"] if r["id"] == "r1")["detail"]
         self.assertIn("по стенограмме здесь «подписали договор»", detail)
         self.assertIn("Этот ответ не внесён", detail)
         self.assertIn("ответить на неё нужно будет заново", detail)
@@ -372,7 +373,7 @@ class ReviewFixes(Case):
             data = transcript.load(jp)
             place = next(r for r in data["review"] if r["id"] == "r1")
             place["word_ids"], place[LA.REPAIRED] = list(mismatches(db, rid)["r1"]["by_time"]), True
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             rep = core.apply_review_files(jp, md, [{"id": "r1", "text": "иное"}], by="claude")
             self.assertFalse(rep.get("conflicts"))
             self.assertIn("r1", rep["successful_ids"])
@@ -392,10 +393,10 @@ class ReviewFixes(Case):
             place = next(r for r in data["review"] if r["id"] == "r2")
             seg = next(s for s in data["segments"] if s["speaker"] == "Борис")
             place["word_ids"], place[LA.REPAIRED] = [w["word_id"] for w in seg["words"]], True
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             before = transcript.load(jp)["segments"]
             self.answer(jp, version, "r2", option=1)
-            row = next(r for r in core.apply_answers_files(jp, md)["outcomes"] if r["id"] == "r2")
+            row = next(r for r in core_apply.apply_answers(jp, md)["outcomes"] if r["id"] == "r2")
             self.assertEqual(row["outcome"], "apply_conflict")
             self.assertIn("собрана до", row["detail"])
             self.assertEqual(transcript.load(jp)["segments"], before)
@@ -408,10 +409,10 @@ class ReviewFixes(Case):
             data = transcript.load(jp)
             place = next(r for r in data["review"] if r["id"] == "r1")
             place["word_ids"], place[LA.REPAIRED] = list(mismatches(db, rid)["r1"]["by_time"]), True
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             before = transcript.load(jp)["segments"]
             self.answer(jp, version, "r1", option=1)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = next(r for r in rep["outcomes"] if r["id"] == "r1")
             self.assertEqual(row["outcome"], "apply_conflict")
             self.assertEqual(row["why"], review_pack.ANCHOR_CONFLICT_WHY)
@@ -428,7 +429,7 @@ class ReviewFixes(Case):
         С265c-2: заголовок карточки на странице — тоже (cards.html узнаёт отказ по тексту ANCHOR_CONFLICT_WHY)."""
         with record() as (jp, md, version, _db, _rid):
             self.answer(jp, version, "r1")
-            row = next(r for r in core.apply_answers_files(jp, md)["outcomes"] if r["id"] == "r1")
+            row = next(r for r in core_apply.apply_answers(jp, md)["outcomes"] if r["id"] == "r1")
             self.assertEqual(row["why"], review_pack.ANCHOR_CONFLICT_WHY)
             self.assertTrue(row["detail"].startswith(review_pack.ANCHOR_DETAIL_PREFIX))
         page = (PROJECT / "cards.html").read_text(encoding="utf-8")
@@ -482,7 +483,7 @@ class NoFalseRefusalAfterRelink(Case):
             data["review"][2]["t2"] = data["review"][2]["t1"] = 4.9
         with record(migrated=False, mutate=shifted) as (jp, md, version, _db, _rid):
             self.answer(jp, version, "r3")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(next(r for r in rep["outcomes"] if r["id"] == "r3")["outcome"], "applied")
 
 
@@ -500,12 +501,12 @@ class Report(Case):
 
     def test_report_counts_repaired_places(self):
         """С265c-5: отчёт показывает, сколько мест уже исправлено ремонтом."""
-        with record() as (jp, md, _version, db, rid):
+        with record() as (jp, _md, _version, db, rid):
             self.assertEqual(report(db)["repaired"], 0)
             data = transcript.load(jp)
             place = next(r for r in data["review"] if r["id"] == "r1")
             place["word_ids"], place[LA.REPAIRED] = list(mismatches(db, rid)["r1"]["by_time"]), True
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             out = report(db)
         self.assertEqual((out["places"], out["repaired"]), (2, 1))
         self.assertEqual({r["id"]: r["repaired"] for r in out["records"][0]["places"]}, {"r1": True, "r2": False})
@@ -563,7 +564,7 @@ class Repair(Case):
         """Ответ «Применить», как до защиты S24: ложится на word_ids места (чужие слова), снимок отмены есть."""
         self.answer(jp, version, aid, option)
         with mock.patch.object(LA, "card_conflicts", return_value={}):
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
         self.assertEqual(next(r for r in rep["outcomes"] if r["id"] == aid)["outcome"], "applied")
 
     def test_plan_only_reads(self):
@@ -599,7 +600,7 @@ class Repair(Case):
             self.assertEqual((out["places"], out["repaired"]), (2, 2))
             # человек отвечает на новую редакцию: ответ ложится на верные слова, защита не мешает
             self.answer(jp, version, "r1", rev=2)
-            result = core.apply_answers_files(jp, md)
+            result = core_apply.apply_answers(jp, md)
             self.assertEqual(next(r for r in result["outcomes"] if r["id"] == "r1")["outcome"], "applied")
             self.assertEqual(self.human_marked(jp), ["договор", "подписали"])
             again, shown = repair()
@@ -628,7 +629,7 @@ class Repair(Case):
         """S265-2: ответ, не внесённый защитой, после ремонта сам не вносится — он в истории новой редакции."""
         with record() as (jp, md, version, _db, _rid):
             self.answer(jp, version, "r2", option=1)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             self.assertEqual(review_pack.answers_state(jp)["answers"]["r2"]["option"], 1)
             repair()
             card = self.card(jp, "r2")
@@ -723,7 +724,7 @@ class Repair(Case):
                                         "after": transcript._undo_fingerprint(after)}
         review_pack._write_answers(jp, state)
         self.answer(jp, version, "r3")
-        core.apply_answers_files(jp, md)
+        core_apply.apply_answers(jp, md)
         self.assertEqual(self.place(jp, "r3")["status"], "resolved")
         return before
 

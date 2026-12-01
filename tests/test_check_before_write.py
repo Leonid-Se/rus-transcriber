@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 import core
+import core_apply
 import documents
 import recordings
 import review_pack
@@ -395,20 +396,20 @@ class EveryWritePathChecksFirst(unittest.TestCase):
         if name == "card":
             return lambda: review_pack.add_answers(jp, [row], "local", trusted_actor="human")
         review_pack.add_answers(jp, [row], "local", trusted_actor="human")
-        return lambda: core.apply_answers_files(jp, md)
+        return lambda: core_apply.apply_answers(jp, md)
 
     @staticmethod
     def edit_word(jp, md):
         data = transcript.load(jp)
         data["segments"][0]["words"][0]["w"] = "правка"
         data["segments"][0]["text"] = "правка"
-        transcript.save(data, jp, md)
+        transcript.save(data, jp)
 
     def test_manual_edit_of_any_file_stops_every_path_before_the_database(self):
         for name in ("save", "card", "answers", "restore"):
             for kind in KINDS:
                 with self.subTest(path=name, kind=kind):
-                    with self.helper.answer_files("sqlite", self.helper.answer_result(word_ids=True)) as (jp, md):
+                    with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):
                         run = self.prepared(name, jp, md)
                         store, binding = recordings.open_for_document(jp)
                         try:
@@ -431,7 +432,7 @@ class EveryWritePathChecksFirst(unittest.TestCase):
                             store.close()
 
     def test_missing_file_is_restored_by_the_write(self):
-        with self.helper.answer_files("sqlite", self.helper.answer_result(word_ids=True)) as (jp, md):
+        with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):
             md.unlink()
             self.edit_word(jp, md)
             self.assertIn("правка", md.read_text(encoding="utf-8"))

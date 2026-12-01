@@ -27,6 +27,7 @@ import test_pause_buttons_short_answers as six  # noqa: E402
 from test_pause_buttons_short_answers import files  # noqa: E402
 
 core = six.core
+core_apply = six.core_apply
 review_pack = six.review_pack
 REPLACE = "Заменить на «тот»"
 
@@ -62,7 +63,7 @@ class Base(six.Case):
 
 class Append(Base):
     def test_second_portion_keeps_version_answers_and_events(self):
-        with files("sqlite", qs=first()) as (jp, _md, version):
+        with files(qs=first()) as (jp, _md, version):
             self.save(jp, version, "r2", text="вон")
             review_pack.add_interaction_event(jp, "r2", version, "audio_play", "session-1")
             before = copy.deepcopy(review_pack.answers_state(jp))
@@ -80,7 +81,7 @@ class Append(Base):
                                 for i in review_pack.manifest(jp)["items"][2:]))
 
     def test_applied_answer_survives_and_undo_works_after_append(self):
-        with files("sqlite", qs=[q for q in six.questions() if q["id"] == "r4"]) as (jp, md, version):
+        with files(qs=[q for q in six.questions() if q["id"] == "r4"]) as (jp, md, version):
             self.press(jp, version, REPLACE, "r4")
             self.assertEqual(self.outcomes(self.apply(jp, md))["r4"]["outcome"], "applied")
             snaps = copy.deepcopy(review_pack.answers_state(jp).get("undo_snapshots"))
@@ -92,7 +93,7 @@ class Append(Base):
             self.assertEqual(self.word(jp, "w5")["w"], "та")
 
     def test_card_already_in_pack_is_skipped(self):
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             self.press(jp, version, REPLACE, "r4")
             rep = self.append(jp)
             self.assertFalse(rep["written"])
@@ -100,7 +101,7 @@ class Append(Base):
             self.assertEqual(review_pack.answer_states(jp)["r4"]["state"], "saved")
 
     def test_card_with_unapplicable_answer_gets_a_new_revision(self):
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             self.press(jp, version, REPLACE, "r4")
             real = review_pack.answer_states_of
 
@@ -121,7 +122,7 @@ class Append(Base):
     def test_old_listening_card_without_listen_fp_is_not_refreshed(self):
         """Старая карточка «модели расходятся» без listen_fp (до К-5) с неприменимым ответом: тот же вопрос —
         не новая редакция и не «уже в пакете»."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             store = review_pack.answers_state(jp)
             for item in store["manifest"]["items"]:
                 item.pop("listen_fp", None) if item["id"] == "r3" else None
@@ -136,9 +137,9 @@ class Append(Base):
     def test_pending_contradiction_is_appended_by_itself(self):
         """Противоречие r4 без карточки в пакете (так бывает при card: not_replaced, 13б) дописывается
         вместе с порцией, хотя агент его не назвал."""
-        with files("sqlite", qs=[q for q in six.questions() if q["id"] == "r4"]) as (jp, md, version):
+        with files(qs=[q for q in six.questions() if q["id"] == "r4"]) as (jp, md, version):
             self.press(jp, version, REPLACE, "r4")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             core.edit_span_files(jp, md, 3.0, 3.0, "тут", by="human")
             store = review_pack.answers_state(jp)
             store["manifest"]["items"] = [i for i in store["manifest"]["items"] if i["id"] != "r4"]
@@ -147,7 +148,7 @@ class Append(Base):
             self.assertEqual(sorted(r["id"] for r in rep["added"]), ["r2", "r4"])
 
     def test_limit_200(self):
-        with files("sqlite", qs=first()) as (jp, _md, _version):
+        with files(qs=first()) as (jp, _md, _version):
             with mock.patch.object(review_pack, "APPEND_LIMIT", 3):
                 rep = self.append(jp)
             self.assertEqual([r["id"] for r in rep["added"]], ["r3"])
@@ -158,7 +159,7 @@ class Append(Base):
 
 class Races(Base):
     def test_answer_saved_while_clips_are_cut_is_kept(self):
-        with files("sqlite", qs=first()) as (jp, _md, version):
+        with files(qs=first()) as (jp, _md, version):
             saved = []
 
             def cut(_src, t1, _t2, _out):
@@ -173,7 +174,7 @@ class Races(Base):
             self.assertEqual(review_pack.answer_states(jp)["r2"]["state"], "saved")
 
     def test_place_changed_while_clips_are_cut_is_skipped(self):
-        with files("sqlite", qs=first()) as (jp, _md, _version):
+        with files(qs=first()) as (jp, _md, _version):
             real_card = review_pack._card
             calls = []
 
@@ -191,7 +192,7 @@ class Races(Base):
             self.assertEqual(parts(jp), [])
 
     def test_conflict_from_apply_retries_once(self):
-        with files("sqlite", qs=first()) as (jp, _md, _version):
+        with files(qs=first()) as (jp, _md, _version):
             import storage
             real = review_pack._write_answers
             calls = []
@@ -209,7 +210,7 @@ class Races(Base):
             self.assertEqual(ids(jp), ["r1", "r2", "r3", "r4"])
 
     def test_second_conflict_refuses_and_removes_own_temp_clips(self):
-        with files("sqlite", qs=first()) as (jp, _md, version):
+        with files(qs=first()) as (jp, _md, version):
             import storage
             with mock.patch.object(review_pack, "_write_answers", side_effect=storage.Conflict("x")),                     mock.patch.object(review_pack, "cut_clip", side_effect=cut_file):
                 with self.assertRaises(core.CoreError) as caught:
@@ -233,7 +234,7 @@ class Races(Base):
                 finally:
                     depth[0] -= 1
 
-        with files("sqlite", qs=first()) as (jp, _md, _version):
+        with files(qs=first()) as (jp, _md, _version):
             with mock.patch.object(review_pack, "_answers_lock", side_effect=lock), \
                     mock.patch.object(review_pack, "cut_clip",
                                       side_effect=lambda _s, t1, _t2, _o: seen.append(depth[0]) or t1):
@@ -248,7 +249,7 @@ class Risky(Base):
         """Две порции одновременно: клипы режутся параллельно вне замка; обе дописаны, одно место — один раз,
         pack_rev и имена клипов не повторяются."""
         import threading
-        with files("sqlite", qs=first()) as (jp, _md, _version):
+        with files(qs=first()) as (jp, _md, _version):
             barrier = threading.Barrier(2, timeout=20)
 
             def cut(_src, t1, _t2, out):
@@ -293,7 +294,7 @@ class Risky(Base):
         def body(md):
             return [line for line in Path(md).read_bytes().splitlines() if not line.startswith(meta)]
 
-        with files('sqlite', qs=first()) as (jp, md, version):
+        with files(qs=first()) as (jp, md, version):
             before = body(md)
             self.assertTrue(self.append(jp)['written'])
             self.assertEqual(body(md), before)
@@ -302,7 +303,7 @@ class Risky(Base):
 
     def test_pack_built_before_13a_takes_a_portion(self):
         """Пакет до 13а: нет pack_rev, clips_dir и source_revision у карточек — порция дописывается."""
-        with files("sqlite", qs=first()) as (jp, _md, version):
+        with files(qs=first()) as (jp, _md, version):
             store = review_pack.answers_state(jp)
             store["manifest"].pop("pack_rev", None)
             store["manifest"].pop("clips_dir", None)
@@ -320,14 +321,14 @@ class Risky(Base):
 
 class Entry(Base):
     def test_rebuild_true_rebuilds_with_the_guard(self):
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             self.press(jp, version, REPLACE, "r4")
             with self.assertRaises(core.CoreError) as caught:
                 self.append(jp, six.questions(), rebuild=True)
             self.assertIn("№4 (r4)", str(caught.exception))
 
     def test_other_recording_pack_is_built_anew(self):
-        with files("sqlite", qs=first()) as (jp, _md, version):
+        with files(qs=first()) as (jp, _md, version):
             store = review_pack.answers_state(jp)
             store["manifest"]["recording_id"] = "другая"
             review_pack._write_answers(jp, store)
@@ -337,7 +338,7 @@ class Entry(Base):
             self.assertEqual(ids(jp), ["r3", "r4"])
 
     def test_no_pack_builds(self):
-        with files("sqlite", qs=first()) as (jp, _md, _version):
+        with files(qs=first()) as (jp, _md, _version):
             with mock.patch.object(review_pack, "manifest", return_value=None), \
                     mock.patch.object(review_pack, "build", return_value={"built": 1}) as build:
                 self.assertEqual(self.append(jp), {"built": 1})

@@ -24,14 +24,13 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 import core  # noqa: E402
+import core_apply  # noqa: E402
 import quotes  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
 import settings  # noqa: E402
 import transcript  # noqa: E402
 import workflow  # noqa: E402
-
-BACKENDS = ("sqlite",)      # Л-3.2: файловый режим из тестов убран; цикл по одному режиму оставлен ради малого диффа
 
 
 def word(wid, text, s, e=None):
@@ -223,7 +222,7 @@ class PlacesOverlapTests(unittest.TestCase):
         self.assertFalse(transcript.places_overlap(place(1.0), bad))
 
 
-# ---------- записи в обоих режимах хранения ----------
+# ---------- записи в базе ----------
 AS_IS_REFUSAL = "в паузе нет слов — подтверждать «как есть» нечего; впишите услышанное в поле ответа («Имя: слова»)"
 SPEAKER_REFUSAL = "в паузе нет слов — подписывать говорящего нечему; впишите услышанное в поле ответа («Имя: слова»)"
 TEXT_REFUSAL = "вариант с текстом в пустую паузу не вписывается; впишите услышанное в поле ответа («Имя: слова»)"
@@ -251,10 +250,8 @@ def pause_questions(r1_decision=None):
 
 
 @contextlib.contextmanager
-def pause_files(backend, data=None, questions=None):
-    """Пара файлов стенограммы записи в базе (режим хранения только sqlite) и собранный пакет: (jp, md, версия)."""
-    if backend != "sqlite":
-        raise ValueError(f"режим {backend!r}: файловый режим из тестов убран (Л-3.2), нужен «sqlite»")
+def pause_files(data=None, questions=None):
+    """Пара файлов стенограммы записи в базе и собранный пакет: (jp, md, версия)."""
     with tempfile.TemporaryDirectory(dir=_TMP) as temp:
         root = Path(temp)
         db, audio = root / "state.sqlite3", root / "sample.wav"
@@ -312,9 +309,9 @@ class PauseCase(unittest.TestCase):
 
     def apply(self, jp, md):
         """Применить ответы как человек; повторный запуск ничего не меняет."""
-        rep = core.apply_answers_files(jp, md)
+        rep = core_apply.apply_answers(jp, md)
         before = transcript.load(jp)
-        again = core.apply_answers_files(jp, md)
+        again = core_apply.apply_answers(jp, md)
         self.assertEqual(transcript.load(jp), before, "повторный запуск изменил стенограмму")
         self.assertEqual({k: v["outcome"] for k, v in self.outcomes(again).items()},
                          {k: v["outcome"] for k, v in self.outcomes(rep).items()})
@@ -331,48 +328,45 @@ class PauseAsIsTests(PauseCase):
     def test_empty_pause_refuses_as_is_speaker_and_text_with_reason(self):
         cases = (({}, AS_IS_REFUSAL), ({"speaker": "Анна"}, SPEAKER_REFUSAL), ({"text": "вот"}, TEXT_REFUSAL),
                  ({"speaker": "Анна", "text": "вот"}, TEXT_REFUSAL))
-        for backend in BACKENDS:
-            for decision, why in cases:
-                with self.subTest(backend=backend, decision=decision), \
-                        pause_files(backend, questions=pause_questions(decision)) as (jp, md, version):
-                    before = transcript.load(jp)
-                    self.save(jp, version, option=0)
-                    rep = self.apply(jp, md)
-                    row = self.outcomes(rep)["r1"]
-                    self.assertEqual(row["outcome"], "pause_refused")
-                    self.assertIn(why, row.get("detail", ""))
-                    self.assertEqual(self.texts(jp), ["начало", "Ну", "дальше"])
-                    self.assertUntouchedNeighbors(jp)
-                    self.assertEqual(self.place_of(jp, "r1")["status"], "open")
-                    self.assertEqual(transcript.load(jp)["segments"], before["segments"])
+        for decision, why in cases:
+            with self.subTest(decision=decision), \
+                    pause_files(questions=pause_questions(decision)) as (jp, md, version):
+                before = transcript.load(jp)
+                self.save(jp, version, option=0)
+                rep = self.apply(jp, md)
+                row = self.outcomes(rep)["r1"]
+                self.assertEqual(row["outcome"], "pause_refused")
+                self.assertIn(why, row.get("detail", ""))
+                self.assertEqual(self.texts(jp), ["начало", "Ну", "дальше"])
+                self.assertUntouchedNeighbors(jp)
+                self.assertEqual(self.place_of(jp, "r1")["status"], "open")
+                self.assertEqual(transcript.load(jp)["segments"], before["segments"])
 
     def test_apply_review_refuses_for_agent_and_human_without_changing_data(self):
         cases = (({"id": "r1"}, AS_IS_REFUSAL), ({"id": "r1", "speaker": "Анна"}, SPEAKER_REFUSAL),
                  ({"id": "r1", "text": "вот"}, TEXT_REFUSAL))
-        for backend in BACKENDS:
-            for decision, why in cases:
-                for by in ("claude", "human"):
-                    with self.subTest(backend=backend, decision=decision, by=by), \
-                            pause_files(backend) as (jp, md, _version):
-                        before = transcript.load(jp)
-                        _, rep = transcript.apply_review(jp, md, [decision], by=by)
-                        self.assertEqual(rep.get("conflicts"), [{"id": "r1", "why": why}])
-                        self.assertFalse(rep.get("not_found"))
-                        self.assertEqual(rep["successful_ids"], [])
-                        self.assertEqual(transcript.load(jp), before)
+        for decision, why in cases:
+            for by in ("claude", "human"):
+                with self.subTest(decision=decision, by=by), \
+                        pause_files() as (jp, md, _version):
+                    before = transcript.load(jp)
+                    _, rep = transcript.apply_review(jp, md, [decision], by=by)
+                    self.assertEqual(rep.get("conflicts"), [{"id": "r1", "why": why}])
+                    self.assertFalse(rep.get("not_found"))
+                    self.assertEqual(rep["successful_ids"], [])
+                    self.assertEqual(transcript.load(jp), before)
 
     def test_pause_with_words_inside_confirms_only_its_own_words(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), \
-                    pause_files(backend, pause_result(inside=True)) as (jp, md, version):
-                self.save(jp, version, option=0)
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied")
-                self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
-                inside = self.word(jp, "w4")
-                self.assertEqual(inside.get("by"), "human")
-                self.assertIn("text", inside.get("provenance") or {})
-                self.assertUntouchedNeighbors(jp)
+        with \
+                pause_files(pause_result(inside=True)) as (jp, md, version):
+            self.save(jp, version, option=0)
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied")
+            self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
+            inside = self.word(jp, "w4")
+            self.assertEqual(inside.get("by"), "human")
+            self.assertIn("text", inside.get("provenance") or {})
+            self.assertUntouchedNeighbors(jp)
 
     def test_pause_with_bad_time_does_not_stop_the_other_cards(self):
         """Чек-лист раздела 6: место без t1 среди годных не роняет сборку и применение. Негодное время (строка,
@@ -380,7 +374,7 @@ class PauseAsIsTests(PauseCase):
         data = pause_result()
         data["review"][0] = {"id": "r1", "status": "open", "t": 1.0, "t2": 2.0, "speaker": "Анна",
                              "reasons": ["missed"], "text": ""}
-        with pause_files("sqlite", data) as (jp, md, version):
+        with pause_files(data) as (jp, md, version):
             self.save(jp, version, aid="r2", option=0)
             rep = self.apply(jp, md)
             self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "applied", rep.get("outcomes"))
@@ -391,30 +385,28 @@ class PauseAsIsTests(PauseCase):
                 data = pause_result()
                 data["review"][0] = {"id": "r1", "status": "open", "t": 1.0, "t1": bad, "t2": 2.0, "speaker": "Анна",
                                      "reasons": ["missed"], "text": ""}
-                with self.assertRaises(ValueError), pause_files("sqlite", data):
+                with self.assertRaises(ValueError), pause_files(data):
                     pass
 
     def test_build_does_not_give_pause_the_neighbor_word(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), pause_files(backend) as (jp, md, _version):
-                items = {i["id"]: i for i in review_pack.manifest(jp)["items"]}
-                self.assertNotIn("word_ids", items["r1"])
-                self.assertEqual(items["r2"]["word_ids"], ["w2"])
+        with pause_files() as (jp, md, _version):
+            items = {i["id"]: i for i in review_pack.manifest(jp)["items"]}
+            self.assertNotIn("word_ids", items["r1"])
+            self.assertEqual(items["r2"]["word_ids"], ["w2"])
 
     def test_old_pack_with_neighbor_in_pause_word_ids_is_read_by_the_new_rule(self):
         """Старый пакет (так писал main) нёс у паузы ID соседнего слова; он не читается."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), pause_files(backend) as (jp, md, version):
-                state = review_pack.answers_state(jp)
-                next(i for i in state["manifest"]["items"] if i["id"] == "r1")["word_ids"] = ["w2"]
-                review_pack._write_answers(jp, state)
-                self.save(jp, version, option=0)
-                decisions, _ = review_pack.decisions(jp)
-                self.assertTrue(all("word_ids" not in d for d in decisions if d["id"] == "r1"))
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "pause_refused")
-                self.assertUntouchedNeighbors(jp)
-                self.assertEqual(self.texts(jp), ["начало", "Ну", "дальше"])
+        with pause_files() as (jp, md, version):
+            state = review_pack.answers_state(jp)
+            next(i for i in state["manifest"]["items"] if i["id"] == "r1")["word_ids"] = ["w2"]
+            review_pack._write_answers(jp, state)
+            self.save(jp, version, option=0)
+            decisions, _ = review_pack.decisions(jp)
+            self.assertTrue(all("word_ids" not in d for d in decisions if d["id"] == "r1"))
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "pause_refused")
+            self.assertUntouchedNeighbors(jp)
+            self.assertEqual(self.texts(jp), ["начало", "Ну", "дальше"])
 
 
 class PauseWithWordsTests(PauseCase):
@@ -426,16 +418,15 @@ class PauseWithWordsTests(PauseCase):
         self.assertEqual(transcript._find_span(inside, place(2.0, word_ids=["w2"])), (0, 2, 3))
 
     def test_build_gives_a_pause_with_words_no_word_ids_either(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), pause_files(backend, pause_result(inside=True)) as (jp, _md, _v):
-                items = {i["id"]: i for i in review_pack.manifest(jp)["items"]}
-                self.assertNotIn("word_ids", items["r1"])
-                self.assertEqual(items["r2"]["word_ids"], ["w2"])
+        with pause_files(pause_result(inside=True)) as (jp, _md, _v):
+            items = {i["id"]: i for i in review_pack.manifest(jp)["items"]}
+            self.assertNotIn("word_ids", items["r1"])
+            self.assertEqual(items["r2"]["word_ids"], ["w2"])
 
     def test_old_pack_neighbor_edit_does_not_block_and_pause_word_does_in_sqlite(self):
         """Старый пакет с ID соседа в word_ids паузы: сверяются слова паузы, а не соседа."""
         for neighbor_edited in (True, False):
-            with self.subTest(neighbor_edited=neighbor_edited), pause_files("sqlite") as (jp, md, version):
+            with self.subTest(neighbor_edited=neighbor_edited), pause_files() as (jp, md, version):
                 state = review_pack.answers_state(jp)
                 next(i for i in state["manifest"]["items"] if i["id"] == "r1")["word_ids"] = ["w2"]
                 review_pack._write_answers(jp, state)
@@ -451,15 +442,14 @@ class PauseWithWordsTests(PauseCase):
 
 class PauseSqliteGuardTests(PauseCase):
     def test_free_answer_on_empty_pause_is_applied(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), pause_files(backend) as (jp, md, version):
-                self.save(jp, version, text="Анна: угу")
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
-                self.assertEqual(self.texts(jp), ["начало", "угу", "Ну", "дальше"])
+        with pause_files() as (jp, md, version):
+            self.save(jp, version, text="Анна: угу")
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
+            self.assertEqual(self.texts(jp), ["начало", "угу", "Ну", "дальше"])
 
     def test_word_written_into_pause_after_build_blocks_the_answer_in_sqlite(self):
-        with pause_files("sqlite") as (jp, md, version):
+        with pause_files() as (jp, md, version):
             transcript.edit_span(jp, md, 1.4, 1.6, "ага", speaker="Анна", by="human")
             self.assertEqual(self.texts(jp), ["начало", "ага", "Ну", "дальше"])
             before = copy.deepcopy(transcript.load(jp)["segments"])
@@ -470,7 +460,7 @@ class PauseSqliteGuardTests(PauseCase):
             self.assertEqual(transcript.load(jp)["segments"], before)
 
     def test_unrelated_edit_next_to_pause_does_not_block_in_sqlite(self):
-        with pause_files("sqlite") as (jp, md, version):
+        with pause_files() as (jp, md, version):
             transcript.edit_span(jp, md, 2.5, 2.9, "далее", by="human")
             self.save(jp, version, text="Анна: угу")
             rep = self.apply(jp, md)
@@ -504,51 +494,48 @@ class ListeningFingerprintTests(PauseCase):
         self.assertEqual([w["w"] for w in transcript._interval_words(data, 1.0, 2.0)], ["начало"])
 
     def test_resolved_listening_survives_a_save_by_the_new_code(self):
-        for backend in BACKENDS:
-            data = pause_result()
-            data["segments"][0]["words"][0] = dict(self.W1)
-            data["review"] = [{"id": "r9", "status": "resolved", "t": 1.0, "t1": 1.0, "t2": 2.0, "gap": [1.0, 2.0],
-                               "speaker": None, "text": "", "reasons": ["asr", "missed"],
-                               "asr_problem": {"model": "whisper", "state": "empty_unknown", "words_from": []},
-                               "listening": {"by": "human", "result": "words", "at": "2026-11-23T10:00:00Z",
-                                             "fingerprint": transcript._listening_fingerprint([self.W1])}}]
-            with self.subTest(backend=backend), pause_files(backend, data, []) as (jp, md, _version):
-                transcript.edit_span(jp, md, 2.5, 2.9, "далее", by="human")
-                item = self.place_of(jp, "r9")
-                self.assertEqual(item["status"], "resolved")
-                self.assertEqual(item["listening"]["result"], "words")
+        data = pause_result()
+        data["segments"][0]["words"][0] = dict(self.W1)
+        data["review"] = [{"id": "r9", "status": "resolved", "t": 1.0, "t1": 1.0, "t2": 2.0, "gap": [1.0, 2.0],
+                           "speaker": None, "text": "", "reasons": ["asr", "missed"],
+                           "asr_problem": {"model": "whisper", "state": "empty_unknown", "words_from": []},
+                           "listening": {"by": "human", "result": "words", "at": "2026-11-23T10:00:00Z",
+                                         "fingerprint": transcript._listening_fingerprint([self.W1])}}]
+        with pause_files(data, []) as (jp, md, _version):
+            transcript.edit_span(jp, md, 2.5, 2.9, "далее", by="human")
+            item = self.place_of(jp, "r9")
+            self.assertEqual(item["status"], "resolved")
+            self.assertEqual(item["listening"]["result"], "words")
 
 
 class HeldPauseTests(PauseCase):
-    def held(self, backend):
-        return pause_files(backend, pause_result(r1_status="human"))
+    def held(self):
+        return pause_files(pause_result(r1_status="human"))
 
     def test_agent_may_edit_the_neighbor_of_a_held_pause(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), self.held(backend) as (jp, md, _version):
-                _, rep = transcript.apply_review(jp, md, [{"id": "r2", "text": "ну"}], by="claude")
-                self.assertFalse(rep.get("conflicts"), rep)
-                self.assertEqual(self.word(jp, "w2")["w"], "ну")
-                self.assertEqual(self.place_of(jp, "r1")["status"], "human")
+        with self.held() as (jp, md, _version):
+            _, rep = transcript.apply_review(jp, md, [{"id": "r2", "text": "ну"}], by="claude")
+            self.assertFalse(rep.get("conflicts"), rep)
+            self.assertEqual(self.word(jp, "w2")["w"], "ну")
+            self.assertEqual(self.place_of(jp, "r1")["status"], "human")
 
     def test_agent_may_place_text_over_the_neighbor_but_not_inside_the_pause(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), self.held(backend) as (jp, md, _version):
-                _, rep = transcript.apply_word_edits(
-                    jp, md, [{"op": "place_text", "t1": 2.0, "t2": 2.5, "text": "ну дальше", "card": "a1",
-                              "word_ids": ["w2", "w3"]}], by="claude")
-                self.assertFalse(rep["failed"], rep)
-                self.assertEqual(self.texts(jp), ["начало", "ну", "дальше"])
-                _, rep = transcript.apply_word_edits(
-                    jp, md, [{"op": "insert", "s": 1.4, "e": 1.5, "text": "ага", "speaker": "Анна",
-                              "after_id": "w1", "card": "a2"}], by="claude")
-                self.assertIn("оставлено человеку", rep["failed"].get("a2", ""))
-                _, rep = transcript.apply_word_edits(
-                    jp, md, [{"op": "place_text", "t1": 1.2, "t2": 1.3, "text": "ага", "speaker": "Анна",
-                              "card": "a3"}], by="claude")
-                self.assertIn("оставлено человеку", rep["failed"].get("a3", ""))
-                self.assertEqual(self.texts(jp), ["начало", "ну", "дальше"])
-                self.assertEqual(self.place_of(jp, "r1")["status"], "human")
+        with self.held() as (jp, md, _version):
+            _, rep = transcript.apply_word_edits(
+                jp, md, [{"op": "place_text", "t1": 2.0, "t2": 2.5, "text": "ну дальше", "card": "a1",
+                          "word_ids": ["w2", "w3"]}], by="claude")
+            self.assertFalse(rep["failed"], rep)
+            self.assertEqual(self.texts(jp), ["начало", "ну", "дальше"])
+            _, rep = transcript.apply_word_edits(
+                jp, md, [{"op": "insert", "s": 1.4, "e": 1.5, "text": "ага", "speaker": "Анна",
+                          "after_id": "w1", "card": "a2"}], by="claude")
+            self.assertIn("оставлено человеку", rep["failed"].get("a2", ""))
+            _, rep = transcript.apply_word_edits(
+                jp, md, [{"op": "place_text", "t1": 1.2, "t2": 1.3, "text": "ага", "speaker": "Анна",
+                          "card": "a3"}], by="claude")
+            self.assertIn("оставлено человеку", rep["failed"].get("a3", ""))
+            self.assertEqual(self.texts(jp), ["начало", "ну", "дальше"])
+            self.assertEqual(self.place_of(jp, "r1")["status"], "human")
 
 
 class HeldSpanBoundaryTests(unittest.TestCase):
@@ -611,10 +598,10 @@ def one_question(rid="r1"):
 
 
 class FreeAnswerCase(PauseCase):
-    def run_answer(self, backend, data, text, questions=None, aid="r1"):
+    def run_answer(self, data, text, questions=None, aid="r1"):
         """Ответ текстом на карточку aid; -> (отчёт, стенограмма) внутри открытых файлов не возвращается:
         возвращаются тексты слов, чтобы файлы можно было закрыть."""
-        with pause_files(backend, data, questions or one_question(aid)) as (jp, md, version):
+        with pause_files(data, questions or one_question(aid)) as (jp, md, version):
             self.save(jp, version, aid=aid, text=text)
             rep = self.apply(jp, md)
             return rep, self.texts(jp), transcript.load(jp)
@@ -626,121 +613,105 @@ class NeighborRecognitionTests(FreeAnswerCase):
         [gap(1.0, 2.0, id="r1")]))
 
     def test_neighbor_after_the_pause_is_recognized(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                rep, texts, data = self.run_answer(backend, self.DATA(), "Анна: Вот. Ну")
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied")
-                self.assertEqual(texts, ["начало", "Вот.", "Ну", "дальше"])
-                neighbor = next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w2")
-                for key in ("by", "provenance", "edited"):
-                    self.assertNotIn(key, neighbor)
+        rep, texts, data = self.run_answer(self.DATA(), "Анна: Вот. Ну")
+        self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied")
+        self.assertEqual(texts, ["начало", "Вот.", "Ну", "дальше"])
+        neighbor = next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w2")
+        for key in ("by", "provenance", "edited"):
+            self.assertNotIn(key, neighbor)
 
     def test_neighbor_before_the_pause_is_recognized(self):
         data = custom_result([("w1", "Ну", 0.5, "Анна"), ("w3", "дальше", 2.5, "Анна")], [gap(1.0, 2.0, id="r1")])
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                rep, texts, _ = self.run_answer(backend, data, "Анна: Ну вот")
-                self.assertEqual(texts, ["Ну", "вот", "дальше"])
+        rep, texts, _ = self.run_answer(data, "Анна: Ну вот")
+        self.assertEqual(texts, ["Ну", "вот", "дальше"])
 
     def test_one_answer_token_is_one_transcript_word(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                rep, texts, _ = self.run_answer(backend, self.DATA(), "Анна: ну, ну")
-                self.assertEqual(texts, ["начало", "ну,", "Ну", "дальше"])
+        rep, texts, _ = self.run_answer(self.DATA(), "Анна: ну, ну")
+        self.assertEqual(texts, ["начало", "ну,", "Ну", "дальше"])
 
     def test_other_speaker_or_far_neighbor_is_not_recognized(self):
         other = custom_result([("w1", "начало", 0.5, "Анна"), ("w2", "Ну", 2.0, "Борис"), ("w3", "дальше", 2.5, "Борис")],
                               [gap(1.0, 2.0, id="r1")])
         far = custom_result([("w1", "начало", 0.5, "Анна"), ("w2", "Ну", 4.5, "Анна")], [gap(1.0, 2.0, id="r1")])
-        for backend in BACKENDS:
-            with self.subTest(backend=backend, case="другой говорящий"):
-                _, texts, _ = self.run_answer(backend, other, "Анна: Вот. Ну")
-                self.assertEqual(texts, ["начало", "Вот.", "Ну", "Ну", "дальше"])
-            with self.subTest(backend=backend, case="дальше предела"):
-                _, texts, _ = self.run_answer(backend, far, "Анна: Вот. Ну")
-                self.assertEqual(texts, ["начало", "Вот.", "Ну", "Ну"])
+        with self.subTest(case="другой говорящий"):
+            _, texts, _ = self.run_answer(other, "Анна: Вот. Ну")
+            self.assertEqual(texts, ["начало", "Вот.", "Ну", "Ну", "дальше"])
+        with self.subTest(case="дальше предела"):
+            _, texts, _ = self.run_answer(far, "Анна: Вот. Ну")
+            self.assertEqual(texts, ["начало", "Вот.", "Ну", "Ну"])
 
     def test_neighbor_before_the_pause_farther_than_the_limit_is_not_recognized(self):
         data = custom_result([("w1", "Ну", 0.5, "Анна"), ("w3", "дальше", 4.5, "Анна")], [gap(3.0, 4.0, id="r1")])
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                _, texts, _ = self.run_answer(backend, data, "Анна: Ну вот")
-                self.assertEqual(texts, ["Ну", "Ну", "вот", "дальше"])
+        _, texts, _ = self.run_answer(data, "Анна: Ну вот")
+        self.assertEqual(texts, ["Ну", "Ну", "вот", "дальше"])
 
     def test_answer_equal_to_the_neighbor_goes_to_human_with_reason(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                rep, texts, data = self.run_answer(backend, self.DATA(), "Анна: Ну")
-                self.assertEqual(texts, ["начало", "Ну", "дальше"])
-                place_ = next(i for i in data["review"] if i["id"] == "r1")
-                self.assertEqual(place_["status"], "human")
-                self.assertIn("совпадает со словами стенограммы рядом с паузой", place_.get("note", ""))
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "not_applied")
+        rep, texts, data = self.run_answer(self.DATA(), "Анна: Ну")
+        self.assertEqual(texts, ["начало", "Ну", "дальше"])
+        place_ = next(i for i in data["review"] if i["id"] == "r1")
+        self.assertEqual(place_["status"], "human")
+        self.assertIn("совпадает со словами стенограммы рядом с паузой", place_.get("note", ""))
+        self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "not_applied")
 
     def test_rebuilt_pack_with_the_same_answer_does_not_duplicate(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), pause_files(backend, self.DATA(), one_question()) as (jp, md, version):
-                self.save(jp, version, text="Анна: вот")
-                self.apply(jp, md)
-                self.assertEqual(self.texts(jp), ["начало", "вот", "Ну", "дальше"])
-                again = review_pack.build(jp, one_question())
-                self.save(jp, again["version"], text="Анна: вот")
-                self.apply(jp, md)
-                self.assertEqual(self.texts(jp), ["начало", "вот", "Ну", "дальше"])
-                self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
+        with pause_files(self.DATA(), one_question()) as (jp, md, version):
+            self.save(jp, version, text="Анна: вот")
+            self.apply(jp, md)
+            self.assertEqual(self.texts(jp), ["начало", "вот", "Ну", "дальше"])
+            again = review_pack.build(jp, one_question())
+            self.save(jp, again["version"], text="Анна: вот")
+            self.apply(jp, md)
+            self.assertEqual(self.texts(jp), ["начало", "вот", "Ну", "дальше"])
+            self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
 
     def test_open_pause_with_equal_words_is_closed_and_confirmed_by_human(self):
         """Ответ совпал со словами, уже стоящими в паузе: место закрывается, слова подтверждены, соседи — нет."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), \
-                    pause_files(backend, pause_result(inside=True), one_question()) as (jp, md, version):
-                self.save(jp, version, text="Анна: ага")
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
-                self.assertEqual(self.texts(jp), ["начало", "ага", "Ну", "дальше"])
-                self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
-                self.assertEqual(self.word(jp, "w4").get("by"), "human")
-                self.assertUntouchedNeighbors(jp)
+        with \
+                pause_files(pause_result(inside=True), one_question()) as (jp, md, version):
+            self.save(jp, version, text="Анна: ага")
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
+            self.assertEqual(self.texts(jp), ["начало", "ага", "Ну", "дальше"])
+            self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
+            self.assertEqual(self.word(jp, "w4").get("by"), "human")
+            self.assertUntouchedNeighbors(jp)
 
     def test_closed_pause_with_equal_words_changes_nothing(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), \
-                    pause_files(backend, pause_result(inside=True, r1_status="resolved"),
-                                one_question()) as (jp, md, version):
-                before = transcript.load(jp)
-                self.save(jp, version, text="Анна: ага")
-                self.apply(jp, md)
-                after = transcript.load(jp)
-                self.assertEqual(after["segments"], before["segments"])
-                self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
-                self.assertNotIn("by", self.word(jp, "w4"))
+        with \
+                pause_files(pause_result(inside=True, r1_status="resolved"),
+                            one_question()) as (jp, md, version):
+            before = transcript.load(jp)
+            self.save(jp, version, text="Анна: ага")
+            self.apply(jp, md)
+            after = transcript.load(jp)
+            self.assertEqual(after["segments"], before["segments"])
+            self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
+            self.assertNotIn("by", self.word(jp, "w4"))
 
     def test_other_words_in_a_filled_pause_go_to_human_without_insert(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), \
-                    pause_files(backend, pause_result(inside=True), one_question()) as (jp, md, version):
-                self.save(jp, version, text="Анна: вот")
-                rep = self.apply(jp, md)
-                self.assertEqual(self.texts(jp), ["начало", "ага", "Ну", "дальше"])
-                item = self.place_of(jp, "r1")
-                self.assertEqual(item["status"], "human")
-                self.assertIn("в паузе уже есть слова", item.get("note", ""))
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "not_applied")
+        with \
+                pause_files(pause_result(inside=True), one_question()) as (jp, md, version):
+            self.save(jp, version, text="Анна: вот")
+            rep = self.apply(jp, md)
+            self.assertEqual(self.texts(jp), ["начало", "ага", "Ну", "дальше"])
+            item = self.place_of(jp, "r1")
+            self.assertEqual(item["status"], "human")
+            self.assertIn("в паузе уже есть слова", item.get("note", ""))
+            self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "not_applied")
 
 
 class PauseOverlapAnswersTests(FreeAnswerCase):
     def test_pause_and_word_next_to_it_are_answered_together(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), pause_files(backend) as (jp, md, version):
-                self.save(jp, version, aid="r1", text="Анна: вот")
-                self.save(jp, version, aid="r2", option=0)
-                rep = self.apply(jp, md)
-                rows = self.outcomes(rep)
-                self.assertEqual((rows["r1"]["outcome"], rows["r2"]["outcome"]), ("applied", "applied"))
-                self.assertFalse(rep.get("preflight_conflicts"))
-                self.assertEqual((self.place_of(jp, "r1")["status"], self.place_of(jp, "r2")["status"]),
-                                 ("resolved", "resolved"))
-                self.assertEqual(self.texts(jp), ["начало", "вот", "Ну", "дальше"])
+        with pause_files() as (jp, md, version):
+            self.save(jp, version, aid="r1", text="Анна: вот")
+            self.save(jp, version, aid="r2", option=0)
+            rep = self.apply(jp, md)
+            rows = self.outcomes(rep)
+            self.assertEqual((rows["r1"]["outcome"], rows["r2"]["outcome"]), ("applied", "applied"))
+            self.assertFalse(rep.get("preflight_conflicts"))
+            self.assertEqual((self.place_of(jp, "r1")["status"], self.place_of(jp, "r2")["status"]),
+                             ("resolved", "resolved"))
+            self.assertEqual(self.texts(jp), ["начало", "вот", "Ну", "дальше"])
 
     def test_plan_does_not_close_the_neighbor_word_place_through_the_pause(self):
         import freeform
@@ -767,38 +738,33 @@ class PauseOverlapAnswersTests(FreeAnswerCase):
             {"id": "r2", "question": "Проверьте", "recommended": 0,
              "options": [{"label": "ну", "decision": {"text": "ну"}}]},
             {"id": "r5", "question": "Проверьте", "recommended": 0, "options": [{"label": "Как есть", "decision": {}}]}]
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), pause_files(backend, data, questions) as (jp, md, version):
-                self.save(jp, version, aid="r1", option=0)
-                self.save(jp, version, aid="r2", option=0)
-                self.save(jp, version, aid="r5", text="Анна: эээ")
-                rep = self.apply(jp, md)
-                rows = {k: v["outcome"] for k, v in self.outcomes(rep).items()}
-                self.assertEqual(rows, {"r1": "pause_refused", "r2": "applied", "r5": "applied"})
-                self.assertEqual(self.texts(jp), ["начало", "ну", "эээ", "дальше"])
-                self.assertEqual(self.place_of(jp, "r1")["status"], "open")
+        with pause_files(data, questions) as (jp, md, version):
+            self.save(jp, version, aid="r1", option=0)
+            self.save(jp, version, aid="r2", option=0)
+            self.save(jp, version, aid="r5", text="Анна: эээ")
+            rep = self.apply(jp, md)
+            rows = {k: v["outcome"] for k, v in self.outcomes(rep).items()}
+            self.assertEqual(rows, {"r1": "pause_refused", "r2": "applied", "r5": "applied"})
+            self.assertEqual(self.texts(jp), ["начало", "ну", "эээ", "дальше"])
+            self.assertEqual(self.place_of(jp, "r1")["status"], "open")
 
 
 class NameOnPauseTests(FreeAnswerCase):
     def test_name_alone_on_empty_pause_goes_to_human_with_reason(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                rep, texts, data = self.run_answer(backend, pause_result(), "Анна")
-                self.assertEqual(texts, ["начало", "Ну", "дальше"])
-                item = next(i for i in data["review"] if i["id"] == "r1")
-                self.assertEqual(item["status"], "human")
-                self.assertIn("в паузе нет слов: одно имя ничего не подписывает", item.get("note", ""))
-                neighbor = next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w2")
-                self.assertNotIn("by", neighbor)
+        rep, texts, data = self.run_answer(pause_result(), "Анна")
+        self.assertEqual(texts, ["начало", "Ну", "дальше"])
+        item = next(i for i in data["review"] if i["id"] == "r1")
+        self.assertEqual(item["status"], "human")
+        self.assertIn("в паузе нет слов: одно имя ничего не подписывает", item.get("note", ""))
+        neighbor = next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w2")
+        self.assertNotIn("by", neighbor)
 
     def test_name_relabels_only_the_words_of_the_pause(self):
         data = custom_result([("w1", "начало", 0.5, "Анна"), ("w4", "ага", 1.4, "Борис"), ("w2", "Ну", 2.0, "Борис")],
                              [gap(1.0, 2.0, id="r1")])
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                rep, _texts, result = self.run_answer(backend, data, "Анна")
-                speakers = {w["word_id"]: s["speaker"] for s in result["segments"] for w in s["words"]}
-                self.assertEqual(speakers, {"w1": "Анна", "w4": "Анна", "w2": "Борис"})
+        rep, _texts, result = self.run_answer(data, "Анна")
+        speakers = {w["word_id"]: s["speaker"] for s in result["segments"] for w in s["words"]}
+        self.assertEqual(speakers, {"w1": "Анна", "w4": "Анна", "w2": "Борис"})
 
 
 class OldPackFreeAnswersTests(FreeAnswerCase):
@@ -815,19 +781,18 @@ class OldPackFreeAnswersTests(FreeAnswerCase):
         cases = (("как есть", {"option": 0}, ["начало", "Ну", "дальше"], "pause_refused"),
                  ("имя", {"text": "Анна"}, ["начало", "Ну", "дальше"], "not_applied"),
                  ("слова", {"text": "Анна: Вот. Ну"}, ["начало", "Вот.", "Ну", "дальше"], "applied"))
-        for backend in BACKENDS:
-            for name, answer, want_texts, want_outcome in cases:
-                with self.subTest(backend=backend, answer=name), pause_files(backend, data, one_question()) as (jp, md, version):
-                    state = review_pack.answers_state(jp)
-                    state["manifest"]["items"][0]["word_ids"] = ["w2"]
-                    review_pack._write_answers(jp, state)
-                    sha = self.manifest_sha(jp)
-                    self.save(jp, version, **answer)
-                    rep = self.apply(jp, md)
-                    self.assertEqual(self.outcomes(rep)["r1"]["outcome"], want_outcome, rep.get("outcomes"))
-                    self.assertEqual(self.texts(jp), want_texts)
-                    self.assertUntouchedNeighbors(jp)
-                    self.assertEqual(self.manifest_sha(jp), sha)
+        for name, answer, want_texts, want_outcome in cases:
+            with self.subTest(answer=name), pause_files(data, one_question()) as (jp, md, version):
+                state = review_pack.answers_state(jp)
+                state["manifest"]["items"][0]["word_ids"] = ["w2"]
+                review_pack._write_answers(jp, state)
+                sha = self.manifest_sha(jp)
+                self.save(jp, version, **answer)
+                rep = self.apply(jp, md)
+                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], want_outcome, rep.get("outcomes"))
+                self.assertEqual(self.texts(jp), want_texts)
+                self.assertUntouchedNeighbors(jp)
+                self.assertEqual(self.manifest_sha(jp), sha)
 
 
 class DoubtMarksPauseTests(unittest.TestCase):
@@ -933,19 +898,18 @@ class OldPackSeventhPointTests(FreeAnswerCase):
         data = custom_result([("w1", "начало", 0.5, "Анна"), ("w4", "ага", 1.4, "Анна"),
                               ("w2", "Ну", 2.0, "Борис"), ("w3", "дальше", 2.5, "Борис")],
                              [gap(1.0, 2.0, id="r1")])
-        for backend in BACKENDS:
-            for ids in (None, ["w2"], ["w4"]):
-                with self.subTest(backend=backend, word_ids=ids),                         pause_files(backend, data, one_question()) as (jp, md, version):
-                    if ids is not None:
-                        state = review_pack.answers_state(jp)
-                        state["manifest"]["items"][0]["word_ids"] = ids
-                        review_pack._write_answers(jp, state)
-                    self.save(jp, version, text="Борис")
-                    rep = self.apply(jp, md)
-                    self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
-                    speakers = {w["word_id"]: s["speaker"] for s in transcript.load(jp)["segments"]
-                                for w in s["words"]}
-                    self.assertEqual(speakers, {"w1": "Анна", "w4": "Борис", "w2": "Борис", "w3": "Борис"})
+        for ids in (None, ["w2"], ["w4"]):
+            with self.subTest(word_ids=ids),                         pause_files(data, one_question()) as (jp, md, version):
+                if ids is not None:
+                    state = review_pack.answers_state(jp)
+                    state["manifest"]["items"][0]["word_ids"] = ids
+                    review_pack._write_answers(jp, state)
+                self.save(jp, version, text="Борис")
+                rep = self.apply(jp, md)
+                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
+                speakers = {w["word_id"]: s["speaker"] for s in transcript.load(jp)["segments"]
+                            for w in s["words"]}
+                self.assertEqual(speakers, {"w1": "Анна", "w4": "Борис", "w2": "Борис", "w3": "Борис"})
 
 
 class PauseConfirmRefusedTests(FreeAnswerCase):
@@ -959,26 +923,24 @@ class PauseConfirmRefusedTests(FreeAnswerCase):
         return data
 
     def test_open_place_with_asr_problem_goes_to_human_with_the_reason(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), pause_files(backend, self.data(), one_question()) as (jp, md, version):
-                self.save(jp, version, text="Анна: ага")
-                rep = self.apply(jp, md)
-                row = self.outcomes(rep)["r1"]
-                self.assertEqual(row["outcome"], "not_applied", rep.get("outcomes"))
-                self.assertIn("нужно отдельное подтверждение прослушивания", row.get("detail", ""))
-                item = self.place_of(jp, "r1")
-                self.assertEqual(item["status"], "human")
-                self.assertIn("прослушайте паузу", item.get("note", ""))
-                self.assertNotIn("by", self.word(jp, "w4"))
-                self.assertNotIn("r1", rep.get("successful_ids") or [])
+        with pause_files(self.data(), one_question()) as (jp, md, version):
+            self.save(jp, version, text="Анна: ага")
+            rep = self.apply(jp, md)
+            row = self.outcomes(rep)["r1"]
+            self.assertEqual(row["outcome"], "not_applied", rep.get("outcomes"))
+            self.assertIn("нужно отдельное подтверждение прослушивания", row.get("detail", ""))
+            item = self.place_of(jp, "r1")
+            self.assertEqual(item["status"], "human")
+            self.assertIn("прослушайте паузу", item.get("note", ""))
+            self.assertNotIn("by", self.word(jp, "w4"))
+            self.assertNotIn("r1", rep.get("successful_ids") or [])
 
     def test_place_without_asr_problem_still_closes(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend),                     pause_files(backend, pause_result(inside=True), one_question()) as (jp, md, version):
-                self.save(jp, version, text="Анна: ага")
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied")
-                self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
+        with pause_files(pause_result(inside=True), one_question()) as (jp, md, version):
+            self.save(jp, version, text="Анна: ага")
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied")
+            self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
 
 
 class WorkflowPlaceTimeTests(unittest.TestCase):
@@ -1007,25 +969,22 @@ class UncaughtBreakageTests(FreeAnswerCase):
     def test_one_token_is_not_used_both_as_prefix_and_as_suffix(self):
         data = custom_result([("w1", "Ну", 0.5, "Анна"), ("w2", "Ну", 2.0, "Анна"), ("w3", "дальше", 2.5, "Анна")],
                              [gap(1.0, 2.0, id="r1")])
-        for backend in BACKENDS:
-            with self.subTest(backend=backend):
-                _rep, texts, result = self.run_answer(backend, data, "Анна: Ну")
-                self.assertEqual(texts, ["Ну", "Ну", "дальше"])
-                item = next(i for i in result["review"] if i["id"] == "r1")
-                self.assertEqual(item["status"], "human")
-                self.assertIn("(«Ну»)", item.get("note", ""))
-                self.assertNotIn("Ну Ну", item.get("note", ""))
+        _rep, texts, result = self.run_answer(data, "Анна: Ну")
+        self.assertEqual(texts, ["Ну", "Ну", "дальше"])
+        item = next(i for i in result["review"] if i["id"] == "r1")
+        self.assertEqual(item["status"], "human")
+        self.assertIn("(«Ну»)", item.get("note", ""))
+        self.assertNotIn("Ну Ну", item.get("note", ""))
 
     def test_old_pack_neighbor_id_is_not_the_target_of_a_plain_text_answer(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend),                     pause_files(backend, pause_result(inside=True), one_question()) as (jp, md, version):
-                state = review_pack.answers_state(jp)
-                state["manifest"]["items"][0]["word_ids"] = ["w2"]
-                review_pack._write_answers(jp, state)
-                self.save(jp, version, text="вот")
-                self.apply(jp, md)
-                self.assertEqual(self.word(jp, "w2")["w"], "Ну")
-                self.assertNotIn("by", self.word(jp, "w2"))
+        with pause_files(pause_result(inside=True), one_question()) as (jp, md, version):
+            state = review_pack.answers_state(jp)
+            state["manifest"]["items"][0]["word_ids"] = ["w2"]
+            review_pack._write_answers(jp, state)
+            self.save(jp, version, text="вот")
+            self.apply(jp, md)
+            self.assertEqual(self.word(jp, "w2")["w"], "Ну")
+            self.assertNotIn("by", self.word(jp, "w2"))
 
     def test_plan_does_not_close_a_pause_whose_words_are_not_inside_the_answer(self):
         import freeform
@@ -1047,17 +1006,16 @@ class UncaughtBreakageTests(FreeAnswerCase):
         self.assertEqual(closed, {"r3": "r1"})
 
     def test_old_pack_neighbor_id_does_not_make_the_pause_overlap_the_word_card(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), pause_files(backend) as (jp, md, version):
-                state = review_pack.answers_state(jp)
-                next(i for i in state["manifest"]["items"] if i["id"] == "r1")["word_ids"] = ["w2"]
-                review_pack._write_answers(jp, state)
-                self.save(jp, version, aid="r1", text="Анна: вот")
-                self.save(jp, version, aid="r2", option=0)
-                rep = self.apply(jp, md)
-                rows = self.outcomes(rep)
-                self.assertEqual((rows["r1"]["outcome"], rows["r2"]["outcome"]), ("applied", "applied"))
-                self.assertFalse(rep.get("preflight_conflicts"))
+        with pause_files() as (jp, md, version):
+            state = review_pack.answers_state(jp)
+            next(i for i in state["manifest"]["items"] if i["id"] == "r1")["word_ids"] = ["w2"]
+            review_pack._write_answers(jp, state)
+            self.save(jp, version, aid="r1", text="Анна: вот")
+            self.save(jp, version, aid="r2", option=0)
+            rep = self.apply(jp, md)
+            rows = self.outcomes(rep)
+            self.assertEqual((rows["r1"]["outcome"], rows["r2"]["outcome"]), ("applied", "applied"))
+            self.assertFalse(rep.get("preflight_conflicts"))
 
 if __name__ == "__main__":
     unittest.main()

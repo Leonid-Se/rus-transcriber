@@ -25,6 +25,7 @@ import test_pause_buttons_short_answers as six  # noqa: E402
 from test_pause_buttons_short_answers import files  # noqa: E402
 
 core = six.core
+core_apply = six.core_apply
 review_pack = six.review_pack
 transcript = six.transcript
 REPLACE = "Заменить на «тот»"
@@ -55,7 +56,7 @@ class Base(six.Case):
 
 class Conditions(Base):
     def test_card_without_source_revision_cannot_apply(self):
-        with files("sqlite") as (jp, _md, _version):
+        with files() as (jp, _md, _version):
             before = review_pack.card_conditions(jp)
             self.assertEqual({k: v["cannot_apply"] for k, v in before.items()},
                              {"r1": False, "r2": False, "r3": False, "r4": False})
@@ -68,7 +69,7 @@ class SourceRefresh(Base):
     """В-2: дособирание обновляет карточку без версии стенограммы на открытом месте."""
 
     def test_skipped_card_gets_a_new_revision_once(self):
-        with files("sqlite", qs=only("r4")) as (jp, _md, version):
+        with files(qs=only("r4")) as (jp, _md, version):
             stale(jp)
             self.save(jp, version, "r4", kind="skip", text="пропущено")
             self.assertEqual(review_pack.answer_states(jp)["r4"]["state"], "skipped")
@@ -80,7 +81,7 @@ class SourceRefresh(Base):
             self.assertEqual({r["id"]: r["why"] for r in again["skipped"]}, {"r4": "уже в пакете"})
 
     def test_card_without_answer_and_with_saved_answer(self):
-        with files("sqlite", qs=only("r2", "r4")) as (jp, _md, version):
+        with files(qs=only("r2", "r4")) as (jp, _md, version):
             stale(jp)
             self.press(jp, version, REPLACE, "r4")
             rep = self.append(jp, only("r2", "r4"))
@@ -92,7 +93,7 @@ class SourceRefresh(Base):
     def test_same_question_without_source_is_not_unchanged(self):
         """Тот же вопрос по версии, которой нет в базе, — новая редакция с нынешней версией, а не «без изменений»
         (_same_question): иначе карточка осталась бы неприменимой навсегда."""
-        with files("sqlite", qs=only("r2")) as (jp, _md, _version):
+        with files(qs=only("r2")) as (jp, _md, _version):
             stale(jp)
             rep = self.append(jp, only("r2"))
             self.assertEqual((rep["unchanged"], [r["id"] for r in rep["replaced"]]), ([], ["r2"]))
@@ -101,7 +102,7 @@ class SourceRefresh(Base):
             self.assertEqual(self.append(jp, only("r2"))["skipped"], [{"id": "r2", "why": "уже в пакете"}])
 
     def test_closed_place_is_not_refreshed(self):
-        with files("sqlite", qs=only("r4")) as (jp, _md, version):
+        with files(qs=only("r4")) as (jp, _md, version):
             stale(jp)
             self.save(jp, version, "r4", kind="skip", text="пропущено")
             real = transcript.place_unresolved
@@ -111,7 +112,7 @@ class SourceRefresh(Base):
             self.assertEqual({r["id"]: r["why"] for r in rep["skipped"]}, {"r4": "уже в пакете"})
 
     def test_applied_answer_keeps_its_card(self):
-        with files("sqlite", qs=only("r4")) as (jp, md, version):
+        with files(qs=only("r4")) as (jp, md, version):
             self.press(jp, version, REPLACE, "r4")
             self.assertEqual(self.outcomes(self.apply(jp, md))["r4"]["outcome"], "applied")
             stale(jp)
@@ -125,7 +126,7 @@ class SourceRefresh(Base):
 
 class ApplyAndPreview(Base):
     def test_skip_has_no_source_detail_and_option_has_next_step(self):
-        with files("sqlite", qs=only("r2", "r4")) as (jp, md, version):
+        with files(qs=only("r2", "r4")) as (jp, md, version):
             stale(jp)
             self.save(jp, version, "r2", kind="skip", text="пропущено")
             self.press(jp, version, REPLACE, "r4")
@@ -138,16 +139,16 @@ class ApplyAndPreview(Base):
             self.assertNotIn("detail", review_pack.answer_states(jp)["r2"])
 
     def test_preview_guard_says_what_apply_says(self):
-        with files("sqlite", qs=only("r2")) as (jp, md, version):
+        with files(qs=only("r2")) as (jp, md, version):
             self.assertIsNone(review_pack.answer_guard(jp, md, "r2", {"kind": "free", "text": "вот"}))
             outside = {"kind": "free", "text": "вот другое та"}              # меняет соседнее «дальше»
             why = review_pack.answer_guard(jp, md, "r2", outside)
             self.assertEqual(why, review_pack.FREE_OUTSIDE)
             self.save(jp, version, "r2", **outside)
-            row = self.outcomes(core.apply_answers_files(jp, md))["r2"]
+            row = self.outcomes(core_apply.apply_answers(jp, md))["r2"]
             self.assertEqual(row["outcome"], "apply_conflict")
             self.assertIn(why, row["detail"])
-        with files("sqlite", qs=only("r4")) as (jp, md, version):
+        with files(qs=only("r4")) as (jp, md, version):
             stale(jp)
             why = review_pack.answer_guard(jp, md, "r4", {"kind": "free", "text": "тот"})
             self.assertTrue(why.startswith(review_pack.SOURCE_UNAVAILABLE), why)
@@ -158,11 +159,11 @@ class ApplyAndPreview(Base):
     def test_preview_endpoint_runs_guard_first(self):
         """КН-14: api/preview (review_page.preview_answer) сначала говорит то, что скажет «Применить»."""
         import review_page
-        with files("sqlite", qs=only("r2")) as (jp, md, _version):
+        with files(qs=only("r2")) as (jp, md, _version):
             self.assertNotIn("guard", review_page.preview_answer(jp, md, "r2", "вот"))
             self.assertEqual(review_page.preview_answer(jp, md, "r2", "вот другое та"),
                              {"cards": [], "guard": review_pack.FREE_OUTSIDE})
-        with files("sqlite", qs=only("r4")) as (jp, md, _version):
+        with files(qs=only("r4")) as (jp, md, _version):
             stale(jp)
             got = review_page.preview_answer(jp, md, "r4", "тот")
             self.assertEqual(got["cards"], [])
@@ -181,7 +182,7 @@ class SourceCheckTexts(Base):
 
     def test_stale_card_refusal_everywhere(self):
         import json
-        with files("sqlite", qs=only("r4")) as (jp, md, version):
+        with files(qs=only("r4")) as (jp, md, version):
             stale(jp)
             guard = review_pack.answer_guard(jp, md, "r4", {"kind": "free", "text": "тот"})
             self.press(jp, version, REPLACE, "r4")
@@ -204,7 +205,7 @@ class SourceCheckTexts(Base):
 
     def test_corrupted_snapshot_of_existing_revision(self):
         """Версия есть, снимок не читается (source_snapshot -> None): тот же текст, без «прежняя версия»."""
-        with files("sqlite", qs=only("r4")) as (jp, md, version):
+        with files(qs=only("r4")) as (jp, md, version):
             self.press(jp, version, REPLACE, "r4")
             with mock.patch.object(review_pack, "source_snapshot", return_value=None):
                 guard = review_pack.answer_guard(jp, md, "r4", {"kind": "free", "text": "тот"})

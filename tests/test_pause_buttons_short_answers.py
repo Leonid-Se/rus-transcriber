@@ -24,6 +24,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 import core  # noqa: E402
+import core_apply  # noqa: E402
 import documents  # noqa: E402
 import freeform  # noqa: E402
 import recordings  # noqa: E402
@@ -31,7 +32,6 @@ import review_pack  # noqa: E402
 import settings  # noqa: E402
 import transcript  # noqa: E402
 
-BACKENDS = ("sqlite",)      # Л-3.2: файловый режим из тестов убран; цикл по одному режиму оставлен ради малого диффа
 SILENCE = "Прослушал: слов нет"
 INTERJECTIONS = "Прослушал: только междометия, не записывать"
 WORDS = "Прослушал: слова в стенограмме верны"
@@ -108,10 +108,8 @@ def questions():
 
 
 @contextlib.contextmanager
-def files(backend, data=None, qs=None):
-    """Пара файлов стенограммы записи в базе (режим хранения только sqlite) и собранный пакет: (jp, md, версия)."""
-    if backend != "sqlite":
-        raise ValueError(f"режим {backend!r}: файловый режим из тестов убран (Л-3.2), нужен «sqlite»")
+def files(data=None, qs=None):
+    """Пара файлов стенограммы записи в базе и собранный пакет: (jp, md, версия)."""
     with tempfile.TemporaryDirectory(dir=_TMP) as temp:
         root = Path(temp)
         db, audio = root / "state.sqlite3", root / "sample.wav"
@@ -181,9 +179,9 @@ class Case(unittest.TestCase):
 
     def apply(self, jp, md):
         """Применить ответы как человек; повторный запуск ничего не меняет (тест 16)."""
-        rep = core.apply_answers_files(jp, md)
+        rep = core_apply.apply_answers(jp, md)
         before = transcript.load(jp)
-        again = core.apply_answers_files(jp, md)
+        again = core_apply.apply_answers(jp, md)
         self.assertEqual(transcript.load(jp), before, "повторный запуск изменил стенограмму")
         self.assertEqual({k: v["outcome"] for k, v in self.outcomes(again).items()},
                          {k: v["outcome"] for k, v in self.outcomes(rep).items()})
@@ -200,7 +198,7 @@ class BuildButtonsTests(Case):
         qs = questions() + [{"id": "r5", "options": [AS_IS]}]
         for inside in (False, True):
             with self.subTest(inside=inside), \
-                    files("sqlite", result(inside=inside, extra_review=[asr_missed]), qs) as (jp, _md, _v):
+                    files(result(inside=inside, extra_review=[asr_missed]), qs) as (jp, _md, _v):
                 items = {i["id"]: i for i in review_pack.manifest(jp)["items"]}
                 want = ([WORDS] if inside else []) + [SILENCE, INTERJECTIONS]
                 self.assertEqual([o["label"] for o in items["r1"]["options"]], want)
@@ -216,7 +214,7 @@ class BuildButtonsTests(Case):
                "speaker": None, "text": "", "reasons": ["asr"],
                "asr_problem": {"model": "whisper", "state": "empty_unknown", "words_from": []}}
         # К-5 (К-а1): кнопки сбоя прохода сверяются по отпечатку слов своего интервала, как у паузы
-        with files("sqlite", result(extra_review=[asr]), questions() + [{"id": "r5", "options": [AS_IS]}]) \
+        with files(result(extra_review=[asr]), questions() + [{"id": "r5", "options": [AS_IS]}]) \
                 as (jp, _md, _v):
             item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r5")
             self.assertEqual([o["decision"] for o in item["options"]],
@@ -226,7 +224,7 @@ class BuildButtonsTests(Case):
 
     def test_listen_fp_is_the_fingerprint_of_overlapping_words(self):
         """Тест 2: отпечаток — по словам, перекрывающим интервал (их пересверяет сохранение)."""
-        with files("sqlite") as (jp, _md, _v):
+        with files() as (jp, _md, _v):
             item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r1")
             data = transcript.load(jp)
             self.assertEqual(item["listen_fp"],
@@ -237,7 +235,7 @@ class BuildButtonsTests(Case):
         # в базе запись с негодной паузой не создаётся (documents._public_review), поэтому сборка пакета без
         # кнопок проверяется на месте без поля gap, а негодные значения — самим правилом gap_interval
         data = result(gap_key=False)
-        with files("sqlite", data) as (jp, _md, _v):
+        with files(data) as (jp, _md, _v):
             item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r1")
             self.assertEqual([o["label"] for o in item["options"]], ["Оставить как есть", "Вписать «ну»"])
             self.assertNotIn("listen_fp", item)
@@ -246,7 +244,7 @@ class BuildButtonsTests(Case):
                 self.assertIsNone(transcript.gap_interval({"gap": bad}))
                 data = result(gap_key=False)
                 data["review"][0]["gap"] = bad
-                with self.assertRaises(ValueError), files("sqlite", data):
+                with self.assertRaises(ValueError), files(data):
                     pass
         self.assertEqual(transcript.gap_interval({"gap": [1.0, 2.0]}), (1.0, 2.0))
 
@@ -254,24 +252,23 @@ class BuildButtonsTests(Case):
 class PauseButtonsApplyTests(Case):
     def test_silence_with_previous_word_tail_closes_and_survives_a_save(self):
         """Тест 3 (оба): хвост «начало» заходит в паузу — «слов нет» всё равно принимается."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend) as (jp, md, version):
-                self.press(jp, version, SILENCE)
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
-                item = self.place_of(jp, "r1")
-                self.assertEqual((item["status"], item["listening"]["result"]), ("resolved", "silence"))
-                transcript.edit_span(jp, md, 3.0, 3.2, "тот", by="human")
-                item = self.place_of(jp, "r1")
-                self.assertEqual(item["status"], "resolved")
-                self.assertEqual(item["listening"]["result"], "silence")
+        with files() as (jp, md, version):
+            self.press(jp, version, SILENCE)
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
+            item = self.place_of(jp, "r1")
+            self.assertEqual((item["status"], item["listening"]["result"]), ("resolved", "silence"))
+            transcript.edit_span(jp, md, 3.0, 3.2, "тот", by="human")
+            item = self.place_of(jp, "r1")
+            self.assertEqual(item["status"], "resolved")
+            self.assertEqual(item["listening"]["result"], "silence")
 
     def test_buttons_contradicting_words_are_refused_with_pause_outcome(self):
         """Тест 4: «слов нет» и «только междометия» при слове в паузе; «слова верны» на пустой паузе."""
         cases = ((True, "silence"), (True, "interjections"), (False, "words"))
         for inside, listened in cases:
             with self.subTest(inside=inside, listened=listened), \
-                    files("sqlite", result(inside=inside)) as (jp, md, _v):
+                    files(result(inside=inside)) as (jp, md, _v):
                 before = transcript.load(jp)
                 _, rep = transcript.apply_review(jp, md, [{"id": "r1", "listened": listened}], by="human")
                 self.assertEqual(rep["successful_ids"], [])
@@ -280,15 +277,15 @@ class PauseButtonsApplyTests(Case):
                 self.assertIn("в паузе есть слова («ага»)" if inside else "противоречит словам", why)
                 self.assertEqual(transcript.load(jp), before)
         # К-3 (К-а1): кнопка против слов паузы — свой исход listen_mismatch (новое — только в режиме базы)
-        with files("sqlite", result(inside=True)) as (jp, md, version):
+        with files(result(inside=True)) as (jp, md, version):
             self.press(jp, version, SILENCE)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r1"]
             self.assertEqual(row["outcome"], "listen_mismatch", rep.get("outcomes"))
             self.assertIn("в паузе есть слова", row.get("detail", ""))
 
     def test_words_button_on_pause_with_words_confirms_them(self):
-        with files("sqlite", result(inside=True)) as (jp, md, version):
+        with files(result(inside=True)) as (jp, md, version):
             self.press(jp, version, WORDS)
             rep = self.apply(jp, md)
             self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
@@ -298,27 +295,26 @@ class PauseButtonsApplyTests(Case):
         """Тест 5 (оба): правка в стороне — кнопка годна; правка слова в интервале — нет; старый пакет — строго."""
         cases = (("elsewhere", True, "applied"), ("interval", True, "source_conflict"),
                  ("elsewhere", False, "source_conflict"))
-        for backend in BACKENDS:
-            for where, new_pack, want in cases:
-                with self.subTest(backend=backend, where=where, new_pack=new_pack), \
-                        files(backend) as (jp, md, version):
-                    if not new_pack:            # пакет до 6б: отпечатка интервала нет
-                        old_pack(jp, lambda item: item.pop("listen_fp"))
-                    self.press(jp, version, SILENCE)
-                    if where == "elsewhere":
-                        transcript.edit_span(jp, md, 3.0, 3.2, "тот", by="human")
-                    else:
-                        transcript.edit_span(jp, md, 0.5, 1.05, "начала", by="human")
-                    rep = core.apply_answers_files(jp, md)
-                    row = self.outcomes(rep)["r1"]
-                    self.assertEqual(row["outcome"], want, rep.get("outcomes"))
-                    if where == "interval":
-                        self.assertIn(review_pack.LISTEN_STALE, row.get("detail", ""))   # К-7: без «паузы»
-                        self.assertNotIn("listening", self.place_of(jp, "r1"))
+        for where, new_pack, want in cases:
+            with self.subTest(where=where, new_pack=new_pack), \
+                    files() as (jp, md, version):
+                if not new_pack:            # пакет до 6б: отпечатка интервала нет
+                    old_pack(jp, lambda item: item.pop("listen_fp"))
+                self.press(jp, version, SILENCE)
+                if where == "elsewhere":
+                    transcript.edit_span(jp, md, 3.0, 3.2, "тот", by="human")
+                else:
+                    transcript.edit_span(jp, md, 0.5, 1.05, "начала", by="human")
+                rep = core_apply.apply_answers(jp, md)
+                row = self.outcomes(rep)["r1"]
+                self.assertEqual(row["outcome"], want, rep.get("outcomes"))
+                if where == "interval":
+                    self.assertIn(review_pack.LISTEN_STALE, row.get("detail", ""))   # К-7: без «паузы»
+                    self.assertNotIn("listening", self.place_of(jp, "r1"))
 
     def test_agent_cannot_press_a_pause_button(self):
         """Тест 6."""
-        with files("sqlite") as (jp, md, _v):
+        with files() as (jp, md, _v):
             before = transcript.load(jp)
             for listened in ("silence", "interjections"):
                 _, rep = transcript.apply_review(jp, md, [{"id": "r1", "listened": listened}], by="claude")
@@ -329,22 +325,21 @@ class PauseButtonsApplyTests(Case):
         """Тест 7 (оба): пометка на месте паузы, слов не добавилось."""
         self.assertEqual(documents.RENDERER_VERSION, 4)     # 4 — Э292-2
         data = two_replies()
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, data) as (jp, md, version):
-                self.press(jp, version, INTERJECTIONS)
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
-                self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "та"])
-                text = md.read_text(encoding="utf-8")
-                # sqlite: файл — документ documents.prepare (раздел «Текст»), а не render_md
-                self.assertEqual("## Текст" in text, backend == "sqlite")
-                self.assertEqual(text.count(MARK), 1, text)
-                self.assertIn(f"_{MARK} 00:00:01–00:00:02_", text)
-                # пометка — между репликой до паузы и репликой после неё
-                self.assertLess(text.index("начало"), text.index(MARK))
-                self.assertLess(text.index(MARK), text.index("вот дальше та"))
-                short = transcript.render_md(transcript.load(jp), text_only=True)
-                self.assertIn(MARK, short)
+        with files(data) as (jp, md, version):
+            self.press(jp, version, INTERJECTIONS)
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
+            self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "та"])
+            text = md.read_text(encoding="utf-8")
+            # sqlite: файл — документ documents.prepare (раздел «Текст»), а не render_md
+            self.assertIn("## Текст", text)
+            self.assertEqual(text.count(MARK), 1, text)
+            self.assertIn(f"_{MARK} 00:00:01–00:00:02_", text)
+            # пометка — между репликой до паузы и репликой после неё
+            self.assertLess(text.index("начало"), text.index(MARK))
+            self.assertLess(text.index(MARK), text.index("вот дальше та"))
+            short = transcript.render_md(transcript.load(jp), text_only=True)
+            self.assertIn(MARK, short)
 
     def test_mark_goes_between_replies_by_time(self):
         data = two_replies()
@@ -375,34 +370,32 @@ class PauseButtonsApplyTests(Case):
     def test_one_speaker_around_the_pause_gets_the_mark_after_the_reply(self):
         """Один говорящий до и после паузы: сохранение сливает реплики в одну, начатую до паузы, —
         пометка встаёт после этой реплики (хвостовое правило), в обоих отрисовщиках."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend) as (jp, md, version):
-                self.press(jp, version, INTERJECTIONS)
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
-                self.assertEqual(len(transcript.load(jp)["segments"]), 1)
-                text = md.read_text(encoding="utf-8")
-                self.assertEqual("## Текст" in text, backend == "sqlite")
-                self.assertEqual(text.count(MARK), 1, text)
-                short = transcript.render_md(transcript.load(jp), text_only=True)
-                for shown in (text, short):
-                    lines = shown.splitlines()
-                    reply = [n for n, line in enumerate(lines) if "начало" in line and "дальше" in line]
-                    mark = [n for n, line in enumerate(lines) if MARK in line]
-                    self.assertEqual((len(reply), len(mark)), (1, 1), shown)
-                    self.assertLess(reply[0], mark[0], shown)
+        with files() as (jp, md, version):
+            self.press(jp, version, INTERJECTIONS)
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
+            self.assertEqual(len(transcript.load(jp)["segments"]), 1)
+            text = md.read_text(encoding="utf-8")
+            self.assertIn("## Текст", text)
+            self.assertEqual(text.count(MARK), 1, text)
+            short = transcript.render_md(transcript.load(jp), text_only=True)
+            for shown in (text, short):
+                lines = shown.splitlines()
+                reply = [n for n, line in enumerate(lines) if "начало" in line and "дальше" in line]
+                mark = [n for n, line in enumerate(lines) if MARK in line]
+                self.assertEqual((len(reply), len(mark)), (1, 1), shown)
+                self.assertLess(reply[0], mark[0], shown)
 
     def test_words_and_silence_buttons_give_no_mark(self):
         """Пометку даёт только «только междометия»: «слова верны» и «слов нет» — без пометки."""
-        for backend in BACKENDS:
-            for label, data in ((WORDS, result(inside=True)), (SILENCE, two_replies())):
-                with self.subTest(backend=backend, label=label), files(backend, data) as (jp, md, version):
-                    self.press(jp, version, label)
-                    rep = self.apply(jp, md)
-                    self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
-                    self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
-                    self.assertNotIn(MARK, md.read_text(encoding="utf-8"))
-                    self.assertNotIn(MARK, transcript.render_md(transcript.load(jp), text_only=True))
+        for label, data in ((WORDS, result(inside=True)), (SILENCE, two_replies())):
+            with self.subTest(label=label), files(data) as (jp, md, version):
+                self.press(jp, version, label)
+                rep = self.apply(jp, md)
+                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
+                self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
+                self.assertNotIn(MARK, md.read_text(encoding="utf-8"))
+                self.assertNotIn(MARK, transcript.render_md(transcript.load(jp), text_only=True))
 
     def test_listening_record_stays_on_this_computer(self):
         """В публичный разбор документа — только итог прослушивания; отпечаток интервала — не в облачный пакет."""
@@ -412,7 +405,7 @@ class PauseButtonsApplyTests(Case):
                                             "at": "2026-11-24T10:00:00Z", "fingerprint": "f" * 64}}]}
         public = documents._public_review(review)
         self.assertEqual(public["review"][0]["listening"], {"result": "interjections"})
-        with files("sqlite") as (jp, _md, _version):
+        with files() as (jp, _md, _version):
             self.assertIn("listen_fp", next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r1"))
             bundle = review_pack.cloud_bundle(jp)
             cloud = review_pack._read(Path(bundle["base"]) / bundle["files"]["manifest.json"], {})
@@ -427,7 +420,7 @@ class PauseButtonsApplyTests(Case):
         asr = {"id": "r5", "status": "open", "t": 3.0, "t1": 3.0, "t2": 3.2, "gap": [3.0, 3.2],
                "speaker": "Анна", "text": "та", "reasons": ["asr"],
                "asr_problem": {"model": "whisper", "state": "empty_unknown", "words_from": []}}
-        with files("sqlite", result(extra_review=[asr]),
+        with files(result(extra_review=[asr]),
                    questions() + [{"id": "r5", "options": [AS_IS]}]) as (jp, md, _v):
             _, rep = transcript.apply_review(jp, md, [{"id": "r5", "listened": "silence"}], by="human")
             self.assertEqual([c["id"] for c in rep.get("conflicts") or []], ["r5"])
@@ -441,9 +434,9 @@ class PauseButtonsApplyTests(Case):
 
     def test_mark_is_dropped_when_words_appear_in_the_pause(self):
         """Тест 8: слово в паузе после «только междометия» — место открыто, пометки нет."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.press(jp, version, INTERJECTIONS)
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             transcript.edit_span(jp, md, 1.4, 1.6, "ой", speaker="Анна", by="human")
             item = self.place_of(jp, "r1")
             self.assertEqual(item["status"], "open")
@@ -453,16 +446,15 @@ class PauseButtonsApplyTests(Case):
 
     def test_old_pack_as_is_on_gap_pause_names_the_buttons(self):
         """Тест 17 (оба): вариант агента старого пакета на пустой паузе — исход «нужна кнопка паузы»."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend) as (jp, md, version):
-                old_pack(jp, lambda item: (item.update(options=[AS_IS]), item.pop("listen_fp")))
-                self.save(jp, version, option=0)
-                rep = self.apply(jp, md)
-                row = self.outcomes(rep)["r1"]
-                self.assertEqual(row["outcome"], "pause_refused", rep.get("outcomes"))
-                self.assertEqual(row["why"], review_pack.OUTCOME_REASONS["pause_refused"])
-                self.assertIn(SILENCE, row.get("detail", ""))
-                self.assertEqual(self.place_of(jp, "r1")["status"], "open")
+        with files() as (jp, md, version):
+            old_pack(jp, lambda item: (item.update(options=[AS_IS]), item.pop("listen_fp")))
+            self.save(jp, version, option=0)
+            rep = self.apply(jp, md)
+            row = self.outcomes(rep)["r1"]
+            self.assertEqual(row["outcome"], "pause_refused", rep.get("outcomes"))
+            self.assertEqual(row["why"], review_pack.OUTCOME_REASONS["pause_refused"])
+            self.assertIn(SILENCE, row.get("detail", ""))
+            self.assertEqual(self.place_of(jp, "r1")["status"], "open")
 
 
 # ---------- 1.2. таблица и короткие ответы ----------
@@ -660,44 +652,41 @@ class CardEditsTableTests(unittest.TestCase):
 class ShortAnswersApplyTests(Case):
     def test_yes_on_empty_pause_is_written_as_a_word(self):
         """Тест 12 (оба): «да» на пустой паузе с говорящим вписывается словом."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend) as (jp, md, version):
-                self.save(jp, version, text="да")
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
-                self.assertEqual(self.texts(jp), ["начало", "да", "вот", "дальше", "та"])
-                self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
+        with files() as (jp, md, version):
+            self.save(jp, version, text="да")
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"]["outcome"], "applied", rep.get("outcomes"))
+            self.assertEqual(self.texts(jp), ["начало", "да", "вот", "дальше", "та"])
+            self.assertEqual(self.place_of(jp, "r1")["status"], "resolved")
 
     def test_short_words_and_confirms_on_word_places(self):
         """Тесты 13, 14, 16 (оба): «да» на «да» — как есть; «да» на «та» — подсказка; «верно» на МР — подсказка."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, result(r2_word="да")) as (jp, md, version):
-                self.save(jp, version, "r2", text="да")
-                self.save(jp, version, "r4", text="да")
-                self.save(jp, version, "r3", text="верно")
-                rep = self.apply(jp, md)            # повтор с подсказками ничего не пишет (тест 16)
-                rows = self.outcomes(rep)
-                self.assertEqual(rows["r2"]["outcome"], "applied", rep.get("outcomes"))
-                self.assertEqual(self.place_of(jp, "r2")["status"], "resolved")
-                self.assertEqual(self.word(jp, "w2").get("by"), "human")
-                for aid in ("r4", "r3"):
-                    self.assertEqual(rows[aid]["outcome"], "hint", rep.get("outcomes"))
-                    self.assertEqual(self.place_of(jp, aid)["status"], "open")
-                self.assertIn("напишите «Имя: да»", rows["r4"].get("detail", ""))
-                self.assertIn("«Оставить как есть»", rows["r3"].get("detail", ""))
-                self.assertEqual(self.texts(jp), ["начало", "да", "дальше", "та"])
-                self.assertNotIn("by", self.word(jp, "w5"))
+        with files(result(r2_word="да")) as (jp, md, version):
+            self.save(jp, version, "r2", text="да")
+            self.save(jp, version, "r4", text="да")
+            self.save(jp, version, "r3", text="верно")
+            rep = self.apply(jp, md)            # повтор с подсказками ничего не пишет (тест 16)
+            rows = self.outcomes(rep)
+            self.assertEqual(rows["r2"]["outcome"], "applied", rep.get("outcomes"))
+            self.assertEqual(self.place_of(jp, "r2")["status"], "resolved")
+            self.assertEqual(self.word(jp, "w2").get("by"), "human")
+            for aid in ("r4", "r3"):
+                self.assertEqual(rows[aid]["outcome"], "hint", rep.get("outcomes"))
+                self.assertEqual(self.place_of(jp, aid)["status"], "open")
+            self.assertIn("напишите «Имя: да»", rows["r4"].get("detail", ""))
+            self.assertIn("«Оставить как есть»", rows["r3"].get("detail", ""))
+            self.assertEqual(self.texts(jp), ["начало", "да", "дальше", "та"])
+            self.assertNotIn("by", self.word(jp, "w5"))
 
     def test_confirm_keeps_the_words_and_ignores_the_recommendation(self):
         """Тест 14 (оба): «верно» на месте-слове с рекомендацией — как есть, рекомендация не применена."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend) as (jp, md, version):
-                self.save(jp, version, "r4", text="Верно!")
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
-                self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "та"])
-                self.assertEqual(self.word(jp, "w5").get("by"), "human")
-                self.assertEqual(self.place_of(jp, "r4")["status"], "resolved")
+        with files() as (jp, md, version):
+            self.save(jp, version, "r4", text="Верно!")
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
+            self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "та"])
+            self.assertEqual(self.word(jp, "w5").get("by"), "human")
+            self.assertEqual(self.place_of(jp, "r4")["status"], "resolved")
 
     def test_confirm_on_asr_problem_needs_listening(self):
         """Тест 18: «верно» на месте с проблемой распознавания не обходит прослушивание."""
@@ -705,7 +694,7 @@ class ShortAnswersApplyTests(Case):
         data["review"][3]["asr_problem"] = {"model": "whisper", "state": "disagreement",
                                             "words_from": ["primary", "second"]}
         data["review"][3]["gap"] = [3.0, 3.04]
-        with files("sqlite", data) as (jp, md, version):
+        with files(data) as (jp, md, version):
             self.save(jp, version, "r4", text="верно")
             rep = self.apply(jp, md)
             row = self.outcomes(rep)["r4"]

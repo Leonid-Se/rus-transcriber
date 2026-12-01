@@ -14,12 +14,10 @@ from unittest import mock
 import test_answer_outcomes as base  # noqa: E402  (тот же sandbox и те же правила исходов)
 
 import conspect  # noqa: E402
-import core  # noqa: E402
 import review_pack  # noqa: E402
 import transcript  # noqa: E402
 import voices  # noqa: E402
 
-BACKENDS = base.BACKENDS
 _result_data = base.result_data            # прежние данные: в тестах base.result_data подменяется
 START = {"w1": (0.2, 0.6), "w2": (0.8, 1.4), "w3": (1.6, 2.0), "w4": (2.2, 2.6)}
 
@@ -91,60 +89,55 @@ class Case(base.AnswerOutcomeCase):
 
 class CardAnswers(Case):
     def test_two_words_become_three_words(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                data = self.applied(jp, md, version, "r1", 0)
-                self.assertEqual(self.words(jp), ["один", "два", "три", "ещё", "раз"])
-                words = self.check_split(data, ["один", "два", "три"], 0.2, 1.4)
-                self.assertFalse({"w1", "w2"} & {w["word_id"] for w in words}, "у двух заменённых нет наследника")
-                self.assertEqual(self.place(data, "r1")["word_ids"], [w["word_id"] for w in words])
-                self.assertEqual(self.place(data, "r2")["word_ids"], ["w3"])
+        with base.answer_files() as (jp, md, version):
+            data = self.applied(jp, md, version, "r1", 0)
+            self.assertEqual(self.words(jp), ["один", "два", "три", "ещё", "раз"])
+            words = self.check_split(data, ["один", "два", "три"], 0.2, 1.4)
+            self.assertFalse({"w1", "w2"} & {w["word_id"] for w in words}, "у двух заменённых нет наследника")
+            self.assertEqual(self.place(data, "r1")["word_ids"], [w["word_id"] for w in words])
+            self.assertEqual(self.place(data, "r2")["word_ids"], ["w3"])
 
     def test_two_words_become_one_word(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                data = self.applied(jp, md, version, "r1", 1)
-                self.assertEqual(self.words(jp), ["одно", "ещё", "раз"])
-                (word,) = self.check_split(data, ["одно"], 0.2, 1.4)
-                self.assertEqual(self.place(data, "r1")["word_ids"], [word["word_id"]])
+        with base.answer_files() as (jp, md, version):
+            data = self.applied(jp, md, version, "r1", 1)
+            self.assertEqual(self.words(jp), ["одно", "ещё", "раз"])
+            (word,) = self.check_split(data, ["одно"], 0.2, 1.4)
+            self.assertEqual(self.place(data, "r1")["word_ids"], [word["word_id"]])
 
     def test_one_word_becomes_three_and_first_keeps_its_id(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                data = self.applied(jp, md, version, "r2", 0)
-                words = self.check_split(data, ["первый", "второй", "третий"], 1.6, 2.0)
-                self.assertEqual(words[0]["word_id"], "w3")
-                self.assertNotIn("w3", [w["word_id"] for w in words[1:]])
-                self.assertEqual(self.place(data, "r2")["word_ids"], [w["word_id"] for w in words])
-                # ссылка конспекта на прежний ID покрывает все слова, что из него получились (part_of)
-                self.assertEqual(conspect._id_text(data, ["w3"]), ("первый второй третий", "Глеб"))
-                self.assertEqual([w.get("part_of") for w in words], [None, "w3", "w3"])
+        with base.answer_files() as (jp, md, version):
+            data = self.applied(jp, md, version, "r2", 0)
+            words = self.check_split(data, ["первый", "второй", "третий"], 1.6, 2.0)
+            self.assertEqual(words[0]["word_id"], "w3")
+            self.assertNotIn("w3", [w["word_id"] for w in words[1:]])
+            self.assertEqual(self.place(data, "r2")["word_ids"], [w["word_id"] for w in words])
+            # ссылка конспекта на прежний ID покрывает все слова, что из него получились (part_of)
+            self.assertEqual(conspect._id_text(data, ["w3"]), ("первый второй третий", "Глеб"))
+            self.assertEqual([w.get("part_of") for w in words], [None, "w3", "w3"])
 
     def test_words_inserted_inside_place(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                data = self.applied(jp, md, version, "r1", 2)
-                self.assertEqual(self.words(jp), ["тест", "новое", "лишнее", "слово", "ещё", "раз"])
-                ids = self.ids_of(data, ["тест", "новое", "лишнее", "слово"])
-                self.assertEqual(ids[0], "w1")
-                self.assertEqual(ids[3], "w2")
-                self.assertTrue(all(ids), ids)
-                self.assertEqual(self.place(data, "r1")["word_ids"], ids)
-                inserted = [w for w in self.flat(data) if w["w"] in ("новое", "лишнее")]
-                self.assertTrue(0.6 - 1e-9 <= inserted[0]["s"] <= inserted[1]["s"] <= 0.8 + 1e-9, inserted)
+        with base.answer_files() as (jp, md, version):
+            data = self.applied(jp, md, version, "r1", 2)
+            self.assertEqual(self.words(jp), ["тест", "новое", "лишнее", "слово", "ещё", "раз"])
+            ids = self.ids_of(data, ["тест", "новое", "лишнее", "слово"])
+            self.assertEqual(ids[0], "w1")
+            self.assertEqual(ids[3], "w2")
+            self.assertTrue(all(ids), ids)
+            self.assertEqual(self.place(data, "r1")["word_ids"], ids)
+            inserted = [w for w in self.flat(data) if w["w"] in ("новое", "лишнее")]
+            self.assertTrue(0.6 - 1e-9 <= inserted[0]["s"] <= inserted[1]["s"] <= 0.8 + 1e-9, inserted)
 
     def test_answer_is_undone_and_replaced(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                start = transcript.load(jp)
-                self.applied(jp, md, version, "r1", 0)
-                self.save(jp, version, aid="r1", kind="revert")
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"], "reverted", rep.get("undo_conflicts"))
-                now = transcript.load(jp)
-                self.assertEqual(now["segments"], start["segments"])
-                self.assertEqual(now["review"], start["review"])
-        with base.answer_files("sqlite") as (jp, md, version):
+        with base.answer_files() as (jp, md, version):
+            start = transcript.load(jp)
+            self.applied(jp, md, version, "r1", 0)
+            self.save(jp, version, aid="r1", kind="revert")
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"], "reverted", rep.get("undo_conflicts"))
+            now = transcript.load(jp)
+            self.assertEqual(now["segments"], start["segments"])
+            self.assertEqual(now["review"], start["review"])
+        with base.answer_files() as (jp, md, version):
             start = transcript.load(jp)
             self.applied(jp, md, version, "r1", 1)
             self.save(jp, version, aid="r1", option=0)
@@ -161,13 +154,13 @@ class CardAnswers(Case):
     def test_new_place_on_one_of_new_words(self):
         """Карточка на одно из трёх новых слов: ссылается на одно слово, ответ человека меняет только его.
         Первую правку вносит агент: поверх ответа человека на другую карточку второй ответ — конфликт (так задумано)."""
-        with base.answer_files("sqlite") as (jp, md, version):
+        with base.answer_files() as (jp, md, version):
             data, rep = transcript.apply_review(jp, md, [{"id": "r1", "text": "один два три"}], by="claude")
             self.assertEqual(rep["applied"], 1, rep)
             (two,) = [w for w in self.flat(data) if w["w"] == "два"]
             data["review"].append({"id": "r3", "status": "open", "text": "два", "t": two["s"], "t1": two["s"],
                                    "t2": two["e"], "speaker": "Глеб", "word_ids": [two["word_id"]]})
-            transcript.save(data, jp, md)
+            transcript.save(data, jp)
             data = transcript.load(jp)
             self.assertEqual([w["w"] for w in review_pack._place_words(data, self.place(data, "r3"))], ["два"])
             data, rep = transcript.apply_review(jp, md, [{"id": "r3", "text": "двое"}], by="human")
@@ -177,30 +170,28 @@ class CardAnswers(Case):
 
     def test_voice_span_of_answer_keeps_its_length(self):
         """Голоса: слова человека после ответа 2 → 3 дают тот же отрезок, что заменённые слова."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                data = self.applied(jp, md, version, "r1", 3)
-                spans = [(name, round(s, 3), round(e, 3)) for name, s, e, human in voices._spans(data, False)
-                         if human]
-                self.assertEqual(spans, [("Вера", 0.2, 1.4)])
+        with base.answer_files() as (jp, md, version):
+            data = self.applied(jp, md, version, "r1", 3)
+            spans = [(name, round(s, 3), round(e, 3)) for name, s, e, human in voices._spans(data, False)
+                     if human]
+            self.assertEqual(spans, [("Вера", 0.2, 1.4)])
 
     def test_confirmed_speaker_of_one_word_stays_on_all_new_words(self):
         """Голоса: у слова подтверждён говорящий; ответ 1 → 2 — отметку получают оба слова, отрезок тот же."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                data = transcript.load(jp)
-                speaker = {"by": "human", "edit": "x1"}
-                self.flat(data)[2]["provenance"] = {"speaker": dict(speaker)}
-                transcript.save(data, jp, md)
-                before = [s for s in voices._spans(transcript.load(jp), False) if s[3]]
-                data, rep = transcript.apply_review(jp, md, [{"id": "r2", "text": "снова опять"}], by="human")
-                self.assertEqual(rep["applied"], 1, rep)
-                words = self.check_split(data, ["снова", "опять"], 1.6, 2.0)
-                self.assertEqual([w["provenance"]["speaker"] for w in words], [speaker] * 2)
-                self.assertEqual([s for s in voices._spans(transcript.load(jp), False) if s[3]], before)
+        with base.answer_files() as (jp, md, version):
+            data = transcript.load(jp)
+            speaker = {"by": "human", "edit": "x1"}
+            self.flat(data)[2]["provenance"] = {"speaker": dict(speaker)}
+            transcript.save(data, jp)
+            before = [s for s in voices._spans(transcript.load(jp), False) if s[3]]
+            data, rep = transcript.apply_review(jp, md, [{"id": "r2", "text": "снова опять"}], by="human")
+            self.assertEqual(rep["applied"], 1, rep)
+            words = self.check_split(data, ["снова", "опять"], 1.6, 2.0)
+            self.assertEqual([w["provenance"]["speaker"] for w in words], [speaker] * 2)
+            self.assertEqual([s for s in voices._spans(transcript.load(jp), False) if s[3]], before)
 
     def test_quote_from_part_of_answer_has_time_of_its_word(self):
-        with base.answer_files("sqlite") as (jp, md, version):
+        with base.answer_files() as (jp, md, version):
             data = self.applied(jp, md, version, "r1", 0)
             (two,) = [w for w in self.flat(data) if w["w"] == "два"]
             times = {tok[0]: tok[2] for tok in conspect._tokens(data)}
@@ -210,18 +201,17 @@ class CardAnswers(Case):
 
     def test_answers_keeping_word_count_as_before(self):
         """Контроль: одно слово → одно и два → два — ID и время прежние."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend, case="одно → одно"), base.answer_files(backend) as (jp, md, v):
-                data = self.applied(jp, md, v, "r2", 1)
-                (word,) = [w for w in self.flat(data) if w["w"] == "иное"]
-                self.assertEqual((word["word_id"], word["s"], word["e"]), ("w3", 1.6, 2.0))
-                self.assertEqual(self.place(data, "r2")["word_ids"], ["w3"])
-            with self.subTest(backend=backend, case="два → два"), base.answer_files(backend) as (jp, md, v):
-                data, rep = transcript.apply_review(jp, md, [{"id": "r1", "text": "два слова"}], by="human")
-                self.assertEqual(rep["applied"], 1, rep)
-                got = [(w["w"], w["word_id"], w["s"], w["e"]) for w in self.flat(data)[:2]]
-                self.assertEqual(got, [("два", "w1", 0.2, 0.6), ("слова", "w2", 0.8, 1.4)])
-                self.assertEqual(self.place(data, "r1")["word_ids"], ["w1", "w2"])
+        with self.subTest(case="одно → одно"), base.answer_files() as (jp, md, v):
+            data = self.applied(jp, md, v, "r2", 1)
+            (word,) = [w for w in self.flat(data) if w["w"] == "иное"]
+            self.assertEqual((word["word_id"], word["s"], word["e"]), ("w3", 1.6, 2.0))
+            self.assertEqual(self.place(data, "r2")["word_ids"], ["w3"])
+        with self.subTest(case="два → два"), base.answer_files() as (jp, md, v):
+            data, rep = transcript.apply_review(jp, md, [{"id": "r1", "text": "два слова"}], by="human")
+            self.assertEqual(rep["applied"], 1, rep)
+            got = [(w["w"], w["word_id"], w["s"], w["e"]) for w in self.flat(data)[:2]]
+            self.assertEqual(got, [("два", "w1", 0.2, 0.6), ("слова", "w2", 0.8, 1.4)])
+            self.assertEqual(self.place(data, "r1")["word_ids"], ["w1", "w2"])
 
 
 def with_sub_place():
@@ -236,42 +226,39 @@ class PlaceRows(Case):
     """Строки мест после перелинковки не пересекаются заново и отменяются вместе с ответом (#242)."""
 
     def test_answer_over_place_with_sub_place(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), mock.patch.object(base, "result_data", with_sub_place), \
-                    base.answer_files(backend) as (jp, md, version):
-                start = transcript.load(jp)
-                data = self.applied(jp, md, version, "r1", 0)
-                ids = self.ids_of(data, ["один", "два", "три"])
-                self.assertEqual(self.place(data, "r1")["word_ids"], ids)
-                # новые слова получены из слов двух мест — частично покрытому r3 не достаются
-                self.assertNotIn("word_ids", self.place(data, "r3"))
-                self.save(jp, version, aid="r1", kind="revert")
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r1"], "reverted", rep.get("undo_conflicts"))
-                now = transcript.load(jp)
-                self.assertEqual(now["segments"], start["segments"])
-                self.assertEqual(now["review"], start["review"])
+        with mock.patch.object(base, "result_data", with_sub_place), \
+                base.answer_files() as (jp, md, version):
+            start = transcript.load(jp)
+            data = self.applied(jp, md, version, "r1", 0)
+            ids = self.ids_of(data, ["один", "два", "три"])
+            self.assertEqual(self.place(data, "r1")["word_ids"], ids)
+            # новые слова получены из слов двух мест — частично покрытому r3 не достаются
+            self.assertNotIn("word_ids", self.place(data, "r3"))
+            self.save(jp, version, aid="r1", kind="revert")
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r1"], "reverted", rep.get("undo_conflicts"))
+            now = transcript.load(jp)
+            self.assertEqual(now["segments"], start["segments"])
+            self.assertEqual(now["review"], start["review"])
 
     def test_one_word_of_sub_place_split_stays_in_both(self):
         """1 → 2 внутри r3: слова получены целиком из его слова — их получают и r3, и охватывающее r1."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), mock.patch.object(base, "result_data", with_sub_place), \
-                    base.answer_files(backend) as (jp, md, version):
-                data, rep = transcript.apply_review(jp, md, [{"id": "r1", "text": "тест сло во"}], by="human")
-                self.assertEqual(rep["applied"], 1, rep)
-                ids = self.ids_of(data, ["тест", "сло", "во"])
-                self.assertEqual(self.place(data, "r1")["word_ids"], ids)
-                self.assertEqual(self.place(data, "r3")["word_ids"], ids[1:])
+        with mock.patch.object(base, "result_data", with_sub_place), \
+                base.answer_files() as (jp, md, version):
+            data, rep = transcript.apply_review(jp, md, [{"id": "r1", "text": "тест сло во"}], by="human")
+            self.assertEqual(rep["applied"], 1, rep)
+            ids = self.ids_of(data, ["тест", "сло", "во"])
+            self.assertEqual(self.place(data, "r1")["word_ids"], ids)
+            self.assertEqual(self.place(data, "r3")["word_ids"], ids[1:])
 
     def test_span_over_two_places_mixing_their_words(self):
         """Правка отрезка заменяет слово r1 и слово r2 тремя словами: ни одно не достаётся ни r1, ни r2."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                transcript.edit_span(jp, md, 0.8, 2.0, "икс игрек зет", by="claude")
-                data = transcript.load(jp)
-                self.assertEqual(self.words(jp), ["тест", "икс", "игрек", "зет", "раз"])
-                self.assertEqual(self.place(data, "r1")["word_ids"], ["w1"])
-                self.assertNotIn("word_ids", self.place(data, "r2"))
+        with base.answer_files() as (jp, md, version):
+            transcript.edit_span(jp, md, 0.8, 2.0, "икс игрек зет", by="claude")
+            data = transcript.load(jp)
+            self.assertEqual(self.words(jp), ["тест", "икс", "игрек", "зет", "раз"])
+            self.assertEqual(self.place(data, "r1")["word_ids"], ["w1"])
+            self.assertNotIn("word_ids", self.place(data, "r2"))
 
     def test_gap_place_rows_are_not_relinked(self):
         data = split_data()
@@ -289,20 +276,19 @@ class ConspectLinks(Case):
     """Ссылки конспекта по ID на слово, которое ответ заменил несколькими словами (1 → m), не усекаются."""
 
     def test_links_over_split_word(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                before = transcript.load(jp)
-                self.assertEqual(conspect._id_text(before, ["w1", "w2"]), ("тест слово", "Глеб"))
-                transcript.edit_span(jp, md, 0.8, 1.4, "сло во", by="claude")
-                data = transcript.load(jp)
-                for ids, text in ((["w2"], "сло во"), (["w1", "w2"], "тест сло во"), (["w2", "w3"], "сло во ещё"),
-                                  (["w1", "w2", "w3"], "тест сло во ещё")):
-                    self.assertEqual(conspect._id_text(data, ids), (text, "Глеб"), ids)
+        with base.answer_files() as (jp, md, version):
+            before = transcript.load(jp)
+            self.assertEqual(conspect._id_text(before, ["w1", "w2"]), ("тест слово", "Глеб"))
+            transcript.edit_span(jp, md, 0.8, 1.4, "сло во", by="claude")
+            data = transcript.load(jp)
+            for ids, text in ((["w2"], "сло во"), (["w1", "w2"], "тест сло во"), (["w2", "w3"], "сло во ещё"),
+                              (["w1", "w2", "w3"], "тест сло во ещё")):
+                self.assertEqual(conspect._id_text(data, ids), (text, "Глеб"), ids)
 
     def test_link_over_two_replaced_words_as_before(self):
         """2 → 3: у двух заменённых слов нет наследника ID — ссылка не находится, как и на main (склеенное слово
         получало новый ID)."""
-        with base.answer_files("sqlite") as (jp, md, version):
+        with base.answer_files() as (jp, md, version):
             data = self.applied(jp, md, version, "r1", 0)
             self.assertEqual(conspect._id_text(data, ["w1", "w2"]), (None, None))
 
@@ -330,16 +316,15 @@ class Chains(Case):
         return [conspect._id_text(data, ids)[0] for ids in self.LINKS]
 
     def test_chains_through_span_edits(self):
-        for backend in BACKENDS:
-            for second, expected in (
-                    ((1.05, 1.4, "у ю"), ["х у ю", "тест х у ю", "х у ю ещё"]),       # слово 2 → два слова
-                    ((0.8, 1.4, "ё"), ["ё", "тест ё", "ё ещё"]),                       # 2 → 1
-                    ((0.8, 1.4, "п р"), ["п р", "тест п р", "п р ещё"])):              # 2 → 2 другими словами
-                with self.subTest(backend=backend, second=second), base.answer_files(backend) as (jp, md, version):
-                    transcript.edit_span(jp, md, 0.8, 1.4, "х у", by="claude")
-                    rep = transcript.edit_span(jp, md, *second, by="human")
-                    data = transcript.load(jp)
-                    self.assertEqual(self.links(data), expected, (rep, [w["w"] for w in self.flat(data)]))
+        for second, expected in (
+                ((1.05, 1.4, "у ю"), ["х у ю", "тест х у ю", "х у ю ещё"]),       # слово 2 → два слова
+                ((0.8, 1.4, "ё"), ["ё", "тест ё", "ё ещё"]),                       # 2 → 1
+                ((0.8, 1.4, "п р"), ["п р", "тест п р", "п р ещё"])):              # 2 → 2 другими словами
+            with self.subTest(second=second), base.answer_files() as (jp, md, version):
+                transcript.edit_span(jp, md, 0.8, 1.4, "х у", by="claude")
+                rep = transcript.edit_span(jp, md, *second, by="human")
+                data = transcript.load(jp)
+                self.assertEqual(self.links(data), expected, (rep, [w["w"] for w in self.flat(data)]))
 
     def test_three_levels_and_removed_root_word(self):
         data = split_data()
@@ -365,16 +350,15 @@ class Chains(Case):
     def test_part_merged_with_neighbour_word_link_not_found(self):
         """Н-7: «слово» → «х у», затем правка «у ещё» → «э» (части разных корней в одном слове). Ссылка на слово не
         укорачивается до «х» молча, а не находится — как на main, где склеенное слово заменялось целиком."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                transcript.edit_span(jp, md, 0.8, 1.4, "х у", by="claude")
-                transcript.edit_span(jp, md, 1.05, 2.0, "э", by="human")
-                data = transcript.load(jp)
-                self.assertEqual([w["w"] for w in self.flat(data)], ["тест", "х", "э", "раз"])
-                self.assertEqual(self.links(data), [None, None, None])
-                self.assertEqual(conspect._id_text(data, ["w3"]), (None, None))
-                self.assertEqual(conspect._id_text(data, ["w1"]), ("тест", "Глеб"))
-                self.assertEqual(conspect._id_text(data, ["w4"]), ("раз", "Глеб"))
+        with base.answer_files() as (jp, md, version):
+            transcript.edit_span(jp, md, 0.8, 1.4, "х у", by="claude")
+            transcript.edit_span(jp, md, 1.05, 2.0, "э", by="human")
+            data = transcript.load(jp)
+            self.assertEqual([w["w"] for w in self.flat(data)], ["тест", "х", "э", "раз"])
+            self.assertEqual(self.links(data), [None, None, None])
+            self.assertEqual(conspect._id_text(data, ["w3"]), (None, None))
+            self.assertEqual(conspect._id_text(data, ["w1"]), ("тест", "Глеб"))
+            self.assertEqual(conspect._id_text(data, ["w4"]), ("раз", "Глеб"))
 
     def test_merged_word_keeps_roots_through_later_answers(self):
         data = split_data()
@@ -407,20 +391,19 @@ class Chains(Case):
         expected = {"1 → 1 оба": "тест ха ю раз", "1 → 2, затем «э» удалено": "тест х1 х2 раз",
                     "1 → 2, удалены «э» и «х1»": "тест х2 раз",
                     "«э» 1 → 2, «х» 1 → 1": "тест ха ю я раз"}
-        for backend in BACKENDS:
-            for name, edits in later.items():
-                with self.subTest(backend=backend, later=name), base.answer_files(backend) as (jp, md, version):
-                    transcript.edit_span(jp, md, 0.8, 1.4, "х у", by="claude")
-                    transcript.edit_span(jp, md, 1.05, 2.0, "э", by="human")
-                    for (t1, t2), text in edits:
-                        rep = transcript.edit_span(jp, md, t1, t2, text, by="human")[1]
-                        self.assertNotEqual(rep.get("written"), False, rep)
-                    data = transcript.load(jp)
-                    self.assertEqual(" ".join(w["w"] for w in self.flat(data)), expected[name])
-                    self.assertEqual(self.links(data), [None, None, None])
-                    self.assertEqual(conspect._id_text(data, ["w3"]), (None, None))
-                    self.assertEqual(conspect._id_text(data, ["w1"]), ("тест", "Глеб"))
-                    self.assertEqual(conspect._id_text(data, ["w4"]), ("раз", "Глеб"))
+        for name, edits in later.items():
+            with self.subTest(later=name), base.answer_files() as (jp, md, version):
+                transcript.edit_span(jp, md, 0.8, 1.4, "х у", by="claude")
+                transcript.edit_span(jp, md, 1.05, 2.0, "э", by="human")
+                for (t1, t2), text in edits:
+                    rep = transcript.edit_span(jp, md, t1, t2, text, by="human")[1]
+                    self.assertNotEqual(rep.get("written"), False, rep)
+                data = transcript.load(jp)
+                self.assertEqual(" ".join(w["w"] for w in self.flat(data)), expected[name])
+                self.assertEqual(self.links(data), [None, None, None])
+                self.assertEqual(conspect._id_text(data, ["w3"]), (None, None))
+                self.assertEqual(conspect._id_text(data, ["w1"]), ("тест", "Глеб"))
+                self.assertEqual(conspect._id_text(data, ["w4"]), ("раз", "Глеб"))
         data = split_data()                             # слово в слово: «х э» → «ха ю» одной правкой
         rewrite(data, ["слово"], "х у", "a1")
         rewrite(data, ["у", "ещё"], "э", "a2")
@@ -457,46 +440,43 @@ class PlaceWithoutWords(Case):
     видит причину — слово уже исправлено ответом на соседнюю карточку или места нет."""
 
     def test_sub_place_card_after_answer_over_it(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), mock.patch.object(base, "result_data", with_sub_place), \
-                    base.answer_files(backend) as (jp, md, version):
-                transcript.apply_review(jp, md, [{"id": "r1", "text": "один два три"}], by="human")
-                data = transcript.load(jp)
-                r3 = self.place(data, "r3")
-                self.assertNotIn("word_ids", r3)
-                self.assertEqual(r3["status"], "open")
-                ids, pause = transcript.place_words(data, r3)        # по времени места, не падает
-                self.assertEqual((len(ids), pause), (2, False))
-                self.assertEqual(review_pack._place_words(data, r3), [])
-                question = [{"id": "r3", "question": "Проверьте", "recommended": 0,
-                             "options": [{"label": "Иное", "decision": {"text": "иное"}}]}]
-                self.assertEqual(review_pack.build(jp, question)["items"], 1)
-                after, rep = transcript.apply_review(jp, md, [{"id": "r3", "text": "иное"}], by="human")
-                self.assertEqual(rep["successful_ids"], [])
-                self.assertEqual([c["id"] for c in rep["conflicts"]], ["r3"])
-                self.assertIn("уже исправлено ответом человека на карточку (r1)", rep["conflicts"][0]["why"])
-                self.assertEqual([w["w"] for w in self.flat(after)], ["один", "два", "три", "ещё", "раз"])
+        with mock.patch.object(base, "result_data", with_sub_place), \
+                base.answer_files() as (jp, md, version):
+            transcript.apply_review(jp, md, [{"id": "r1", "text": "один два три"}], by="human")
+            data = transcript.load(jp)
+            r3 = self.place(data, "r3")
+            self.assertNotIn("word_ids", r3)
+            self.assertEqual(r3["status"], "open")
+            ids, pause = transcript.place_words(data, r3)        # по времени места, не падает
+            self.assertEqual((len(ids), pause), (2, False))
+            self.assertEqual(review_pack._place_words(data, r3), [])
+            question = [{"id": "r3", "question": "Проверьте", "recommended": 0,
+                         "options": [{"label": "Иное", "decision": {"text": "иное"}}]}]
+            self.assertEqual(review_pack.build(jp, question)["items"], 1)
+            after, rep = transcript.apply_review(jp, md, [{"id": "r3", "text": "иное"}], by="human")
+            self.assertEqual(rep["successful_ids"], [])
+            self.assertEqual([c["id"] for c in rep["conflicts"]], ["r3"])
+            self.assertIn("уже исправлено ответом человека на карточку (r1)", rep["conflicts"][0]["why"])
+            self.assertEqual([w["w"] for w in self.flat(after)], ["один", "два", "три", "ещё", "раз"])
 
     def test_card_place_gone_outside_card_not_found(self):
         """Место карточки исчезло правкой, не закрывшей его (`resolve=False`; путём человека не достигается):
         ответ не вносится, человек видит причину — `not_found` («место карточки не найдено»), как в файловом режиме.
         Было (до U2A2-1): в базе сверка карточки с ревизией принимала пустое место за «слова изменились» —
         `apply_conflict` («дособери карточки»), хотя слов не было ни при сборке карточки, ни сейчас."""
-        outcome = {"sqlite": ("not_found", "место карточки не найдено в стенограмме")}
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                transcript.edit_span(jp, md, 1.6, 2.0, "", by="claude", resolve=False)
-                data = transcript.load(jp)
-                self.assertEqual(self.place(data, "r2")["status"], "open")
-                self.assertEqual(transcript.place_words(data, self.place(data, "r2"))[0], [])
-                question = [q for q in copy.deepcopy(SPLIT_QUESTIONS) if q["id"] == "r2"]
-                version = review_pack.build(jp, question)["version"]      # карточка — уже без слов места
-                self.save(jp, version, aid="r2", option=1)
-                rep = self.apply(jp, md)
-                self.assertEqual(self.outcomes(rep)["r2"], outcome[backend][0], rep.get("outcomes"))
-                row = next(r for r in rep["outcomes"] if r["id"] == "r2")
-                self.assertIn(outcome[backend][1], row["why"])
-                self.assertEqual(self.words(jp), ["тест", "слово", "раз"])
+        with base.answer_files() as (jp, md, version):
+            transcript.edit_span(jp, md, 1.6, 2.0, "", by="claude", resolve=False)
+            data = transcript.load(jp)
+            self.assertEqual(self.place(data, "r2")["status"], "open")
+            self.assertEqual(transcript.place_words(data, self.place(data, "r2"))[0], [])
+            question = [q for q in copy.deepcopy(SPLIT_QUESTIONS) if q["id"] == "r2"]
+            version = review_pack.build(jp, question)["version"]      # карточка — уже без слов места
+            self.save(jp, version, aid="r2", option=1)
+            rep = self.apply(jp, md)
+            self.assertEqual(self.outcomes(rep)["r2"], "not_found", rep.get("outcomes"))
+            row = next(r for r in rep["outcomes"] if r["id"] == "r2")
+            self.assertIn("место карточки не найдено в стенограмме", row["why"])
+            self.assertEqual(self.words(jp), ["тест", "слово", "раз"])
 
 
 class Recognized(Case):
@@ -504,7 +484,7 @@ class Recognized(Case):
 
     def test_recognized_text_after_split_and_insert(self):
         for option in (0, 2):
-            with self.subTest(option=option), base.answer_files("sqlite") as (jp, md, version):
+            with self.subTest(option=option), base.answer_files() as (jp, md, version):
                 data = self.applied(jp, md, version, "r1", option)
                 words = review_pack._place_words(data, self.place(data, "r1"))
                 self.assertEqual(review_pack.recognized_text(words), "тест слово")
@@ -513,14 +493,13 @@ class Recognized(Case):
 class Inserts(Case):
     def test_inserted_words_are_marked_and_not_voice_material(self):
         """Вставка внутри места — `inserted`: в подтверждённой расшифровке её оценённое время в «авто» не идёт."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                data = self.applied(jp, md, version, "r1", 2)
-                inserted = [w for w in self.flat(data) if w["w"] in ("новое", "лишнее")]
-                self.assertTrue(all(w.get("inserted") for w in inserted), inserted)
-                self.assertFalse(any(w.get("inserted") for w in self.flat(data) if w["w"] not in ("новое", "лишнее")))
-                for s, e in [(s, e) for _n, s, e, _h in voices._spans(data, True)]:
-                    self.assertFalse([w for w in inserted if s <= w["s"] < e], (s, e))
+        with base.answer_files() as (jp, md, version):
+            data = self.applied(jp, md, version, "r1", 2)
+            inserted = [w for w in self.flat(data) if w["w"] in ("новое", "лишнее")]
+            self.assertTrue(all(w.get("inserted") for w in inserted), inserted)
+            self.assertFalse(any(w.get("inserted") for w in self.flat(data) if w["w"] not in ("новое", "лишнее")))
+            for s, e in [(s, e) for _n, s, e, _h in voices._spans(data, True)]:
+                self.assertFalse([w for w in inserted if s <= w["s"] < e], (s, e))
 
     def test_inserts_at_edges_and_between_adjacent_words_are_zero_length(self):
         old = [{"w": "тест", "s": 0.2, "e": 0.6, "word_id": "w1"}, {"w": "слово", "s": 0.6, "e": 1.4, "word_id": "w2"}]
@@ -537,46 +516,42 @@ class WordEdits(Case):
     """Правка отрезка и свой ответ человека идут через apply_word_edits — то же правило."""
 
     def test_span_edit_one_word_to_two(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                transcript.edit_span(jp, md, 1.6, 2.0, "снова опять", by="claude")
-                data = transcript.load(jp)
-                self.assertEqual(self.words(jp), ["тест", "слово", "снова", "опять", "раз"])
-                words = self.check_split(data, ["снова", "опять"], 1.6, 2.0)
-                self.assertEqual(words[0]["word_id"], "w3")
-                self.assertEqual(self.place(data, "r2")["word_ids"], [w["word_id"] for w in words])
+        with base.answer_files() as (jp, md, version):
+            transcript.edit_span(jp, md, 1.6, 2.0, "снова опять", by="claude")
+            data = transcript.load(jp)
+            self.assertEqual(self.words(jp), ["тест", "слово", "снова", "опять", "раз"])
+            words = self.check_split(data, ["снова", "опять"], 1.6, 2.0)
+            self.assertEqual(words[0]["word_id"], "w3")
+            self.assertEqual(self.place(data, "r2")["word_ids"], [w["word_id"] for w in words])
 
     def test_own_answer_two_words_to_three(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                edit = {"op": "place_text", "t1": 0.2, "t2": 1.4, "text": "один два три", "card": "r1",
-                        "word_ids": ["w1", "w2"]}
-                _, rep = transcript.apply_word_edits(jp, md, [edit], by="human", listened_by="human")
-                self.assertFalse(rep["failed"], rep)
-                data = transcript.load(jp)
-                words = self.check_split(data, ["один", "два", "три"], 0.2, 1.4)
-                self.assertEqual(self.place(data, "r1")["word_ids"], [w["word_id"] for w in words])
+        with base.answer_files() as (jp, md, version):
+            edit = {"op": "place_text", "t1": 0.2, "t2": 1.4, "text": "один два три", "card": "r1",
+                    "word_ids": ["w1", "w2"]}
+            _, rep = transcript.apply_word_edits(jp, md, [edit], by="human", listened_by="human")
+            self.assertFalse(rep["failed"], rep)
+            data = transcript.load(jp)
+            words = self.check_split(data, ["один", "два", "три"], 0.2, 1.4)
+            self.assertEqual(self.place(data, "r1")["word_ids"], [w["word_id"] for w in words])
 
     def test_span_over_two_places_relinks_each(self):
         """Правка отрезка задевает часть слов места r1 и всё место r2: каждое место — на свои новые слова."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                transcript.edit_span(jp, md, 0.2, 2.0, "тест сло во ещё", by="claude")
-                data = transcript.load(jp)
-                self.assertEqual(self.words(jp), ["тест", "сло", "во", "ещё", "раз"])
-                ids = self.ids_of(data, ["тест", "сло", "во", "ещё"])
-                self.assertEqual(ids[:2], ["w1", "w2"])
-                self.assertEqual(self.place(data, "r1")["word_ids"], ids[:3])
-                self.assertEqual(self.place(data, "r2")["word_ids"], ["w3"])
+        with base.answer_files() as (jp, md, version):
+            transcript.edit_span(jp, md, 0.2, 2.0, "тест сло во ещё", by="claude")
+            data = transcript.load(jp)
+            self.assertEqual(self.words(jp), ["тест", "сло", "во", "ещё", "раз"])
+            ids = self.ids_of(data, ["тест", "сло", "во", "ещё"])
+            self.assertEqual(ids[:2], ["w1", "w2"])
+            self.assertEqual(self.place(data, "r1")["word_ids"], ids[:3])
+            self.assertEqual(self.place(data, "r2")["word_ids"], ["w3"])
 
     def test_span_deleting_all_words_of_place_drops_references(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), base.answer_files(backend) as (jp, md, version):
-                transcript.edit_span(jp, md, 0.2, 1.4, "", by="claude")
-                data = transcript.load(jp)
-                self.assertEqual(self.words(jp), ["ещё", "раз"])
-                self.assertNotIn("word_ids", self.place(data, "r1"))
-                self.assertEqual(self.place(data, "r2")["word_ids"], ["w3"])
+        with base.answer_files() as (jp, md, version):
+            transcript.edit_span(jp, md, 0.2, 1.4, "", by="claude")
+            data = transcript.load(jp)
+            self.assertEqual(self.words(jp), ["ещё", "раз"])
+            self.assertNotIn("word_ids", self.place(data, "r1"))
+            self.assertEqual(self.place(data, "r2")["word_ids"], ["w3"])
 
 
 class DiffWords(unittest.TestCase):

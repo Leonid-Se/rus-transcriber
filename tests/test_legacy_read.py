@@ -1,7 +1,7 @@
 """Ч-1: `legacy_read.read` — чтение старых файлов записи без записи — против замороженного итога файлового «Применить».
 
 Случаи — образцы старого формата (tests/legacy_samples, #224) и их детерминированные правки (`CASES`). Итог
-файлового «Применить» (`core.apply_answers_files` на копии каждого случая) заморожен в
+файлового «Применить» (`core_apply.apply_answers` на копии каждого случая) заморожен в
 `tests/legacy_read_expected.json`; его sha256 — `EXPECTED_SHA256`. Пока файловый код есть, тест пересчитывает итог
 и сверяет с замороженным; после удаления файлового кода сверка идёт только с замороженным.
 
@@ -234,12 +234,13 @@ def snapshot(folder):
 def file_apply(case, root):
     """Итог файлового «Применить» на копии случая: {refused, outcomes {id: исход}, words [слова], status {id: статус}}."""
     import core
+    import core_apply
     import settings
     side, jp = make_case(case, root)
     md = jp.with_name(jp.name[:-len(".json")] + ".md")
     with mock.patch.object(settings.paths, "STATE_DB", root / "нет-базы.sqlite3"):
         try:
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             refused = False
         except core.CoreError:
             rep, refused = {}, True
@@ -261,11 +262,11 @@ def file_code_absent():
     После У-1/У-2 функция может остаться, но отказывать без базы ошибкой хранилища (`StorageError`, не
     `CoreError`): это тоже «файлового кода нет», а не падение теста (Ф238-8). Любая другая ошибка — падение."""
     try:
-        import core
+        import core_apply
     except ImportError:
-        return "нет модуля core"
-    if not hasattr(core, "apply_answers_files"):
-        return "нет core.apply_answers_files"
+        return "нет модуля core_apply"
+    if not hasattr(core_apply, "apply_answers"):
+        return "нет core_apply.apply_answers"
     with tempfile.TemporaryDirectory(prefix="rt-legacy-read-probe-") as tmp:
         try:
             file_apply("built", Path(tmp) / "probe")

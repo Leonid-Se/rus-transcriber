@@ -79,8 +79,6 @@ def new_record(test, data, folder, name="x", *, actor="model"):
 def is_db_document(json_path):
     """Документ зарегистрирован в базе папки данных теста."""
     store, binding = recordings.open_for_document(os.fspath(json_path), readonly=True)
-    if store is None:
-        return False
     store.close()
     return binding is not None
 
@@ -92,7 +90,7 @@ def put(json_path, data):
     current = transcript.load(json_path)
     data = dict(data)
     data.update({k: current.get(k) for k in ("recording_id", "source_revision", "review_revision", "file")})
-    transcript.save(data, json_path, Path(json_path).with_suffix(".md"))
+    transcript.save(data, json_path)
 
 
 def set_pack(json_path, manifest, answers=None):

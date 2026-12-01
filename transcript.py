@@ -456,7 +456,7 @@ def render_md(data, text_only=False):
     return "\n".join(lines)
 
 
-def save(data, json_path, md_path):
+def save(data, json_path):
     import conspect
     with conspect.write_lock(json_path):
         return _save_locked(data, json_path)
@@ -892,7 +892,7 @@ def undo_answer(json_path, md_path, aid, snapshot):
     data["vocab_suggestions"] = [v for v in data.get("vocab_suggestions") or []
                                  if v.get("card") != aid]
     data["review_done"] = review_finished(data)
-    save(data, json_path, md_path)
+    save(data, json_path)
     return {"id": aid, "reverted": True, "conspects": _refresh_conspects(json_path)}
 
 
@@ -972,7 +972,7 @@ def rename(json_path, md_path, mapping, *, expected_versions=None):
     data["speaker_names"] = current
     data["names_confirmed"] = True          # такие расшифровки пополняют голосовые профили
     data["names_source"] = "rename"
-    save(data, json_path, md_path)
+    save(data, json_path)
     data["_conspects"] = _refresh_conspects(json_path)
     return data, unknown
 
@@ -1329,7 +1329,7 @@ def _edit_span_locked(json_path, md_path, t1, t2, text, speaker=None, note=None,
             "text": (text or "").strip(), "speaker": speaker, "by": by, "via": "edit_span",
             "speaker_now": pairs[0][1], **({"note": note.strip()} if (note or "").strip() else {})}, confirmed)
         if new:
-            save(data, json_path, md_path)
+            save(data, json_path)
         return data, {"written": False, "contradiction": rid, "new": new,
                       "text": CONTRADICTION_NOT_WRITTEN.format(rid=rid, by_card=_decided_by(confirmed))}
     e = {"op": "place_text", "t1": t1, "t2": t2, "text": (text or "").strip(), "card": card}
@@ -1375,7 +1375,7 @@ def reopen(json_path, md_path, ids, by="unknown"):
         it.pop("listening", None)
         done.append(rid)
     data["review_done"] = review_finished(data)
-    save(data, json_path, md_path)
+    save(data, json_path)
     return data, {"reopened": done, "unknown": unknown,
                   "open_left": open_count(data)}
 
@@ -2386,7 +2386,7 @@ def apply_word_edits(json_path, md_path, edits, by="human", closed=None, answers
             _mark_listened_by_card(data, it)
     data["review_done"] = review_finished(data)
     if not dry_run and data != original:     # без изменений — без новой ревизии и перезаписи файлов
-        save(data, json_path, md_path)
+        save(data, json_path)
     rep["open_left"] = open_count(data)
     rep["conspects"] = None if dry_run else _refresh_conspects(json_path)
     return data, rep
@@ -2627,7 +2627,7 @@ def apply_review(json_path, md_path, decisions, by="claude"):
             it.pop("note", None)
     data["review_done"] = review_finished(data)
     if data != original:                     # без изменений — без новой ревизии и перезаписи файлов
-        save(data, json_path, md_path)
+        save(data, json_path)
     report["open_left"] = open_count(data)
     report["vocab_suggestions"] = data.get("vocab_suggestions", [])
     report["conspects"] = _refresh_conspects(json_path)

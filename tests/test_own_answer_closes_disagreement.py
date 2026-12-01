@@ -13,9 +13,9 @@ from unittest import mock
 
 import storage
 import test_pause_buttons_short_answers as six
-from test_pause_buttons_short_answers import BACKENDS, files
+from test_pause_buttons_short_answers import files
 
-core = six.core
+core_apply = six.core_apply
 documents = six.documents
 review_pack = six.review_pack
 transcript = six.transcript
@@ -78,26 +78,24 @@ class CardAnswerClosesTests(Base):
 
     def test_own_answer_closes_the_place(self):
         for name, kw, text, words in self.CASES:
-            for backend in BACKENDS:
-                with self.subTest(case=name, backend=backend), files(backend, result(**kw)) as (jp, md, version):
-                    self.save(jp, version, "r3", text=text)
-                    rep = self.apply(jp, md)
-                    self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied", rep.get("outcomes"))
-                    self.assertEqual(self.texts(jp), words)
-                    self.closed_by_card(jp)
-                    self.check_outcome_matches_place(jp, rep)
+            with self.subTest(case=name), files(result(**kw)) as (jp, md, version):
+                self.save(jp, version, "r3", text=text)
+                rep = self.apply(jp, md)
+                self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied", rep.get("outcomes"))
+                self.assertEqual(self.texts(jp), words)
+                self.closed_by_card(jp)
+                self.check_outcome_matches_place(jp, rep)
 
     def test_mark_is_taken_after_word_ids_and_survives_the_next_save(self):
         """Т4 («дыра 1»): вставленное слово получило word_id до отпечатка; отметка переживает сохранение."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, result()) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальше же идём")
-                self.apply(jp, md)
-                inserted = next(w for w in self.flat(jp) if w["w"] == "же")
-                self.assertTrue(inserted.get("word_id"))
-                before = self.closed_by_card(jp)
-                transcript.save(transcript.load(jp), jp, md)
-                self.assertEqual(self.closed_by_card(jp)["listening"], before["listening"])
+        with files(result()) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальше же идём")
+            self.apply(jp, md)
+            inserted = next(w for w in self.flat(jp) if w["w"] == "же")
+            self.assertTrue(inserted.get("word_id"))
+            before = self.closed_by_card(jp)
+            transcript.save(transcript.load(jp), jp)
+            self.assertEqual(self.closed_by_card(jp)["listening"], before["listening"])
 
     def test_deleting_words_of_the_place_closes_it(self):
         """Т1: удаление слова расхождения и всех слов места (слова расхождения взяты до правки), слияние."""
@@ -112,11 +110,10 @@ class CardAnswerClosesTests(Base):
                                             "after_id": "w3", "card": "r3"}],
                   ["начало", "вот", "дальше", "же", "идём", "та"]))
         for name, edits, words in cases:
-            for backend in BACKENDS:
-                with self.subTest(case=name, backend=backend), files(backend, result()) as (jp, md, _v):
-                    transcript.apply_word_edits(jp, md, copy.deepcopy(edits), by="human", listened_by="human")
-                    self.assertEqual(self.texts(jp), words)
-                    self.closed_by_card(jp)
+            with self.subTest(case=name), files(result()) as (jp, md, _v):
+                transcript.apply_word_edits(jp, md, copy.deepcopy(edits), by="human", listened_by="human")
+                self.assertEqual(self.texts(jp), words)
+                self.closed_by_card(jp)
 
 
 class CardAnswerDoesNotCloseTests(Base):
@@ -125,50 +122,46 @@ class CardAnswerDoesNotCloseTests(Base):
     def test_answer_beside_the_disagreement_word(self):
         """Правка карточки задела только согласное слово места: место открыто, отметки нет."""
         edit = {"op": "replace", "t": 2.75, "w": "идём", "word_id": "w6", "text": "пойдём", "card": "r3"}
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, result()) as (jp, md, _v):
-                transcript.apply_word_edits(jp, md, [edit], by="human", listened_by="human")
-                self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "пойдём", "та"])
-                self.still_open(jp)
+        with files(result()) as (jp, md, _v):
+            transcript.apply_word_edits(jp, md, [edit], by="human", listened_by="human")
+            self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "пойдём", "та"])
+            self.still_open(jp)
 
     def test_repeated_apply_does_not_run_the_answer_again(self):
         """applied_open: повтор «Применить» ответ второй раз не прогоняет. После 13б карточка уже заменена
         новой редакцией, прежний ответ — в её истории и исхода больше не получает."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, result(state="empty_unknown")) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальше пойдём")
-                core.apply_answers_files(jp, md)
-                before = transcript.load(jp)
-                again = core.apply_answers_files(jp, md)
-                self.assertEqual(transcript.load(jp), before)
-                self.assertNotIn("r3", self.outcomes(again))
-                place = self.still_open(jp)
-                self.assertEqual(place["status"], "open")
-                self.assertNotIn("ответ не применён", place.get("note") or "")
-                self.assertNotIn("r3", review_pack._applied_map(review_pack.answers_state(jp)))
+        with files(result(state="empty_unknown")) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальше пойдём")
+            core_apply.apply_answers(jp, md)
+            before = transcript.load(jp)
+            again = core_apply.apply_answers(jp, md)
+            self.assertEqual(transcript.load(jp), before)
+            self.assertNotIn("r3", self.outcomes(again))
+            place = self.still_open(jp)
+            self.assertEqual(place["status"], "open")
+            self.assertNotIn("ответ не применён", place.get("note") or "")
+            self.assertNotIn("r3", review_pack._applied_map(review_pack.answers_state(jp)))
 
     def test_applied_open_place_stays_among_open_places(self):
         """Место с applied_open не прячется: оно среди нерешённых и помечено в тексте; причина — прослушать."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, result(state="empty_unknown")) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальше пойдём")
-                row = self.outcomes(core.apply_answers_files(jp, md))["r3"]
-                data = transcript.load(jp)
-                self.assertIn("r3", [i["id"] for i in transcript.unresolved(data)])
-                self.assertFalse(data["review_done"])
-                self.assertIn("r3", {rid for marks in transcript.doubt_marks(data).values() for rid in marks.values()})
-                self.assertIn("прослушайте отрезок", row["why"])
-                self.assertEqual(row["outcome"], "applied_open")
-                # 13б: страница показывает новую редакцию карточки без ответа, а не прежний ответ
-                self.assertNotIn("r3", review_pack.answer_states(jp))
+        with files(result(state="empty_unknown")) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальше пойдём")
+            row = self.outcomes(core_apply.apply_answers(jp, md))["r3"]
+            data = transcript.load(jp)
+            self.assertIn("r3", [i["id"] for i in transcript.unresolved(data)])
+            self.assertFalse(data["review_done"])
+            self.assertIn("r3", {rid for marks in transcript.doubt_marks(data).values() for rid in marks.values()})
+            self.assertIn("прослушайте отрезок", row["why"])
+            self.assertEqual(row["outcome"], "applied_open")
+            # 13б: страница показывает новую редакцию карточки без ответа, а не прежний ответ
+            self.assertNotIn("r3", review_pack.answer_states(jp))
 
     def test_failed_pass_is_not_closed_by_an_answer(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, result(state="empty_unknown")) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальнейшем идём")
-                rep = core.apply_answers_files(jp, md)
-                self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied_open", rep.get("outcomes"))
-                self.still_open(jp)
+        with files(result(state="empty_unknown")) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальнейшем идём")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied_open", rep.get("outcomes"))
+            self.still_open(jp)
 
     def test_name_only_agent_and_other_card_do_not_mark(self):
         replace = {"op": "replace", "t": 2.5, "w": "дальше", "word_id": "w3", "text": "дальнейшем"}
@@ -177,54 +170,50 @@ class CardAnswerDoesNotCloseTests(Base):
                  ("агент", [dict(replace, card="r3")], {"by": "claude"}),
                  ("через другую карточку", [dict(replace, card="r4")], {"by": "human", "closed": {"r3": "r4"}}))
         for name, edits, kw in cases:
-            for backend in BACKENDS:
-                with self.subTest(case=name, backend=backend), files(backend, result()) as (jp, md, _v):
-                    transcript.apply_word_edits(jp, md, copy.deepcopy(edits), listened_by="human", **kw)
-                    self.still_open(jp)
+            with self.subTest(case=name), files(result()) as (jp, md, _v):
+                transcript.apply_word_edits(jp, md, copy.deepcopy(edits), listened_by="human", **kw)
+                self.still_open(jp)
 
     def test_edit_span_by_human_does_not_mark(self):
         """Т3: правка отрезка человеком записана, место «модели расходятся» открыто."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, result()) as (jp, md, _v):
-                transcript.edit_span(jp, md, 2.5, 2.7, "дальнейшем", by="human")
-                self.assertIn("дальнейшем", self.texts(jp))
-                self.still_open(jp)
-            # правка с via (правка отрезка) отметку не ставит, даже если вызывающий передал listened_by
-            with self.subTest(backend=backend, how="via"), files(backend, result()) as (jp, md, _v):
-                edit = {"op": "replace", "t": 2.5, "w": "дальше", "word_id": "w3", "text": "дальнейшем", "card": "r3"}
-                transcript.apply_word_edits(jp, md, [edit], by="human", via="edit_span", listened_by="human")
-                self.assertIn("дальнейшем", self.texts(jp))
-                self.still_open(jp)
+        with files(result()) as (jp, md, _v):
+            transcript.edit_span(jp, md, 2.5, 2.7, "дальнейшем", by="human")
+            self.assertIn("дальнейшем", self.texts(jp))
+            self.still_open(jp)
+        # правка с via (правка отрезка) отметку не ставит, даже если вызывающий передал listened_by
+        with self.subTest(how="via"), files(result()) as (jp, md, _v):
+            edit = {"op": "replace", "t": 2.5, "w": "дальше", "word_id": "w3", "text": "дальнейшем", "card": "r3"}
+            transcript.apply_word_edits(jp, md, [edit], by="human", via="edit_span", listened_by="human")
+            self.assertIn("дальнейшем", self.texts(jp))
+            self.still_open(jp)
 
     def test_short_agreement_is_not_listening(self):
         """«верно» не говорит, что человек прослушал: как в 6б, место открыто."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, result(two_words=False)) as (jp, md, version):
-                self.save(jp, version, "r3", text="верно")
-                rep = self.apply(jp, md)
-                self.assertNotIn(self.outcomes(rep)["r3"]["outcome"], ("applied", "applied_open"))
-                self.still_open(jp)
+        with files(result(two_words=False)) as (jp, md, version):
+            self.save(jp, version, "r3", text="верно")
+            rep = self.apply(jp, md)
+            self.assertNotIn(self.outcomes(rep)["r3"]["outcome"], ("applied", "applied_open"))
+            self.still_open(jp)
 
 
 class LaterChangeTests(Base):
     """Т5, Т7, Т11: позднее изменение слов открывает место; исход — applied_open; откат снимает отметку."""
 
     def test_later_edit_reopens_and_outcome_follows(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, result()) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальнейшем идём")
-                self.apply(jp, md)
-                self.closed_by_card(jp)
-                # отдельная правка слов интервала (правка отрезка по месту, решённому человеком, отказывает)
-                data = transcript.load(jp)
-                next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w6")["w"] = "пойдём"
-                transcript.save(data, jp, md)
-                self.assertIn(REMINDER, self.still_open(jp).get("note", ""))
-                # Т7: простое повторное применение место не закрывает, исход честный
-                rep = core.apply_answers_files(jp, md)
-                self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied_open", rep.get("outcomes"))
-                self.still_open(jp)
-                self.check_outcome_matches_place(jp, rep)
+        with files(result()) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальнейшем идём")
+            self.apply(jp, md)
+            self.closed_by_card(jp)
+            # отдельная правка слов интервала (правка отрезка по месту, решённому человеком, отказывает)
+            data = transcript.load(jp)
+            next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w6")["w"] = "пойдём"
+            transcript.save(data, jp)
+            self.assertIn(REMINDER, self.still_open(jp).get("note", ""))
+            # Т7: простое повторное применение место не закрывает, исход честный
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied_open", rep.get("outcomes"))
+            self.still_open(jp)
+            self.check_outcome_matches_place(jp, rep)
 
     def test_applied_open_has_a_reason(self):
         self.assertIn("applied_open", review_pack.OUTCOME_REASONS)
@@ -234,22 +223,21 @@ class LaterChangeTests(Base):
         self.assertIn("applied_open:", status)
 
     def test_reopen_and_undo_remove_the_mark(self):
-        for backend in BACKENDS:
-            with self.subTest(backend=backend, how="reopen"), files(backend, result()) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальнейшем идём")
-                self.apply(jp, md)
-                self.closed_by_card(jp)
-                transcript.reopen(jp, md, ["r3"], by="human")
-                self.still_open(jp)
-            with self.subTest(backend=backend, how="undo"), files(backend, result()) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальнейшем идём")
-                self.apply(jp, md)
-                self.closed_by_card(jp)
-                self.save(jp, version, "r3", kind="revert")
-                rep = core.apply_answers_files(jp, md)
-                self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "reverted", rep.get("outcomes"))
-                self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "идём", "та"])
-                self.still_open(jp)
+        with self.subTest(how="reopen"), files(result()) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальнейшем идём")
+            self.apply(jp, md)
+            self.closed_by_card(jp)
+            transcript.reopen(jp, md, ["r3"], by="human")
+            self.still_open(jp)
+        with self.subTest(how="undo"), files(result()) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальнейшем идём")
+            self.apply(jp, md)
+            self.closed_by_card(jp)
+            self.save(jp, version, "r3", kind="revert")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "reverted", rep.get("outcomes"))
+            self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "идём", "та"])
+            self.still_open(jp)
 
 
 class NewRevisionAfterOpenTests(Base):
@@ -269,50 +257,47 @@ class NewRevisionAfterOpenTests(Base):
 
     def test_open_answer_gets_a_new_revision_and_listening_closes_it(self):
         """Т25: applied_open → rev 2 с новым вопросом; прежний ответ в истории; «Я прослушал» на rev 2 закрывает."""
-        for backend in BACKENDS:
-            with self.subTest(backend=backend), files(backend, result(state="empty_unknown")) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальше пойдём")
-                rep = core.apply_answers_files(jp, md)
-                self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied_open", rep.get("outcomes"))
-                self.assertEqual(rep.get("replaced_cards"), ["r3"])
-                card = self.card(jp)
-                self.assertEqual(card["rev"], 2)
-                self.assertTrue(card["question"].startswith(review_pack.OPEN_AFTER_ANSWER), card["question"])
-                self.assertEqual([row["answer"].get("text") for row in card.get("history") or []], ["дальше пойдём"])
-                self.assertEqual(review_pack.manifest(jp)["version"], version)
-                self.press_rev(jp, version, self.LISTENED)
-                rep = core.apply_answers_files(jp, md)
-                self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied", rep.get("outcomes"))
-                self.assertNotIn("r3", rep.get("pending_new") or [])
-                place = self.place_of(jp, "r3")
-                self.assertEqual(place["status"], "resolved", place)
-                self.assertEqual((place.get("listening") or {}).get("by"), "human", place)
-                self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "пойдём", "та"])
-                self.assertEqual(self.card(jp)["rev"], 2)
+        with files(result(state="empty_unknown")) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальше пойдём")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied_open", rep.get("outcomes"))
+            self.assertEqual(rep.get("replaced_cards"), ["r3"])
+            card = self.card(jp)
+            self.assertEqual(card["rev"], 2)
+            self.assertTrue(card["question"].startswith(review_pack.OPEN_AFTER_ANSWER), card["question"])
+            self.assertEqual([row["answer"].get("text") for row in card.get("history") or []], ["дальше пойдём"])
+            self.assertEqual(review_pack.manifest(jp)["version"], version)
+            self.press_rev(jp, version, self.LISTENED)
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied", rep.get("outcomes"))
+            self.assertNotIn("r3", rep.get("pending_new") or [])
+            place = self.place_of(jp, "r3")
+            self.assertEqual(place["status"], "resolved", place)
+            self.assertEqual((place.get("listening") or {}).get("by"), "human", place)
+            self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "пойдём", "та"])
+            self.assertEqual(self.card(jp)["rev"], 2)
 
     def test_closed_answer_keeps_its_revision(self):
         """Т26: обычный applied новой редакции не создаёт; повтор «Применить» после rev 2 ничего не пишет."""
-        # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        for backend in ("sqlite",):
-            with self.subTest(backend=backend), files(backend, result()) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальнейшем идём")
-                rep = core.apply_answers_files(jp, md)
-                self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied", rep.get("outcomes"))
-                self.assertFalse(rep.get("replaced_cards"))
-                self.assertEqual(self.card(jp)["rev"], 1)
-            with self.subTest(backend=backend, how="repeat"), \
-                    files(backend, result(state="empty_unknown")) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальше пойдём")
-                core.apply_answers_files(jp, md)
-                pack_rev = review_pack.manifest(jp).get("pack_rev")
-                rep = core.apply_answers_files(jp, md)
-                self.assertFalse(rep.get("replaced_cards"))
-                self.assertEqual((self.card(jp)["rev"], review_pack.manifest(jp).get("pack_rev")), (2, pack_rev))
+        with files(result()) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальнейшем идём")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied", rep.get("outcomes"))
+            self.assertFalse(rep.get("replaced_cards"))
+            self.assertEqual(self.card(jp)["rev"], 1)
+        with self.subTest(how="repeat"), \
+                files(result(state="empty_unknown")) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальше пойдём")
+            core_apply.apply_answers(jp, md)
+            pack_rev = review_pack.manifest(jp).get("pack_rev")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertFalse(rep.get("replaced_cards"))
+            self.assertEqual((self.card(jp)["rev"], review_pack.manifest(jp).get("pack_rev")), (2, pack_rev))
 
     def test_repeated_replacement_of_a_plain_card_writes_nothing(self):
         """У обычной карточки вопрос новой редакции берётся из манифеста: повтор замены не дописывает начало
         второй раз и новой редакции не создаёт (иначе rev рос бы при каждом «Применить»)."""
-        with files("sqlite", result()) as (jp, _md, _v):
+        with files(result()) as (jp, _md, _v):
             self.assertEqual(review_pack.open_after_answer_cards(jp, ["r4"]), ["r4"])
             card = self.card(jp, "r4")
             self.assertEqual((card["rev"], card["question"].count(review_pack.OPEN_AFTER_ANSWER)), (2, 1))
@@ -323,35 +308,31 @@ class NewRevisionAfterOpenTests(Base):
         """Сбой между фиксацией ответа и заменой карточки: ответ применён, карточка прежняя, отчёт называет
         сбой; следующее «Применить» карточку заменяет. Р3: и при storage.Conflict (запись сменилась между
         фиксацией и заменой) отчёт применения не теряется."""
-        cases = [(backend, OSError("диск занят")) for backend in BACKENDS] + \
-            [("sqlite", storage.Conflict("запись изменилась"))]
-        for backend, error in cases:
-            with self.subTest(backend=backend, error=type(error).__name__), \
-                    files(backend, result(state="empty_unknown")) as (jp, md, version):
+        for error in (OSError("диск занят"), storage.Conflict("запись изменилась")):
+            with self.subTest(error=type(error).__name__), \
+                    files(result(state="empty_unknown")) as (jp, md, version):
                 self.save(jp, version, "r3", text="дальше пойдём")
                 with mock.patch.object(review_pack, "upsert_cards", side_effect=error):
-                    rep = core.apply_answers_files(jp, md)
+                    rep = core_apply.apply_answers(jp, md)
                 self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied_open", rep.get("outcomes"))
                 self.assertEqual([row["id"] for row in rep.get("cards_not_replaced") or []], ["r3"])
                 self.assertEqual(self.card(jp)["rev"], 1)
                 self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "пойдём", "та"])
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
                 self.assertEqual(rep.get("replaced_cards"), ["r3"])
                 self.assertEqual(self.card(jp)["rev"], 2)
 
     def test_new_text_on_the_new_revision_is_not_a_two_human_edit_conflict(self):
         """Т27: свой текст на rev 2 по словам, изменённым ответом rev 1 той же карточки, применяется:
         прежняя правка — той же карточки, правило двух человеческих правок не срабатывает."""
-        # режимы хранения здесь не различаются: только sqlite (оба режима — в соседних тестах)
-        for backend in ("sqlite",):
-            with self.subTest(backend=backend), files(backend, result(state="empty_unknown")) as (jp, md, version):
-                self.save(jp, version, "r3", text="дальше пойдём")
-                core.apply_answers_files(jp, md)
-                self.save(jp, version, "r3", rev=2, text="дальше пришли")
-                rep = core.apply_answers_files(jp, md)
-                self.assertNotIn(self.outcomes(rep)["r3"]["outcome"], ("apply_conflict", "pending_new"),
-                                 rep.get("outcomes"))
-                self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "пришли", "та"])
+        with files(result(state="empty_unknown")) as (jp, md, version):
+            self.save(jp, version, "r3", text="дальше пойдём")
+            core_apply.apply_answers(jp, md)
+            self.save(jp, version, "r3", rev=2, text="дальше пришли")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertNotIn(self.outcomes(rep)["r3"]["outcome"], ("apply_conflict", "pending_new"),
+                             rep.get("outcomes"))
+            self.assertEqual(self.texts(jp), ["начало", "вот", "дальше", "пришли", "та"])
 
 
 class DoubtsSectionTests(Base):
@@ -361,9 +342,9 @@ class DoubtsSectionTests(Base):
         self.assertEqual(documents.RENDERER_VERSION, 4)     # 4 — Э292-2
 
     def test_sqlite_doubts(self):
-        with files("sqlite", result(state="empty_unknown")) as (jp, md, version):
+        with files(result(state="empty_unknown")) as (jp, md, version):
             self.save(jp, version, "r3", text="дальше пойдём")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             text = md.read_text(encoding="utf-8")
             doubts = text.split("## Сомнения", 1)[1]
             line = next(x for x in doubts.splitlines() if "r3" in x)
@@ -386,7 +367,7 @@ class CardQuestionTests(Base):
 
     def test_question_is_russian(self):
         for state, words in self.STATES:
-            with self.subTest(state=state), files("sqlite", result(state=state)) as (jp, _md, _v):
+            with self.subTest(state=state), files(result(state=state)) as (jp, _md, _v):
                 question = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == "r3")["question"]
                 self.assertIn(words, question)
                 self.assertNotIn(state, question)

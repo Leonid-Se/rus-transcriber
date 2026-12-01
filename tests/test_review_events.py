@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import test_pause_buttons_short_answers as six  # noqa: E402
 from test_place_heard import old_format_events  # noqa: E402
 
-core = six.core
+core_apply = six.core_apply
 recordings = six.recordings
 review_pack = six.review_pack
 files = six.files
@@ -68,7 +68,7 @@ class ReviewEvents(unittest.TestCase):
 
     def test_event_is_a_row_not_a_revision(self):
         """Показ и проигрывание — строки таблицы; номер ревизии разбора не растёт; повтор показа в сессии — нет."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             before = head(jp)
             self.assertEqual(before["table"], [])
             self.assertNotIn("interaction_events", before["payload"])
@@ -87,7 +87,7 @@ class ReviewEvents(unittest.TestCase):
 
     def test_heard_change_writes_one_review_revision(self):
         """Прослушивание места: ревизия разбора с heard и строка события; повторное прослушивание — только строка."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             before = head(jp)
             review_pack.add_interaction_event(jp, "r1", version, "place_heard", SESSION)
             first = head(jp)
@@ -101,7 +101,7 @@ class ReviewEvents(unittest.TestCase):
 
     def test_operation_replay_does_not_duplicate(self):
         """Повтор с тем же ключом операции: ни второй строки, ни второй ревизии разбора."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             store, binding = recordings.open_for_document(jp)
             try:
                 rid = binding["recording_id"]
@@ -128,7 +128,7 @@ class ReviewEvents(unittest.TestCase):
 
     def test_old_format_list_is_read_and_kept(self):
         """Прежний разбор со списком событий: читается вместе с таблицей; список не дописывается и не теряется."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             old = [{"id": "r2", "version": version, "type": "card_visible", "session": "old-session-1",
                     "source": "local", "ts": "2026-11-20T10:00:00"}]
             old_format_events(jp, old)
@@ -142,7 +142,7 @@ class ReviewEvents(unittest.TestCase):
             # не копируются
             review_pack.add_answers(jp, [{"id": "r2", "version": version, "option": 0,
                                           "ts": "2026-11-25T10:00:00"}], "local", trusted_actor="human")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             now = head(jp)
             self.assertEqual(now["payload"]["interaction_events"], old)
             self.assertEqual([e["id"] for e in now["table"]], ["r1"])
@@ -150,11 +150,11 @@ class ReviewEvents(unittest.TestCase):
 
     def test_new_format_apply_does_not_copy_table_into_review(self):
         """Новый формат: после событий и «Применить» в разборе нет списка событий, события — только в таблице."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             review_pack.add_interaction_event(jp, "r1", version, "card_visible", SESSION)
             review_pack.add_answers(jp, [{"id": "r2", "version": version, "option": 0,
                                           "ts": "2026-11-25T10:00:00"}], "local", trusted_actor="human")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             now = head(jp)
             self.assertNotIn("interaction_events", now["payload"])
             self.assertEqual([e["type"] for e in now["table"]], ["card_visible"])
@@ -162,7 +162,7 @@ class ReviewEvents(unittest.TestCase):
     def test_missing_table_gets_backup_then_empty_table(self):
         """База без таблицы: первое событие — проверенный неактивный резерв в db-backups, потом пустая таблица;
         прежний список не переносится, ревизии разбора не удаляются и не переписываются."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             old = [{"id": "r2", "version": version, "type": "card_visible", "session": "old-session-1"}]
             old_format_events(jp, old)
             drop_events_table(jp)
@@ -203,7 +203,7 @@ class ReviewEvents(unittest.TestCase):
     def test_backup_failure_skips_events_and_keeps_heard(self):
         """Резерв не удался: показ не записан, предупреждение есть; прослушивание места записано ревизией разбора;
         резерв в этом процессе больше не пробуется; ревизия на показ не создаётся."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             drop_events_table(jp)
             before = head(jp)
             with mock.patch.object(storage.Store, "backup", side_effect=OSError("no space")) as backup:
@@ -233,7 +233,7 @@ class ReviewEvents(unittest.TestCase):
 
     def test_busy_backup_is_retried(self):
         """Занятая база при резерве — не отказ навсегда: следующее событие пробует снова."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             drop_events_table(jp)
             with mock.patch.object(storage.Store, "backup", side_effect=storage.Busy("database is busy")):
                 with self.assertRaises(storage.Busy):
@@ -244,7 +244,7 @@ class ReviewEvents(unittest.TestCase):
     def test_table_retry_reuses_ready_backup(self):
         """Ф204-3: резерв удался, создание таблицы упало — следующее событие только создаёт таблицу; файл резерва
         удалён — делается новый резерв."""
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             drop_events_table(jp)
             folder = head(jp)["db"].parent / "db-backups"
             real_backup = storage.Store.backup
@@ -261,7 +261,7 @@ class ReviewEvents(unittest.TestCase):
             self.assertTrue(review_pack.add_interaction_event(jp, "r1", version, "card_visible", SESSION)["stored"])
             self.assertEqual(sorted(folder.glob("*.sqlite3")), backups)
             self.assertEqual(len(head(jp)["table"]), 1)
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             drop_events_table(jp)
             folder = head(jp)["db"].parent / "db-backups"
             with mock.patch.object(storage.Store, "create_review_events_table",
@@ -285,7 +285,7 @@ class ReviewEvents(unittest.TestCase):
             (storage.StorageError("conflict copy hash mismatch"), recordings.BACKUP_INVALID_COPY, False),
         )
         for error, reason, disk in cases:
-            with self.subTest(reason=reason), files("sqlite") as (jp, _md, version):
+            with self.subTest(reason=reason), files() as (jp, _md, version):
                 recordings._REVIEW_EVENTS_BACKUP_FAILED.clear()
                 drop_events_table(jp)
                 db = head(jp)["db"]
@@ -303,7 +303,7 @@ class ReviewEvents(unittest.TestCase):
                 self.assertEqual(list((db.parent / "db-backups").glob("*")), [])
 
     def test_storage_refuses_event_without_table(self):
-        with files("sqlite") as (jp, _md, _version):
+        with files() as (jp, _md, _version):
             drop_events_table(jp)
             store, binding = recordings.open_for_document(jp)
             try:
@@ -321,7 +321,7 @@ class ReviewEvents(unittest.TestCase):
     def test_page_answers_do_not_carry_events(self):
         """api/answers в SQLite: события карточек странице не отдаются (таблица без предела 2000)."""
         import review_page
-        with files("sqlite") as (jp, _md, version):
+        with files() as (jp, _md, version):
             review_pack.add_interaction_event(jp, "r1", version, "card_visible", SESSION)
             payload = review_page.answers_payload(jp)
             self.assertNotIn("interaction_events", payload)

@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import test_pause_buttons_short_answers as six  # noqa: E402
 from test_pause_buttons_short_answers import SILENCE, files, questions, result  # noqa: E402
 
-core = six.core
+core_apply = six.core_apply
 recordings = six.recordings
 review_pack = six.review_pack
 transcript = six.transcript
@@ -116,7 +116,7 @@ class Apply(six.Case):
         return rep
 
     def outcome(self, jp, md):
-        rep = core.apply_answers_files(jp, md)
+        rep = core_apply.apply_answers(jp, md)
         return self.outcomes(rep)["r1"]["outcome"], rep
 
     @staticmethod
@@ -125,7 +125,7 @@ class Apply(six.Case):
 
     def test_listen_button_needs_the_place_played(self):
         """Кнопка без прослушивания — not_heard, место открыто; после place_heard — применена."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.listen(jp, version, played=False)
             outcome, rep = self.outcome(jp, md)
             self.assertEqual(outcome, "not_heard", rep.get("outcomes"))
@@ -144,7 +144,7 @@ class Apply(six.Case):
         """heard в базе: перечитывается, остаётся после замены карточки и пересборки пакета; кнопка — сразу."""
         data = result()
         data["audio_sha256"] = SHA
-        with files("sqlite", data) as (jp, md, version):
+        with files(data) as (jp, md, version):
             self.assertEqual(review_pack.manifest(jp)["audio_sha256"], SHA)
             review_pack.add_interaction_event(jp, "r1", version, "place_heard", SESSION)
             self.assertEqual(recordings.read_review_pack_state(jp)["heard"], {SHA: [[1.0, 2.0]]})
@@ -165,11 +165,11 @@ class Apply(six.Case):
 
     def test_cloud_mark_is_trusted_and_old_cloud_answer_is_not(self):
         """Облако: played — место прослушано (доверяем); ответ без отметки (страница до обновления) — not_heard."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.listen(jp, version, source="cloud")
             outcome, rep = self.outcome(jp, md)
             self.assertEqual(outcome, "not_heard", rep.get("outcomes"))
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.listen(jp, version, source="cloud", played=True)
             self.assertEqual(recordings.read_review_pack_state(jp)["heard"], {"": [[1.0, 2.0]]})
             outcome, rep = self.outcome(jp, md)
@@ -178,7 +178,7 @@ class Apply(six.Case):
     def test_cloud_bundle_has_heard_ids_and_no_audio_fingerprint(self):
         data = result()
         data["audio_sha256"] = SHA
-        with files("sqlite", data) as (jp, _md, version):
+        with files(data) as (jp, _md, version):
             review_pack.add_interaction_event(jp, "r1", version, "place_heard", SESSION)
             bundle = review_pack.cloud_bundle(jp)
             cloud = json.loads((Path(bundle["base"]) / bundle["files"]["manifest.json"]).read_text(encoding="utf-8"))
@@ -188,7 +188,7 @@ class Apply(six.Case):
     def test_old_pack_audio_ended_still_counts(self):
         """10.6: пакет до обновления, место доиграно до конца раньше — кнопка применяется без нового прослушивания."""
         # пакет собран до раздела 10: heard в состоянии нет
-        with mock.patch.object(review_pack, "_heard_carried", return_value=None),                 files("sqlite") as (jp, md, version):
+        with mock.patch.object(review_pack, "_heard_carried", return_value=None),                 files() as (jp, md, version):
             state = recordings.read_review_pack_state(jp)
             self.assertNotIn("heard", state)
             state["manifest"].pop("audio_sha256", None)

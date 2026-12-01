@@ -15,7 +15,7 @@ from test_pause_buttons_short_answers import AS_IS, SILENCE, files
 import test_own_answer_closes_disagreement as own  # noqa: E402
 import test_contradiction_card as cc  # noqa: E402
 
-core = six.core
+core_apply = six.core_apply
 review_pack = six.review_pack
 transcript = six.transcript
 recordings = six.recordings
@@ -68,10 +68,10 @@ class ConflictOfLaptopAndCloud(Base):
         self.press(jp, version, AS_IS["label"], "r4")
         self.cloud(jp, version, "r4", option=self.option(jp, "r4", REPLACE))
         self.assertTrue(self.conflicts(jp, "r4"))
-        return core.apply_answers_files(jp, md)
+        return core_apply.apply_answers(jp, md)
 
     def test_later_answer_is_applied_and_counted(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             rep = self.conflicted(jp, md, version)
             row = self.outcomes(rep)["r4"]
             self.assertEqual(row["outcome"], "applied_check", rep.get("outcomes"))
@@ -87,10 +87,10 @@ class ConflictOfLaptopAndCloud(Base):
 
     def test_repeated_apply_keeps_the_check_card_and_undo(self):
         """Ф-К-1: повтор «Применить» — applied_check, не applied_open: редакция и снимок на месте, событий нет."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.conflicted(jp, md, version)
             before = self.state(jp)
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
             self.assertEqual(self.card(jp, "r4")["rev"], 1)
             after = self.state(jp)
@@ -99,17 +99,17 @@ class ConflictOfLaptopAndCloud(Base):
             self.assertFalse(rep.get("replaced_cards"))
 
     def test_undo_returns_words_and_open_place(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.conflicted(jp, md, version)
             self.save(jp, version, "r4", kind="revert")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "reverted", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "та")
             self.assertEqual(self.place_of(jp, "r4")["status"], "open")
 
     def test_confirmation_closes_the_place_and_keeps_the_snapshot(self):
         """Ф-К-2: «Ответ верен — оставить» (тот же ответ с ноутбука) — место закрыто человеком, отмена прежняя."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.conflicted(jp, md, version)
             snapshot = self.state(jp)["undo_snapshots"]["r4"]
             self.press(jp, version, REPLACE, "r4")
@@ -129,20 +129,20 @@ class ConflictOfLaptopAndCloud(Base):
             self.assertNotEqual(kept["review_patches"], snapshot["review_patches"])
             self.assertEqual(self.states(jp)["r4"]["state"], "applied")
             self.save(jp, version, "r4", kind="revert")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             self.assertEqual(self.word(jp, "w5")["w"], "та")
 
     def test_agent_or_cloud_repeat_is_not_a_confirmation(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.conflicted(jp, md, version)
             self.cloud(jp, version, "r4", option=self.option(jp, "r4", REPLACE))
             self.assertEqual(self.states(jp)["r4"]["state"], "applied_check")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r4")["status"], "human")
 
     def test_new_laptop_answer_clears_the_conflict(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.conflicted(jp, md, version)
             self.press(jp, version, AS_IS["label"], "r4")
             self.assertFalse(self.conflicts(jp, "r4"))
@@ -150,7 +150,7 @@ class ConflictOfLaptopAndCloud(Base):
 
     def test_answers_that_do_not_clear_the_conflict(self):
         """Ф-К-3: ответ старше сохранённого и ответ без подтверждённого автора конфликт не снимают."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.conflicted(jp, md, version)
             review_pack.add_answers(jp, [{"id": "r4", "version": version, "ts": "2026-11-01T00:00:00",
                                           "option": 0}], "local", trusted_actor="human")
@@ -160,7 +160,7 @@ class ConflictOfLaptopAndCloud(Base):
 
     def test_keep_after_revert_returns_the_check(self):
         """«Не отменять» после «Подготовить отмену» возвращает состояние «проверьте»."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.conflicted(jp, md, version)
             self.save(jp, version, "r4", kind="revert")
             self.save(jp, version, "r4", kind="keep")
@@ -168,24 +168,24 @@ class ConflictOfLaptopAndCloud(Base):
 
     def test_laptop_over_cloud_not_yet_applied_keeps_the_conflict(self):
         """Ф-К-4, узкий вариант: страница могла не показать ответ облака — расхождение записывается."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.cloud(jp, version, "r4", option=self.option(jp, "r4", REPLACE))
             self.press(jp, version, AS_IS["label"], "r4")
             self.assertEqual(len(self.conflicts(jp, "r4")), 1)
 
     def test_listen_button_as_later_answer_is_left_for_human(self):
         """Ф-К-8: кнопка прослушивания при расхождении не применяется — left_for_human, не чужой отказ."""
-        with files("sqlite", own.result()) as (jp, md, version):
+        with files(own.result()) as (jp, md, version):
             self.press(jp, version, QUIET, "r3")
             self.cloud(jp, version, "r3", option=self.option(jp, "r3", WORDS))
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "left_for_human", rep.get("outcomes"))
 
     def test_own_text_as_later_answer_is_applied_check(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.press(jp, version, AS_IS["label"], "r4")
             self.cloud(jp, version, "r4", text="тот")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "тот")
 
@@ -194,35 +194,35 @@ class ListenFingerprintOfAsrCards(Base):
     """К-5: кнопка прослушивания «модели расходятся» сверяется со словами своего интервала, а не с ревизией."""
 
     def test_other_place_edit_does_not_refuse_the_button(self):
-        with files("sqlite", own.result()) as (jp, md, version):
+        with files(own.result()) as (jp, md, version):
             self.assertTrue(self.card(jp, "r3").get("listen_fp"))
             self.press(jp, version, REPLACE, "r4")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             self.press(jp, version, WORDS, "r3")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r3")["status"], "resolved")
 
     def test_changed_interval_words_refuse_the_button(self):
-        with files("sqlite", own.result()) as (jp, md, version):
+        with files(own.result()) as (jp, md, version):
             self.press(jp, version, WORDS, "r3")
             data = transcript.load(jp)
             next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w6")["w"] = "пойдём"
-            transcript.save(data, jp, md)
-            rep = core.apply_answers_files(jp, md)
+            transcript.save(data, jp)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r3"]
             self.assertNotEqual(row["outcome"], "applied", rep.get("outcomes"))
             self.assertNotEqual(self.place_of(jp, "r3")["status"], "resolved")
 
     def test_old_pack_without_fingerprint_keeps_the_revision_check(self):
-        with files("sqlite", own.result()) as (jp, md, version):
+        with files(own.result()) as (jp, md, version):
             state = self.state(jp)
             next(i for i in state["manifest"]["items"] if i["id"] == "r3").pop("listen_fp")
             review_pack._write_answers(jp, state)
             self.press(jp, version, REPLACE, "r4")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             self.press(jp, version, WORDS, "r3")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "source_conflict", rep.get("outcomes"))
 
     def test_card_fingerprint_ignores_only_a_missing_old_key(self):
@@ -236,7 +236,7 @@ class ListenFingerprintOfAsrCards(Base):
 
     def test_repeating_the_question_over_an_old_card_writes_nothing(self):
         """Со стороны 17а: старая карточка без listen_fp и тот же вопрос — не новая редакция."""
-        with files("sqlite", own.result()) as (jp, md, _version):
+        with files(own.result()) as (jp, md, _version):
             state = self.state(jp)
             next(i for i in state["manifest"]["items"] if i["id"] == "r3").pop("listen_fp")
             review_pack._write_answers(jp, state)
@@ -247,7 +247,7 @@ class ListenFingerprintOfAsrCards(Base):
 
     def test_failed_pass_card_has_its_state(self):
         """К-6: состояние прохода на карточке; в отпечаток вопроса не входит."""
-        with files("sqlite", own.result(state="error")) as (jp, _md, _version):
+        with files(own.result(state="error")) as (jp, _md, _version):
             item = self.card(jp, "r3")
             self.assertEqual(item.get("asr_state"), "error")
             self.assertEqual(review_pack._card_fp(item), review_pack._card_fp(dict(item, asr_state="x")))
@@ -264,9 +264,9 @@ class AgentLeavesToHuman(Base):
         return qs
 
     def test_open_place(self):
-        with files("sqlite", qs=self.questions()) as (jp, md, version):
+        with files(qs=self.questions()) as (jp, md, version):
             self.press(jp, version, self.LABEL, "r2")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "left_for_human", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r2")["status"], "human")
 
@@ -275,21 +275,21 @@ class AgentLeavesToHuman(Base):
         """Место r2 решено без правки слов (слова карточки те же)."""
         data = transcript.load(jp)
         next(i for i in data["review"] if i["id"] == "r2")["status"] = "resolved"
-        transcript.save(data, jp, md)
+        transcript.save(data, jp)
 
     def test_decided_place(self):
-        with files("sqlite", qs=self.questions()) as (jp, md, version):
+        with files(qs=self.questions()) as (jp, md, version):
             self.decide(jp, md)
             self.press(jp, version, self.LABEL, "r2")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "already_decided", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r2")["status"], "resolved")
 
     def test_speaker_card_returns_a_decided_place(self):
-        with files("sqlite", qs=self.questions("speaker")) as (jp, md, version):
+        with files(qs=self.questions("speaker")) as (jp, md, version):
             self.decide(jp, md)
             self.press(jp, version, self.LABEL, "r2")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "left_for_human", rep.get("outcomes"))
             self.assertEqual(self.place_of(jp, "r2")["status"], "human")
 
@@ -305,10 +305,10 @@ class SpeakerCardTypedAnswers(Base):
             ("Анна: вот", "Анна", False),
         ]
         for text, expected_speaker, needs_human in cases:
-            with self.subTest(text=text), files("sqlite", data, questions) as (jp, md, version):
+            with self.subTest(text=text), files(data, questions) as (jp, md, version):
                 self.assertEqual(self.card(jp, "r2")["answer_mode"], "speaker")
                 self.save(jp, version, "r2", text=text)
-                core.apply_answers_files(jp, md)
+                core_apply.apply_answers(jp, md)
                 words = [(s["speaker"], w["w"]) for s in transcript.load(jp)["segments"] for w in s["words"]]
                 self.assertEqual(words, [("Анна", "начало"), (expected_speaker, "вот"),
                                          ("Борис", "дальше"), ("Борис", "та")])
@@ -322,23 +322,23 @@ class ListenMismatch(Base):
     """К-3/К-4: кнопка прослушивания против слов интервала — свой исход и уточнение под карточкой."""
 
     def test_pause_with_words(self):
-        with files("sqlite", six.result(inside=True)) as (jp, md, version):
+        with files(six.result(inside=True)) as (jp, md, version):
             self.press(jp, version, SILENCE, "r1")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r1"]
             self.assertEqual(row["outcome"], "listen_mismatch", rep.get("outcomes"))
             self.assertIn("ага", row.get("detail", ""))
             self.assertEqual(self.states(jp)["r1"].get("detail"), row.get("detail"))
 
     def test_asr_place_with_words(self):
-        with files("sqlite", own.result()) as (jp, md, version):
+        with files(own.result()) as (jp, md, version):
             self.press(jp, version, QUIET, "r3")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "listen_mismatch", rep.get("outcomes"))
 
     def test_words_button_in_empty_pause_at_review_level(self):
         """Через карточку недостижимо (у пустой паузы нет кнопки «слова верны») — уровнем apply_review."""
-        with files("sqlite") as (jp, md, _version):
+        with files() as (jp, md, _version):
             _data, report = transcript.apply_review(jp, md, [{"id": "r1", "listened": "words"}], by="human")
             self.assertEqual(report.get("listen_mismatch"), ["r1"])
 
@@ -347,9 +347,9 @@ class OutcomeDetailsOnCard(Base):
     """К-22: уточнение программы — то же, что в отчёте «Применить», видно под карточкой (только база)."""
 
     def test_detail_is_kept_until_a_new_answer(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.save(jp, version, "r2", text="да")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             row = self.outcomes(rep)["r2"]
             self.assertEqual(row["outcome"], "hint", rep.get("outcomes"))
             self.assertTrue(row.get("detail"))
@@ -360,9 +360,9 @@ class OutcomeDetailsOnCard(Base):
 
     def test_cloud_manifest_has_no_details(self):
         """Ф-К-6: в облачный manifest уточнения не уходят — в них слова стенограммы и текст ответа."""
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             self.save(jp, version, "r2", text="да")
-            core.apply_answers_files(jp, md)
+            core_apply.apply_answers(jp, md)
             self.assertTrue(self.states(jp)["r2"].get("detail"))
             bundle = review_pack.cloud_bundle(jp)
             cloud = json.loads((six.Path(bundle["base"]) / "cloud" / "manifest.json").read_text(encoding="utf-8"))
@@ -374,14 +374,14 @@ class ReplaceAfterFailedReplacement(Base):
     """К-15: сбой замены карточки после applied_open; ответ на старую редакцию — в истории, не за применённый."""
 
     def test_answer_on_old_revision_goes_to_history_as_not_applied(self):
-        with files("sqlite", own.result(state="empty_unknown")) as (jp, md, version):
+        with files(own.result(state="empty_unknown")) as (jp, md, version):
             self.save(jp, version, "r3", text="дальше пойдём")
             with mock.patch.object(review_pack, "upsert_cards", side_effect=OSError("диск занят")):
-                rep = core.apply_answers_files(jp, md)
+                rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied_open", rep.get("outcomes"))
             self.assertTrue(rep.get("cards_not_replaced"), rep)
             self.press(jp, version, WORDS, "r3")
-            rep = core.apply_answers_files(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             item = self.card(jp, "r3")
             self.assertEqual(item["rev"], 2, rep)
             rows = [h for h in item["history"] if h["rev"] == 1]
@@ -390,7 +390,7 @@ class ReplaceAfterFailedReplacement(Base):
 
     def test_recheck_under_lock(self):
         """Ф-К-10: кандидат перепроверяется под замком — без ждущего ответа замены нет."""
-        with files("sqlite", own.result(state="empty_unknown")) as (jp, _md, _version):
+        with files(own.result(state="empty_unknown")) as (jp, _md, _version):
             self.assertEqual(review_pack.open_after_answer_cards(jp, ["r3"], due=["r3"]), [])
             self.assertEqual(self.card(jp, "r3")["rev"], 1)
 
@@ -399,15 +399,15 @@ class ContradictionReplacementReason(cc.Base):
     """К-20: замена карточки противоречия после смены слов — причина в истории «слова изменились после показа»."""
 
     def test_reason(self):
-        with files("sqlite") as (jp, md, version):
+        with files() as (jp, md, version):
             cc.ChoiceTests.contradicted(self, jp, md, version)
             item = self.card(jp, "r4")
             option = next(n for n, o in enumerate(item["options"]) if o["label"].startswith(cc.ACCEPT))
             self.save(jp, version, "r4", rev=item["rev"], option=option)
             data = transcript.load(jp)
             next(w for s in data["segments"] for w in s["words"] if w["word_id"] == "w5")["w"] = "тота"
-            transcript.save(data, jp, md)
-            core.apply_answers_files(jp, md)
+            transcript.save(data, jp)
+            core_apply.apply_answers(jp, md)
             self.assertEqual(self.card(jp, "r4")["history"][-1]["why"], "слова изменились после показа")
 
 

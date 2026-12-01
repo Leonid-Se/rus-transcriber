@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import db_record as DB
 import review_pack
 import transcript
-import core
+import core_apply
 
 
 class ListeningTests(unittest.TestCase):
@@ -48,7 +48,7 @@ class ListeningTests(unittest.TestCase):
             data, _ = transcript.apply_review(self.jp, self.md, [{"id": "r1", "listened": "silence"}], by="human")
         data["segments"] = [{"speaker": "S", "start": 0.1, "end": 0.2, "text": "да",
                              "words": [{"w": "да", "s": 0.1, "e": 0.2}]}]
-        transcript.save(data, self.jp, self.md)
+        transcript.save(data, self.jp)
         item = transcript.load(self.jp)["review"][0]
         self.assertEqual(item["status"], "open")
         self.assertNotIn("listening", item)
@@ -85,14 +85,14 @@ class ListeningTests(unittest.TestCase):
         stored = review_pack.answers_state(self.jp)
         self.assertEqual(stored["answers"]["r1"]["diagnostic_id"], "missed-0001")
         # К-5: сохранение без смены слов интервала кнопку не отклоняет, смена слов интервала — отклоняет
-        transcript.save(transcript.load(self.jp), self.jp, self.md)
+        transcript.save(transcript.load(self.jp), self.jp)
         decisions, report = review_pack.decisions(self.jp)
         self.assertEqual([d["id"] for d in decisions], ["r1"])
         self.assertNotIn("source_conflict", report)
         data = transcript.load(self.jp)
         data["segments"] = [{"speaker": "S", "start": 0.1, "end": 0.2, "text": "да",
                              "words": [{"w": "да", "s": 0.1, "e": 0.2}]}]
-        transcript.save(data, self.jp, self.md)
+        transcript.save(data, self.jp)
         decisions, report = review_pack.decisions(self.jp)
         self.assertEqual(decisions, [])
         self.assertIn("source_conflict", report)
@@ -113,7 +113,7 @@ class ListeningTests(unittest.TestCase):
         man = self._answer_option(1)
         self.assertNotIn("word_ids", man["items"][0])
         with patch.object(transcript, "_refresh_conspects", return_value=None):
-            report = core.apply_answers_files(self.jp, self.md)
+            report = core_apply.apply_answers(self.jp, self.md)
             self.assertNotIn("revision_conflicts", report)
             self.assertEqual(transcript.load(self.jp)["review"][0]["listening"]["result"], "silence")
             self._check_applied_then_reverted()
@@ -154,7 +154,7 @@ class ListeningTests(unittest.TestCase):
     def _assert_refused_untouched(self, outcome="apply_conflict"):
         before = (transcript.load(self.jp)["segments"], review_pack.answers_state(self.jp).get("applied_answers"))
         with patch.object(transcript, "_refresh_conspects", return_value=None):
-            report = core.apply_answers_files(self.jp, self.md)
+            report = core_apply.apply_answers(self.jp, self.md)
         self.assertEqual([r["id"] for r in report["revision_conflicts"]], ["r1"])
         self.assertEqual(report["revision_conflicts"][0]["why"],
                          "слова этого места изменились после того, как собрали карточку")
@@ -172,7 +172,7 @@ class ListeningTests(unittest.TestCase):
         man = self._answer_option(0)
         self.assertEqual(man["items"][0]["options"][0]["decision"], {"listened": "words"})
         with patch.object(transcript, "_refresh_conspects", return_value=None):
-            core.apply_answers_files(self.jp, self.md)
+            core_apply.apply_answers(self.jp, self.md)
             self.assertEqual(transcript.load(self.jp)["review"][0]["listening"]["result"], "words")
             self._check_applied_then_reverted()
 
@@ -183,7 +183,7 @@ class ListeningTests(unittest.TestCase):
         self.assertEqual(stored["application_events"][-1]["action"], "applied")
         review_pack.add_answers(self.jp, [{"id": "r1", "version": man["version"], "kind": "revert"}],
                                 "local", trusted_actor="human")
-        core.apply_answers_files(self.jp, self.md)
+        core_apply.apply_answers(self.jp, self.md)
         item = transcript.load(self.jp)["review"][0]
         self.assertEqual(item["status"], "open")
         self.assertNotIn("listening", item)

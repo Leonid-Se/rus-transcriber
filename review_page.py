@@ -581,8 +581,9 @@ def main():
                     if not a.markdown:
                         return self._send(400, {"error": "путь к Markdown не указан; запустите страницу через review-page"})
                     import core
+                    import core_apply
                     with lock:
-                        rep = core.apply_answers_files(a.json_path, a.markdown)
+                        rep = core_apply.apply_answers(a.json_path, a.markdown)
                         # Н-9, PR В: слова места изменились — по месту сразу новая редакция карточки
                         rep = core.refresh_unapplicable_cards(a.json_path, rep)
                     return self._send(200, rep)

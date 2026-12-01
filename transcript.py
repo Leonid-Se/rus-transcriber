@@ -352,6 +352,22 @@ def overlap_skipped_note(info):
             f"Прослушайте{where}.")
 
 
+def _merged_speaker_clusters_note(matches):
+    """Пояснение к сохранённым автоматическим сопоставлениям при распознавании."""
+    if not isinstance(matches, dict):
+        return None
+    labels_by_name = {}
+    for label, match in matches.items():
+        name = match.get("name") if isinstance(match, dict) else None
+        if isinstance(name, str) and name and isinstance(label, str) and label:
+            labels_by_name.setdefault(name, []).append(label)
+    shared = [f"«{name}» ({', '.join(labels)})"
+              for name, labels in labels_by_name.items() if len(labels) > 1]
+    if shared:
+        return ("При распознавании несколько групп реплик получили одно имя. "
+                + " и ".join(shared) + ". Это исходные подписи программы.")
+
+
 def render_md(data, text_only=False):
     """Стенограмма в markdown. Слова нерешённых мест — в ⟦…⟧. text_only — только шапка и реплики."""
     lines = [f"# Расшифровка: {Path(data['file']).name}", "",
@@ -383,6 +399,9 @@ def render_md(data, text_only=False):
                      "подтверждает человек (rename_speakers)._\n")
     if q0.get("group_doubt"):
         lines.append(f"_Внимание: {q0['group_doubt']['note']}._\n")
+    merged_note = _merged_speaker_clusters_note(q0.get("match"))
+    if merged_note:
+        lines.append(f"_{merged_note}_\n")
     if q0.get("names_outside_vocab"):
         lines.append(f"_Нет в словаре группы: {', '.join(q0['names_outside_vocab'])} — их голоса в профиль не "
                      "идут, пока их не добавят в participants словаря._\n")

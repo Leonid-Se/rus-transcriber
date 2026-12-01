@@ -69,6 +69,45 @@ class InstallationStoreTests(unittest.TestCase):
                          ("sqlite", "GPU", True))
         self.assertEqual(list(self.data.glob("state.sqlite3.incomplete-*")), [])
 
+    def test_mcp_refuses_to_replace_a_missing_database_already_marked_created(self):
+        import server
+
+        self.write_config({"recording_backend": "sqlite"})
+        before = self.config.read_bytes()
+        reply = json.loads(server.initialize_recording_store("Синтетический"))
+        self.assertFalse(reply["initialized"])
+        self.assertIn("Восстановите базу из резерва", reply["error"])
+        self.assertFalse(self.db.exists())
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_mcp_creates_identity_and_marker_but_refuses_second_creation(self):
+        import server
+
+        reply = json.loads(server.initialize_recording_store("Синтетический"))
+        self.assertTrue(reply["initialized"], reply)
+        self.assertEqual(reply["identity"]["display_name"], "Синтетический")
+        self.assertEqual(reply["recording_backend"], "sqlite")
+        self.assertEqual(json.loads(self.config.read_text("utf-8"))["recording_backend"], "sqlite")
+        before = (_digest(self.db), _digest(self.config))
+        retry = json.loads(server.initialize_recording_store("Другое имя"))
+        self.assertFalse(retry["initialized"])
+        self.assertEqual((_digest(self.db), _digest(self.config)), before)
+
+    def test_db_init_finishes_mcp_creation_after_saving_marker_fails(self):
+        import server
+
+        self.write_config({"asr_device": "GPU"})
+        config_before = self.config.read_bytes()
+        with mock.patch.object(settings, "update", side_effect=OSError("синтетический сбой")):
+            reply = json.loads(server.initialize_recording_store("Синтетический"))
+        self.assertFalse(reply["initialized"])
+        self.assertIn("db-init", reply["error"])
+        self.assertEqual(self.config.read_bytes(), config_before)
+        before = _digest(self.db)
+        self.assertEqual(recordings.prepare_installation_store()["case"], "selected")
+        self.assertEqual(_digest(self.db), before)
+        self.assertEqual(json.loads(self.config.read_text("utf-8"))["recording_backend"], "sqlite")
+
     def test_existing_selected_store_is_only_read(self):
         self.make_store()
         self.write_config({"recording_backend": "sqlite"}, bom=True)      # BOM читается (utf-8-sig)

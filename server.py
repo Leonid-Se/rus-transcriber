@@ -941,17 +941,17 @@ def get_settings() -> str:
 
 @mcp.tool()
 def initialize_recording_store(display_name: str = "") -> str:
-    """Явно создать новую пустую SQLite-базу и локального пользователя. Для подготовки базы при установке
-    и сохранения признака её создания используйте rt.py db-init. Старые файлы не переносятся."""
+    """Создать новую SQLite-базу и локального пользователя. Использует защиту rt.py db-init:
+    если ранее созданная база потеряна, нужно восстановить её из резерва. Старые файлы не переносятся."""
     import recordings
     try:
-        store = recordings.initialize_store(display_name=display_name)
-        try:
-            identity = store.current_identity()
-        finally:
-            store.close()
-        return json.dumps({"initialized": True, "database": str(paths.STATE_DB),
-                           "identity": identity, "recording_backend": "sqlite"},
+        if not isinstance(display_name, str):
+            raise ValueError("display name must be text")
+        report = recordings.prepare_installation_store(new_display_name=display_name)
+        if not report["ok"]:
+            return json.dumps({"initialized": False, "error": report["message"]}, ensure_ascii=False)
+        return json.dumps({"initialized": True, "database": report["database"],
+                           "identity": report["identity"], "recording_backend": "sqlite"},
                           ensure_ascii=False, indent=2)
     except (OSError, ValueError, storage.StorageError) as ex:
         return json.dumps({"initialized": False, "error": core.say_error(ex)}, ensure_ascii=False)

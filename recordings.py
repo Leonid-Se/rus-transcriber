@@ -1070,8 +1070,10 @@ def _config_readable():
         return False
 
 
-def prepare_installation_store(check_only=False):
+def prepare_installation_store(check_only=False, *, new_display_name=None):
     """Базы нет — создать её штатно и выбрать `sqlite`; база есть — не трогать, только выбрать `sqlite`.
+
+    new_display_name — явное создание из MCP: имя нового пользователя, существующая база не принимается.
 
     Выбран `sqlite`, а базы нет — отказ (`ok=False`): это потеря базы, пустая скрыла бы её.
 
@@ -1101,6 +1103,8 @@ def prepare_installation_store(check_only=False):
     selected = settings.load_overrides().get("recording_backend") == "sqlite"
     created = False
     if db.exists():
+        if new_display_name is not None:
+            return failed("база уже существует", FileExistsError(db))
         try:
             store = open_store(db, readonly=True)
             try:
@@ -1121,7 +1125,12 @@ def prepare_installation_store(check_only=False):
         if check_only:
             return done("created", True, f"Будет создана база записей: {db}. Примечание: {LEGACY_FILES_HINT}.")
         try:
-            initialize_store(db, display_name="").close()
+            store = initialize_store(db, display_name="" if new_display_name is None else new_display_name)
+            try:
+                if new_display_name is not None:
+                    result["identity"] = store.current_identity()
+            finally:
+                store.close()
         except (OSError, ValueError, sqlite3.Error, storage.StorageError) as ex:
             return failed(f"не удалось создать {db}", ex)
         result["changed"].append("state.sqlite3")
@@ -1129,7 +1138,7 @@ def prepare_installation_store(check_only=False):
     try:
         if not SQLITE_RUNTIME_READY:
             raise RuntimeError("SQLite backend is unavailable until all recording writers are routed")
-        # Исторический ключ пишет только db-init, чтобы отличать потерю базы от новой установки.
+        # Исторический ключ означает, что база уже создавалась, и записывается только здесь.
         settings.update(explicit=("recording_backend",), recording_backend="sqlite")
     except (OSError, ValueError, RuntimeError, sqlite3.Error, storage.StorageError) as ex:
         return failed(f"база {db} есть, но выбрать её не удалось; запустите `rt.py db-init` снова", ex)

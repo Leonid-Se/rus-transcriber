@@ -1079,6 +1079,9 @@ def missed_speech(words, turns, min_gap=MISSED_MIN):
     return missed_speech_diagnostics(words, turns, min_gap)[0]
 
 
+MERGED_VOICE_REVIEW_SEC = 15.0  # длинные интервалы разбираются по частям
+
+
 def review_items(segments, min_gap_words=1, missed=None, name_of=None):
     """Сводит помеченные слова в места для разбора. Слова без флагов между двумя помеченными
     (не больше min_gap_words) входят в то же место."""
@@ -1091,9 +1094,12 @@ def review_items(segments, min_gap_words=1, missed=None, name_of=None):
                 k += 1
                 continue
             j = k
+            merged_cluster = ws[k].get("merged_voice_cluster")
             while True:
                 nxt = next((m for m in range(j + 1, min(len(ws), j + 2 + min_gap_words)) if ws[m].get("flags")), None)
-                if nxt is None:
+                if nxt is None or any(w.get("merged_voice_cluster") != merged_cluster for w in ws[j + 1:nxt + 1]):
+                    break
+                if merged_cluster is not None and ws[nxt]["e"] - ws[k]["s"] > MERGED_VOICE_REVIEW_SEC:
                     break
                 j = nxt
             span = ws[k:j + 1]
@@ -1111,6 +1117,8 @@ def review_items(segments, min_gap_words=1, missed=None, name_of=None):
                           "reasons": reasons,
                           "voices": dict(sorted(((n, round(v, 2)) for n, v in sims.items()), key=lambda x: -x[1])),
                           "conf_min": round(min(w.get("c", 1.0) for w in span), 2)})
+            if merged_cluster is not None:
+                items[-1]["note"] = "Этот отрезок включает реплики из группы, объединённой с другой под одним именем."
             k = j + 1
         for g in seg.get("gender_flag", []):
             items.append({"id": f"r{len(items) + 1}", "seg": si, "w1": 0, "w2": len(ws), "t": seg["start"],

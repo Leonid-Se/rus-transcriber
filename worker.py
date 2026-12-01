@@ -26,6 +26,7 @@ import time
 import traceback
 import ast
 import uuid
+from bisect import bisect_right
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
@@ -1031,7 +1032,32 @@ def _overlap_status(quality, limit=10):
     return transcript.overlap_skipped_summary(quality.get("overlap_unmeasured_skipped"), limit)
 
 
-def _review_places(words, segments, turns, full_ann, cfg, label_name, evidence, quality, speech_sec=None):
+def _mark_merged_voice_words(segments, spans_by_name):
+    """Пометить слова внутри исходных интервалов групп, поглощённых при сопоставлении голосов."""
+    if not spans_by_name:
+        return
+    intervals = {}
+    for name, spans in spans_by_name.items():
+        starts, covering = [], []
+        for index, (start, end) in enumerate(spans):
+            starts.append(start)
+            covering.append(covering[-1] if covering and covering[-1][0] >= end else (end, index))
+        intervals[name] = starts, covering
+    for seg in segments:
+        if seg["speaker"] not in intervals:
+            continue
+        starts, covering = intervals[seg["speaker"]]
+        for word in seg["words"]:
+            i = bisect_right(starts, word["s"]) - 1
+            if i >= 0 and word["s"] < word["e"] <= covering[i][0]:
+                flags = word["_flags_src"].setdefault("flags", [])
+                if "voice" not in flags:
+                    flags.append("voice")
+                word["merged_voice_cluster"] = covering[i][1]
+
+
+def _review_places(words, segments, turns, full_ann, cfg, label_name, evidence, quality, speech_sec=None,
+                   merged_voice_spans=None):
     """Метки сомнения и места для разбора -> (места, порог сомнения голоса, наложения голосов).
     speech_sec — секунды речи записи (сумма отрезков разметки pyannote без пауз): знаменатель доли речи под
     наложениями; без него доля не считается и правило «отрыв не измерен — overlap» действует всегда."""
@@ -1054,6 +1080,7 @@ def _review_places(words, segments, turns, full_ann, cfg, label_name, evidence, 
             W._log(f"наложения pyannote — {share:.0%} речи (эхо, гул или разговор вперебивку): "
                    f"{skipped} слов без измеренного отрыва голосов в {len(hit)} отрезках не помечены как "
                    "наложение")
+    _mark_merged_voice_words(segments, merged_voice_spans)
     for seg in segments:
         for wd in seg["words"]:
             src_w = wd.pop("_flags_src")
@@ -1085,6 +1112,7 @@ def _review_places(words, segments, turns, full_ann, cfg, label_name, evidence, 
     for seg in segments:
         for wd in seg["words"]:
             wd.pop("sims", None)
+            wd.pop("merged_voice_cluster", None)
     return items, thr, overlaps
 
 
@@ -1430,7 +1458,8 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
                                       taken={t["label"] for t in turns} | set(order.values()))
     _check_gender(segments, genders_by_name, refs, label_of, quality)
     items, thr, overlaps = _review_places(words, segments, turns, full_ann, cfg, label_name,
-                                          fused["evidence"], quality, speech_sec=sum(speech.values()))
+                                          fused["evidence"], quality, speech_sec=sum(speech.values()),
+                                          merged_voice_spans=voice_ctx.get("merged_voice_spans"))
     _interaction_layer(audio, raw, full_ann, overlaps, cfg, quality, timing)
     _emotions(audio, segments, cfg, a, quality, timing)
 
@@ -1823,6 +1852,15 @@ def main():
                 pvecs = voices.voice_vectors(prof, exclude_audio=src)
                 mapping = voices.match(cents, pvecs, allowed or None)
                 new_refs, new_label_of = voices.references(cents, work, mapping)
+                merged_voice_spans = {}
+                if pipeline == "words":
+                    absorbed = {label: name for label, (name, _) in mapping.items()
+                                if new_label_of.get(name) != label}
+                    # Исходные интервалы сохраняют паузы и границы, которые build_turns сглаживает.
+                    for start, end, raw_label in sorted(raw):
+                        name = absorbed.get(order[raw_label])
+                        if name is not None:
+                            merged_voice_spans.setdefault(name, []).append((start, end))
                 # кластеры одного человека сводим к одной метке
                 for t in work:
                     nm = mapping.get(t["label"], (None,))[0]
@@ -1830,6 +1868,7 @@ def main():
                         t["label"] = new_label_of[nm]
                 new_label_name = {lbl: nm for nm, lbl in new_label_of.items()}
                 new_ctx = dict(pvecs=pvecs, cents=cents, mapping=mapping,
+                               merged_voice_spans=merged_voice_spans,
                                confusions=voices.confusions(prof, exclude_audio=src))
                 report = {}
                 # голоса записи почти не похожи на группу — возможно, это другая группа с тем же словарём

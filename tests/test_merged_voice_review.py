@@ -5,6 +5,7 @@ from unittest import mock
 import test_voices_audit_d_check as fixture
 
 import core
+import review_answers
 import review_pack
 import settings
 import transcript
@@ -71,11 +72,52 @@ class MergedVoiceReviewTests(unittest.TestCase):
 
             with mock.patch.object(review_pack, "cut_clip", side_effect=synthetic_clip) as cut:
                 core.build_review_pack(job)
-            [card] = review_pack.manifest(jl)["items"]
+            manifest = review_pack.manifest(jl)
+            [card] = manifest["items"]
             self.assertEqual(card["t1"], 20.0)
             self.assertTrue(card["clip"])
             self.assertIsNone(card["recommended"])
             cut.assert_called_once()
+            self.assertEqual(card["answer_mode"], "speaker")
+            self.assertIn("Кто говорит", card["question"])
+            self.assertIn("объединённой", card["note"])
+
+            custom, _ = review_pack._card(
+                transcript, data, data["review"][0],
+                {"question": "Укажите говорящего", "options": [{"label": "Оставить как есть", "decision": {}}]})
+            self.assertEqual(custom["answer_mode"], "speaker")
+            self.assertEqual(custom["note"], card["note"])
+
+            mixed, _ = review_pack._card(
+                transcript, data, {**data["review"][0], "reasons": ["asr", "voice"]},
+                {"question": "Какие слова произнесены?", "options": [{"label": "Оставить как есть", "decision": {}}]})
+            self.assertNotIn("answer_mode", mixed)
+            self.assertEqual(mixed["question"], "Какие слова произнесены?")
+            self.assertEqual(mixed["note"], card["note"])
+
+            def reply(text):
+                return {"id": card["id"], "version": manifest["version"], "text": text}
+
+            def read_words():
+                return [(seg["speaker"], word["s"], word["w"])
+                        for seg in transcript.load(jl)["segments"] for word in seg["words"]]
+
+            before = read_words()
+            review_answers.add_answers(
+                jl, [reply("Борис говорит здесь только слово")], "local", trusted_actor="human")
+            core.apply_answers(job)
+            self.assertEqual(read_words(), before)
+            [pending] = transcript.load(jl)["review"]
+            self.assertEqual(pending["status"], "human")
+
+            review_answers.add_answers(jl, [reply("Борис")], "local", trusted_actor="human")
+            core.apply_answers(job)
+            after = read_words()
+            self.assertEqual([(t, word) for _, t, word in after], [(t, word) for _, t, word in before])
+            self.assertEqual([(t, speaker) for (speaker, t, _), (previous, _, _) in zip(after, before)
+                              if speaker != previous],
+                             [(t, "Борис") for _, t, _ in before if 20.0 <= t < 30.0])
+
 
     def test_adjacent_original_intervals_do_not_absorb_the_word_between_them(self):
         layout = [(0.8, 1.1, ["voice"], 0), (1.3, 1.6, [], None), (1.8, 2.1, ["voice"], 1)]

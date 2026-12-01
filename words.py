@@ -1118,6 +1118,7 @@ def review_items(segments, min_gap_words=1, missed=None, name_of=None):
                           "voices": dict(sorted(((n, round(v, 2)) for n, v in sims.items()), key=lambda x: -x[1])),
                           "conf_min": round(min(w.get("c", 1.0) for w in span), 2)})
             if merged_cluster is not None:
+                items[-1]["merged_voice"] = True
                 items[-1]["note"] = "Этот отрезок включает реплики из группы, объединённой с другой под одним именем."
             k = j + 1
         for g in seg.get("gender_flag", []):

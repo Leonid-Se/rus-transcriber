@@ -389,7 +389,7 @@ def _card(T, data, it, q):
         "question": question,
         "options": [{"label": str(o.get("label", "")), "decision": o.get("decision") or {}} for o in opts],
         "recommended": None if it.get("asr_problem") or gap or contradiction else q.get("recommended"),
-        "note": q.get("note")}
+        "note": q.get("note", it.get("note") if it.get("merged_voice") else None)}
     if contradiction:
         # варианты привязаны к словам, которые видел человек: ответ сверяется с ними при «Применить»
         manifest_item["seen_fp"] = _seen_fp(data, it)
@@ -401,7 +401,8 @@ def _card(T, data, it, q):
     if it.get("asr_problem"):
         # К-6: чип карточки различает расхождение моделей и сбой прохода; в отпечаток вопроса не входит
         manifest_item["asr_state"] = it["asr_problem"].get("state")
-    if q.get("answer_mode") == "speaker" and not it.get("asr_problem"):
+    speaker_only = it.get("merged_voice") and it.get("reasons") == ["voice"]
+    if (q.get("answer_mode") == "speaker" or speaker_only) and not it.get("asr_problem"):
         # подтверждение говорящего: свободный ответ не становится текстом реплики (freeform.card_edits)
         manifest_item["answer_mode"] = "speaker"
     automation_diagnostic = _automation_diagnostic(data, it)

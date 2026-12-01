@@ -1003,13 +1003,18 @@ def _check_gender(segments, genders_by_name, refs, label_of, quality):
             best = avg[candidate]
             other = max((name for name in avg if name != candidate), key=avg.get)
             # Исходные оценки округлены до тысячных; убрать только погрешность float на пороге.
-            if round(best - avg[other], 12) >= GENDER_MARGIN:
+            margin = round(best - avg[other], 12)
+            if margin >= GENDER_MARGIN:
                 quality["speaker_fixes"].append({"t": seg["start"], "kind": "gender", "from": speaker,
                                                  "to": candidate, "words": ev,
                                                  "sim": [round(avg[speaker], 2), round(best, 2)]})
                 seg["fix"] = f"род «{', '.join(ev)}» и голос: {speaker}→{candidate}"
                 seg["speaker"] = candidate
                 seg["label"] = label_of.get(candidate, candidate)
+                continue
+            if other == speaker and margin <= -GENDER_MARGIN:
+                seg.setdefault("gender_flag", []).append(
+                    f"«{', '.join(ev)}»: голос ближе к {speaker} ({avg[speaker]:.2f}), чем к {candidate} ({best:.2f})")
                 continue
             reason = (f"сходства с {candidate} ({best:.2f}) и {other} ({avg[other]:.2f}) "
                       "не дают достаточного отрыва для смены говорящего")

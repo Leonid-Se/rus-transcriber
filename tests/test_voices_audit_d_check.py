@@ -392,7 +392,7 @@ class MergeTests(unittest.TestCase):
     def test_merge_of_two_clusters_is_visible_as_initial_attribution(self):
         out = run_main(None)
         self.addCleanup(out.cleanup)
-        expected = "«Анна» (Спикер 1, Спикер 2). Это исходные подписи программы."
+        expected = "Исходные имена и число групп до ручных правок: «Анна» — 2."
         self.assertIn(expected, out.md.partition("**[")[0])
         self.assertIn(expected, out.read_md.partition("**[")[0])
 
@@ -405,6 +405,7 @@ class MergeTests(unittest.TestCase):
         self.assertIn(expected, transcript.render_md(renamed).partition("**[")[0])
         header, _, replies = rendered.partition("**[")
         self.assertIn(expected, header)
+        self.assertNotIn("Спикер 2", header)
         self.assertIn("Вера", replies)
         self.assertNotIn("Спикер 2", replies)
 

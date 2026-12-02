@@ -356,16 +356,15 @@ def _merged_speaker_clusters_note(matches):
     """Пояснение к сохранённым автоматическим сопоставлениям при распознавании."""
     if not isinstance(matches, dict):
         return None
-    labels_by_name = {}
+    counts = {}
     for label, match in matches.items():
         name = match.get("name") if isinstance(match, dict) else None
         if isinstance(name, str) and name and isinstance(label, str) and label:
-            labels_by_name.setdefault(name, []).append(label)
-    shared = [f"«{name}» ({', '.join(labels)})"
-              for name, labels in labels_by_name.items() if len(labels) > 1]
+            counts[name] = counts.get(name, 0) + 1
+    shared = [f"«{name}» — {count}" for name, count in counts.items() if count > 1]
     if shared:
         return ("При распознавании несколько групп реплик получили одно имя. "
-                + " и ".join(shared) + ". Это исходные подписи программы.")
+                "Исходные имена и число групп до ручных правок: " + "; ".join(shared) + ".")
 
 
 def render_md(data, text_only=False):

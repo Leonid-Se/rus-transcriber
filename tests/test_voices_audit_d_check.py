@@ -4,8 +4,8 @@
 сбой искусственно вносится в каждую точку блока, смотрим, остаётся ли состояние согласованным и видит
 ли человек предупреждение (статус, стенограмма, чтение записи). Исправлено в PR «Д4, пункты 1–4»: блок
 применяется одним шагом, предупреждение — в шапке стенограммы и в read_transcript, профиль проверяет confusions. Д2 — одно имя на несколько кластеров:
-метки сливаются; видит ли человек слияние. Д5 — автор реплики переназначается по роду глагола и сходству
-голоса: на чём основано и помечается ли сомнением.
+метки сливаются; видит ли человек слияние. Д5 — смена говорящего по роду глагола и сходству голосов,
+включая отказ при недостаточном отрыве.
 
 Модели не загружаются, настоящие записи, профили и стенограммы не читаются: звук — нули, голоса — выдуманные
 векторы (Анна, Борис), запись — SQLite во временной папке. Тесты с пометкой expectedFailure показывают
@@ -415,14 +415,14 @@ class ReassignTests(unittest.TestCase):
     """Д5: переназначение автора по роду глагола и голосу (живой путь — worker._check_gender; прежний
     pipeline="segments" — worker.apply_gender и voices.reassign)."""
 
-    def check(self, gap):
-        seg = gender_segment("Борис", "я сказала это вчера", {"Анна": 0.50 + gap, "Борис": 0.50})
+    def check(self, candidate_score, current_score=0.50):
+        seg = gender_segment("Борис", "я сказала это вчера", {"Анна": candidate_score, "Борис": current_score})
         quality = {"speaker_fixes": []}
         worker._check_gender([seg], GENDERS, {n: VEC[n] for n in GENDERS}, LABEL_OF, quality)
         return seg, quality
 
     def test_basis_is_a_verb_ending_in_asr_text_plus_voice_similarity_and_the_swap_is_recorded(self):
-        seg, quality = self.check(0.10)
+        seg, quality = self.check(0.60)
         self.assertEqual(seg["speaker"], "Анна")
         self.assertEqual(seg["label"], "Спикер 1")
         self.assertEqual(quality["speaker_fixes"][0]["kind"], "gender")       # в списке «Автоматические исправления»
@@ -430,18 +430,44 @@ class ReassignTests(unittest.TestCase):
         self.assertTrue(seg["fix"].startswith("род"))
         self.assertEqual([i for i in words.review_items([seg]) if "gender" in i["reasons"]], [])  # сомнения нет
 
-    @unittest.expectedFailure
     def test_near_tie_of_voices_must_not_swap_the_author(self):
-        """Д5 (подтверждено прогоном): живая проверка рода (worker.py:928–949) переносит реплику к другому
-        участнику уже при превосходстве сходства на 0,02, а сравнение сходств идёт по усреднённым сходствам
-        слов; прежний путь (apply_gender) требует GENDER_MARGIN = 0,05. Основание — окончание в тексте
-        распознавания: ошибка распознавания («сказала» вместо «сказал») меняет автора. Реплика не помечается
-        сомнением. Ожидание по правилу «не выбирать автора спорной реплики за человека»: при почти равных
-        голосах автор остаётся, реплика получает метку для человека."""
-        seg, quality = self.check(0.02)
-        self.assertEqual(seg["speaker"], "Борис")
-        self.assertTrue(seg.get("gender_flag"))
+        for candidate_score in (0.50, 0.52, 0.54):
+            with self.subTest(candidate_score=candidate_score):
+                seg, quality = self.check(candidate_score)
+                self.assertEqual((seg["speaker"], seg["label"]), ("Борис", "Спикер 2"))
+                self.assertEqual(quality["speaker_fixes"], [])
+                [item] = words.review_items([seg])
+                self.assertEqual((item["speaker"], item["reasons"]), ("Борис", ["gender"]))
+                self.assertIn("проверьте говорящего", item["note"])
+
+    def test_gender_margin_includes_the_exact_threshold(self):
+        for candidate_score, speaker in ((0.599, "Борис"), (0.600, "Анна"), (0.601, "Анна")):
+            with self.subTest(candidate_score=candidate_score):
+                seg, quality = self.check(candidate_score, current_score=0.55)
+                self.assertEqual(seg["speaker"], speaker)
+                self.assertEqual(bool(quality["speaker_fixes"]), speaker == "Анна")
+                self.assertEqual(bool(words.review_items([seg])), speaker == "Борис")
+
+    def test_gender_cannot_move_reply_without_voice_evidence_for_current_speaker(self):
+        seg = gender_segment("Борис", "я сказала это вчера", {"Анна": 0.60})
+        quality = {"speaker_fixes": []}
+        worker._check_gender([seg], GENDERS, {n: VEC[n] for n in GENDERS}, LABEL_OF, quality)
+        self.assertEqual((seg["speaker"], seg["label"]), ("Борис", "Спикер 2"))
         self.assertEqual(quality["speaker_fixes"], [])
+        [item] = words.review_items([seg])
+        self.assertEqual(item["reasons"], ["gender"])
+        self.assertIn("недостаточно измерений", item["note"])
+
+    def test_gender_cannot_move_reply_to_one_of_two_close_alternatives(self):
+        seg = gender_segment("Борис", "я сказала это вчера", {"Анна": 0.62, "Вера": 0.61, "Борис": 0.50})
+        quality = {"speaker_fixes": []}
+        worker._check_gender([seg], {**GENDERS, "Вера": "f"}, {**VEC, "Вера": VEC["Анна"]},
+                             {**LABEL_OF, "Вера": "Спикер 3"}, quality)
+        self.assertEqual((seg["speaker"], seg["label"]), ("Борис", "Спикер 2"))
+        self.assertEqual(quality["speaker_fixes"], [])
+        [item] = words.review_items([seg])
+        self.assertEqual(item["reasons"], ["gender"])
+        self.assertIn("Вера", item["note"])
 
     def test_legacy_apply_gender_flags_the_same_near_tie_instead_of_swapping(self):
         seg = gender_segment("Борис", "я сказала это вчера", {})

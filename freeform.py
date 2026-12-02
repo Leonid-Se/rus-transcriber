@@ -126,7 +126,6 @@ NEGATIVE_INTENSIFIERS = tuple(_ANSWER_PHRASES["negative_intensifier"])
 NEGATIVE_CORES = tuple(_ANSWER_PHRASES["negative_core"])
 NEGATIVES = frozenset(" ".join(x for x in (p, i, c) if x) for p in ("",) + NEGATIVE_PREFIXES
                       for i in ("",) + NEGATIVE_INTENSIFIERS for c in NEGATIVE_CORES)
-WORD =re.compile(r"[\wЁё][\wЁё'-]*", re.U)
 
 _MORPH = None
 

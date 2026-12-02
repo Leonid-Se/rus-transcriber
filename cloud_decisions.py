@@ -30,7 +30,6 @@ from pathlib import Path
 
 import cloudpaths
 
-SCOPES = ("folder", "client")
 # Клиенты, которых детектор опознаёт по имени: «для всех папок» — только для них. Неизвестный провайдер
 # SyncRootManager приходит с общим именем «облако»: общий ключ разрешил бы чужое облако без вопроса (T276b-1)
 KNOWN_CLIENTS = frozenset(name for _part, name in cloudpaths._CLIENTS + cloudpaths._NAME_HINTS)

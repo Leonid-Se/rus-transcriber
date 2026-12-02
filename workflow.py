@@ -1303,10 +1303,14 @@ def _resume_model_run(store, request):
 
 def _completed_result(store, request):
     """Ответ «готово» — только когда итог сохранён в базе и файлы свёртки записаны."""
+    import documents
     import llm_provider
     try:
         _ensure_conspect_materialized(store, request)
     except (OSError, ValueError, storage.StorageError) as ex:
+        if isinstance(ex, documents.NotSynced) and ex.status == "stopped":
+            raise llm_provider.ProviderError(
+                "files_not_written", f"{ex} Выгрузка сохранённой свёртки не требует нового вызова модели.") from ex
         raise llm_provider.ProviderError(
             "files_not_written",
             "свёртка сохранена в базе, но её файлы не записаны: файл изменён вне программы, занят или "

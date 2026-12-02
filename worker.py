@@ -984,32 +984,43 @@ def _segments_from_replies(replies, refs, label_name, label_of, taken=()):
 
 
 def _check_gender(segments, genders_by_name, refs, label_of, quality):
-    """Род глагола против пола: голос близок к участнику нужного пола — переносим, иначе метка."""
+    """Проверить противоречие рода: переносить реплику только при явном преимуществе голоса."""
     import gender
     for seg in segments:
-        need = genders_by_name.get(seg["speaker"])
+        speaker = seg["speaker"]
+        need = genders_by_name.get(speaker)
         g, ev = gender.evidence(seg["text"])
         if not need or not g or g == need:
             continue
         avg = {}
         for wd in seg["words"]:
-            for n, v in (wd.get("sims") or {}).items():
-                avg[n] = avg.get(n, 0.0) + v / len(seg["words"])
-        cands = sorted(((avg.get(n, -1), n) for n, gg in genders_by_name.items() if gg == g and n in refs),
-                       reverse=True)
-        cur = avg.get(seg["speaker"], 0.0)
-        if cands and cands[0][0] >= cur + 0.02:
-            quality["speaker_fixes"].append({"t": seg["start"], "kind": "gender", "from": seg["speaker"],
-                                             "to": cands[0][1], "words": ev,
-                                             "sim": [round(cur, 2), round(cands[0][0], 2)]})
-            seg["fix"] = f"род «{', '.join(ev)}» и голос: {seg['speaker']}→{cands[0][1]}"
-            seg["speaker"] = cands[0][1]
-            seg["label"] = label_of.get(seg["speaker"], seg["speaker"])
+            for name, value in (wd.get("sims") or {}).items():
+                if name in refs:
+                    avg[name] = avg.get(name, 0.0) + value / len(seg["words"])
+        candidates = {name: score for name, score in avg.items() if genders_by_name.get(name) == g}
+        if speaker in avg and candidates:
+            candidate = max(candidates, key=candidates.get)
+            best = avg[candidate]
+            other = max((name for name in avg if name != candidate), key=avg.get)
+            # Исходные оценки округлены до тысячных; убрать только погрешность float на пороге.
+            margin = round(best - avg[other], 12)
+            if margin >= GENDER_MARGIN:
+                quality["speaker_fixes"].append({"t": seg["start"], "kind": "gender", "from": speaker,
+                                                 "to": candidate, "words": ev,
+                                                 "sim": [round(avg[speaker], 2), round(best, 2)]})
+                seg["fix"] = f"род «{', '.join(ev)}» и голос: {speaker}→{candidate}"
+                seg["speaker"] = candidate
+                seg["label"] = label_of.get(candidate, candidate)
+                continue
+            if other == speaker and margin <= -GENDER_MARGIN:
+                seg.setdefault("gender_flag", []).append(
+                    f"«{', '.join(ev)}»: голос ближе к {speaker} ({avg[speaker]:.2f}), чем к {candidate} ({best:.2f})")
+                continue
+            reason = (f"сходства с {candidate} ({best:.2f}) и {other} ({avg[other]:.2f}) "
+                      "не дают достаточного отрыва для смены говорящего")
         else:
-            alt_n = cands[0][1] if cands else "участник другого пола"
-            seg.setdefault("gender_flag", []).append(
-                f"«{', '.join(ev)}»: голос ближе к {seg['speaker']} ({cur:.2f}), чем к {alt_n} "
-                f"({cands[0][0]:.2f})" if cands else f"«{', '.join(ev)}»: нет участника нужного пола")
+            reason = "недостаточно измерений для сравнения голосов"
+        seg.setdefault("gender_flag", []).append(f"«{', '.join(ev)}»: {reason}; проверьте говорящего")
 
 
 def _asr_problem_items(evidence, segments, note):

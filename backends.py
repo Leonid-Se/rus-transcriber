@@ -123,12 +123,6 @@ def npu_info():
     return info
 
 
-def npu_usable():
-    """NPU можно пробовать для GigaAM: он есть и поддерживает FP32."""
-    info = npu_info()
-    return bool(info["available"] and info["fp32"])
-
-
 def backend_for_device(device):
     """Бэкенд по устройству: процессор — onnx-cpu, GPU/NPU — OpenVINO."""
     return "onnx-cpu" if normalize_device(device) == "CPU" else "openvino"

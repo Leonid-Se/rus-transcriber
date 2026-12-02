@@ -930,13 +930,15 @@ def _apply_free_locked(json_path, md_path, free, dry_run=False):
         # T257c-2: ответ совпал со словами паузы — «Применить» закроет открытое место тем же путём, что «как есть»;
         # без записи этот шаг не выполняется, отказ вложенного «как есть» не предсказывается
         confirmed = [r["id"] for r in reports if r.get("confirm_as_is") and r["id"] not in blocked
-                     and r["id"] in items and T.place_unresolved(items[r["id"]])]
+                     and r["id"] in items
+                     and (r.get("confirm_speaker") or T.place_unresolved(items[r["id"]]))]
     else:
         # ответ совпал со словами, уже стоящими в паузе: открытое место закрывается тем же путём, что «как есть»
         now_places = {r["id"]: r for r in T.load(json_path).get("review") or []}
         still_open = {rid for rid, r in now_places.items() if T.place_unresolved(r)}
+        # карточка подтверждения говорящего бывает и на уже решённом месте: ответ «верно» закрывает и её
         confirmed = [r["id"] for r in reports if r.get("confirm_as_is") and r["id"] not in blocked
-                     and r["id"] in still_open]
+                     and (r["id"] in still_open or (r.get("confirm_speaker") and r["id"] in now_places))]
         if confirmed:
             # «как есть» человека; у места-слова — по его ID слов из пакета, как у варианта (decisions)
             man_items = {it["id"]: it for it in man["items"]}

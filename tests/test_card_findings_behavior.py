@@ -16,6 +16,7 @@ import test_own_answer_closes_disagreement as own  # noqa: E402
 import test_contradiction_card as cc  # noqa: E402
 
 core_apply = six.core_apply
+freeform = six.freeform
 review_pack = six.review_pack
 transcript = six.transcript
 recordings = six.recordings
@@ -316,6 +317,91 @@ class SpeakerCardTypedAnswers(Base):
                     place = self.place_of(jp, "r2")
                     self.assertEqual(place["status"] == "human", needs_human)
                     self.assertEqual("подтверждения говорящего" in (place.get("note") or ""), needs_human)
+
+
+class SpeakerCardSameName(Base):
+    """Ответ именем, которое уже подписано у места, на карточке подтверждения говорящего — «верно», не отказ."""
+    QUESTIONS = [{"id": "r2", "question": "Кто говорит «вот»?", "answer_mode": "speaker", "options": [AS_IS]}]
+
+    def data(self):
+        data = six.two_replies()           # «вот» подписано «Борис»
+        data["review"][1]["speaker"] = "Борис"
+        return data
+
+    @staticmethod
+    def signed(jp):
+        return [(s["speaker"], w["w"], w["s"], w["e"]) for s in transcript.load(jp)["segments"] for w in s["words"]]
+
+    def answer_with(self, jp, md, version, **row):
+        before = self.signed(jp)
+        self.save(jp, version, "r2", **row)
+        rep = core_apply.apply_answers(jp, md)
+        self.assertEqual(self.signed(jp), before, "слова или подписи изменились")
+        return rep
+
+    def test_same_name_closes_the_place_like_as_is(self):
+        for text in ("Борис", "борис.", "это Борис"):
+            for resolved in (False, True):
+                with self.subTest(text=text, resolved=resolved), \
+                        files(self.data(), self.QUESTIONS) as (jp, md, version):
+                    if resolved:                      # карточка подтверждения бывает на уже решённом месте
+                        data = transcript.load(jp)
+                        next(i for i in data["review"] if i["id"] == "r2")["status"] = "resolved"
+                        transcript.save(data, jp)
+                    rep = self.answer_with(jp, md, version, text=text)
+                    row = self.outcomes(rep)["r2"]
+                    self.assertEqual(row["outcome"], "applied", rep.get("outcomes"))
+                    self.assertEqual(self.place_of(jp, "r2")["status"], "resolved")
+                    saved = self.state(jp)["answers"]["r2"]
+                    self.assertEqual((saved["text"], saved["actor_kind"]), (text, "human"))
+                    self.assertTrue(saved["ts"] and saved["author_ref"]["user_id"])
+                    self.assertIn("r2", self.state(jp)["applied_answers"])
+
+    def test_same_name_gives_the_same_result_as_the_as_is_button(self):
+        results = []
+        for answer in ({"text": "Борис"}, {"option": 0}):
+            with files(self.data(), self.QUESTIONS) as (jp, md, version):
+                self.save(jp, version, "r2", **answer)
+                rep = core_apply.apply_answers(jp, md)
+                place = self.place_of(jp, "r2")
+                results.append((self.outcomes(rep)["r2"]["outcome"], place["status"], self.signed(jp)))
+        self.assertEqual(results[0], results[1])
+
+    def test_another_name_is_signed_as_before(self):
+        with files(self.data(), self.QUESTIONS) as (jp, md, version):
+            self.save(jp, version, "r2", text="Анна")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "applied", rep.get("outcomes"))
+            self.assertEqual([(s, w) for s, w, _, _ in self.signed(jp)],
+                             [("Анна", "начало"), ("Анна", "вот"), ("Борис", "дальше"), ("Борис", "та")])
+
+    def test_other_cards_keep_the_old_refusal(self):
+        questions = [dict(self.QUESTIONS[0])]
+        del questions[0]["answer_mode"]
+        with files(self.data(), questions) as (jp, md, version):
+            before = self.signed(jp)
+            self.save(jp, version, "r2", text="Борис")
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r2"]["outcome"], "not_applied", rep.get("outcomes"))
+            self.assertEqual(self.place_of(jp, "r2")["status"], "open")
+            self.assertEqual(self.signed(jp), before)
+
+    def test_place_with_several_speakers_is_not_confirmed(self):
+        data = six.two_replies()
+        words = [{**w, "_spk": s["speaker"]} for s in data["segments"] for w in s["words"]]
+        item = {"id": "rx", "t1": 0.5, "t2": 2.1, "speaker": "Анна", "answer_mode": "speaker", "text": "начало вот"}
+        for name in ("Анна", "Борис"):
+            out = freeform.card_edits(dict(item), {"text": name}, words, ["Анна", "Борис"])
+            self.assertFalse(out["report"].get("confirm_as_is"), name)
+            self.assertEqual([e["op"] for e in out["edits"]], ["relabel"], name)    # как раньше: подпись несовпавших слов
+            self.assertEqual({e["speaker"] for e in out["edits"]}, {name})
+
+    def test_a_pause_card_is_not_confirmed_by_a_name(self):
+        data = six.result(inside=True)
+        words = [{**w, "_spk": s["speaker"]} for s in data["segments"] for w in s["words"]]
+        item = dict(six.man_items(data)["r1"], answer_mode="speaker")
+        out = freeform.card_edits(item, {"text": "Анна"}, words, ["Анна"])
+        self.assertFalse(out["report"].get("confirm_as_is"))
 
 
 class ListenMismatch(Base):

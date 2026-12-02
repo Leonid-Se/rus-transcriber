@@ -39,7 +39,6 @@ from pathlib import Path
 
 import quotes as Q
 
-PLACE = re.compile(r"\{\{q:(\d+)\}\}")
 # Слот ненайденной цитаты (РАР-7, 7.5в): {{u:N}}; сборка раскрывает его по списку obj["unlinked"].
 SLOT = re.compile(r"\{\{([qu]):(\d+)\}\}")
 SLOT_MARKS = ("{{q:", "{{u:")           # служебные знаки шаблона: в тексте ответа модели их быть не может

@@ -352,17 +352,21 @@ def overlap_skipped_note(info):
             f"Прослушайте{where}.")
 
 
-def _merged_speaker_clusters_note(matches):
-    """Пояснение к сохранённым автоматическим сопоставлениям при распознавании."""
+def merged_speaker_cluster_counts(matches):
+    """Имена, полученные несколькими группами при распознавании, и число этих групп."""
     if not isinstance(matches, dict):
-        return None
+        return {}
     counts = {}
     for label, match in matches.items():
         name = match.get("name") if isinstance(match, dict) else None
         if isinstance(name, str) and name and isinstance(label, str) and label:
             counts[name] = counts.get(name, 0) + 1
-    shared = [f"«{name}» — {count}" for name, count in counts.items() if count > 1]
-    if shared:
+    return {name: count for name, count in counts.items() if count > 1}
+
+
+def merged_speaker_clusters_note(counts, format_name=str):
+    if counts:
+        shared = [f"«{format_name(name)}» — {count}" for name, count in counts.items()]
         return ("При распознавании несколько групп реплик получили одно имя. "
                 "Исходные имена и число групп до ручных правок: " + "; ".join(shared) + ".")
 
@@ -398,7 +402,7 @@ def render_md(data, text_only=False):
                      "подтверждает человек (rename_speakers)._\n")
     if q0.get("group_doubt"):
         lines.append(f"_Внимание: {q0['group_doubt']['note']}._\n")
-    merged_note = _merged_speaker_clusters_note(q0.get("match"))
+    merged_note = merged_speaker_clusters_note(merged_speaker_cluster_counts(q0.get("match")))
     if merged_note:
         lines.append(f"_{merged_note}_\n")
     if q0.get("names_outside_vocab"):

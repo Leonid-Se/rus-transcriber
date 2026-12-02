@@ -386,7 +386,7 @@ class MergeTests(unittest.TestCase):
         self.assertEqual([t["label"] for t in cap["turns"]], ["Спикер 1", "Спикер 1", "Спикер 3", "Спикер 1"])
         self.assertEqual({l: m["name"] for l, m in cap["quality"]["match"].items()},
                          {"Спикер 1": "Анна", "Спикер 2": "Анна", "Спикер 3": "Борис"})
-        self.assertNotIn("Спикер 2", out.md.partition("**[")[2])
+        self.assertNotIn("Спикер 2", out.md)
         self.assertEqual(out.data["review"], [])
 
     def test_merge_of_two_clusters_is_visible_as_initial_attribution(self):
@@ -396,9 +396,19 @@ class MergeTests(unittest.TestCase):
         self.assertIn(expected, out.md.partition("**[")[0])
         self.assertIn(expected, out.read_md.partition("**[")[0])
 
+        job = "recording:" + out.status["recording_id"]
         with mock.patch.object(settings.paths, "STATE_DB", out.db):
+            saved = core.read_transcript(job, "md", extra=True)
+            quality = json.loads(core.read_transcript(job, "json", extra=True))["transcript"]["quality"]
             renamed, unknown = transcript.rename(out.status["json"], None, {"Анна": "Вера"})
-            rendered = core.read_transcript("recording:" + out.status["recording_id"], "md")
+            rendered = core.read_transcript(job, "md")
+            saved_after = core.read_transcript(job, "md", extra=True)
+        self.assertIn(expected, saved)
+        self.assertEqual(quality["merged_speaker_cluster_counts"], {"Анна": 2})
+        self.assertNotIn("match", quality)
+        self.assertNotIn("cluster_sims", quality)
+        self.assertIn(expected, saved_after)
+        self.assertIn("Вера", saved_after)
         self.assertEqual(unknown, [])
         self.assertTrue(renamed["names_confirmed"])
         self.assertEqual(renamed["quality"]["match"], out.data["quality"]["match"])

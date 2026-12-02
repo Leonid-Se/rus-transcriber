@@ -893,6 +893,8 @@ def _public_transcript(transcript):
     result["speakers"] = list(speakers)
     quality = transcript.get("quality")
     if quality is not None:
+        import transcript as transcript_text
+
         if not isinstance(quality, dict):
             raise ValueError("invalid quality")
         result["quality"] = _select_scalars(
@@ -913,10 +915,12 @@ def _public_transcript(transcript):
                 raise ValueError("invalid public field: vote3_partial")
             result["quality"]["vote3_partial"] = partial
         if "overlap_unmeasured_skipped" in quality:     # Т-1, Н-3: наложения сочтены эхом или гулом
-            import transcript as transcript_text         # испорченное поле не роняет документ: его просто нет
             skipped = transcript_text.overlap_skipped_info(quality["overlap_unmeasured_skipped"])
             if skipped is not None:
                 result["quality"]["overlap_unmeasured_skipped"] = skipped
+        merged = transcript_text.merged_speaker_cluster_counts(quality.get("match"))
+        if merged:
+            result["quality"]["merged_speaker_cluster_counts"] = merged
     result["segments"] = []
     for segment in transcript.get("segments", []):
         public = _select_scalars(segment, {"segment_id": (str,), "speaker": (str, type(None)),
@@ -1196,11 +1200,14 @@ def prepare(recording_id, source_revision, review_revision, document_revision,
         partial = quality["vote3_partial"]
         lines.extend([f"Внимание: голосование трёх моделей пропущено на отрезках с неполным результатом "
                       f"распознавания: {partial['spans']} (около {str(partial['seconds']).replace('.', ',')} с).", ""])
-    if quality.get("overlap_unmeasured_skipped"):
-        import transcript as transcript_text     # одна формулировка предупреждения для обоих видов стенограммы
-        note = transcript_text.overlap_skipped_note(quality["overlap_unmeasured_skipped"])
-        if note:
-            lines.extend([note, ""])
+    import transcript as transcript_text
+
+    note = transcript_text.overlap_skipped_note(quality.get("overlap_unmeasured_skipped"))
+    if note:
+        lines.extend([note, ""])
+    merged_note = transcript_text.merged_speaker_clusters_note(quality.get("merged_speaker_cluster_counts"), _md)
+    if merged_note:
+        lines.extend([merged_note, ""])
     refs = {}
     for ref in _author_refs(payload):
         if ref["user_id"] is not None:

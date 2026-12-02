@@ -1044,27 +1044,26 @@ def _overlap_status(quality, limit=10):
 
 
 def _mark_merged_voice_words(segments, spans_by_name):
-    """Пометить слова внутри исходных интервалов групп, поглощённых при сопоставлении голосов."""
+    """Добавить контекст слияния к словам, у которых уже отмечено сомнение в голосе."""
     if not spans_by_name:
         return
     intervals = {}
     for name, spans in spans_by_name.items():
-        starts, covering = [], []
-        for index, (start, end) in enumerate(spans):
+        starts, ends = [], []
+        for start, end in spans:
             starts.append(start)
-            covering.append(covering[-1] if covering and covering[-1][0] >= end else (end, index))
-        intervals[name] = starts, covering
+            ends.append(max(ends[-1], end) if ends else end)
+        intervals[name] = starts, ends
     for seg in segments:
         if seg["speaker"] not in intervals:
             continue
-        starts, covering = intervals[seg["speaker"]]
+        starts, ends = intervals[seg["speaker"]]
         for word in seg["words"]:
+            if "voice" not in word["_flags_src"].get("flags", ()):
+                continue
             i = bisect_right(starts, word["s"]) - 1
-            if i >= 0 and word["s"] < word["e"] <= covering[i][0]:
-                flags = word["_flags_src"].setdefault("flags", [])
-                if "voice" not in flags:
-                    flags.append("voice")
-                word["merged_voice_cluster"] = covering[i][1]
+            if i >= 0 and word["s"] < word["e"] <= ends[i]:
+                word["merged_voice"] = True
 
 
 def _review_places(words, segments, turns, full_ann, cfg, label_name, evidence, quality, speech_sec=None,
@@ -1123,7 +1122,7 @@ def _review_places(words, segments, turns, full_ann, cfg, label_name, evidence, 
     for seg in segments:
         for wd in seg["words"]:
             wd.pop("sims", None)
-            wd.pop("merged_voice_cluster", None)
+            wd.pop("merged_voice", None)
     return items, thr, overlaps
 
 

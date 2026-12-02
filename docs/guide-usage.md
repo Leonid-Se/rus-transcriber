@@ -85,7 +85,9 @@ OpenAI `gpt-6-luna` без открытого чата, **только при я
 Остальные инструменты сервера (полный список — в описаниях инструментов, которые видит клиент):
 - сохранённый процесс: `start_workflow`, `workflow_status`, `workflow_list`, `workflow_questions`, `workflow_change_policy`,
   `workflow_mark_reviewed`, `workflow_abandon_request`, модельные задания `workflow_model_task`,
-  `workflow_model_part`, `workflow_model_part_result`, `workflow_model_result`, `workflow_execute_model`, `workflow_repair_quotes`;
+  `workflow_model_part`, `workflow_model_part_result`, `workflow_model_result`, `workflow_execute_model`, `workflow_repair_quotes`. Повторный вызов
+  `workflow_execute_model` для готовой свёртки проверяет её файлы без нового вызова модели. Если выгрузку
+  остановил журнал, сообщение укажет на ручное восстановление файлов и журнала;
 - записи в SQLite: `initialize_recording_store`, `set_recording_display_name`,
   `find_recording_results`, `read_recording_result`, `recording_history`, `read_recording_revision`,
   `restore_recording_revision`, `sync_recording_documents`, `list_document_conflicts`, `resolve_document_conflict`,

@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
+import conspect
 import llm_provider
 import model_tasks
 import recordings
@@ -341,6 +342,46 @@ class ModelStepNoDeadEndsTests(unittest.TestCase):
         self.assertEqual(result["state"], "completed")
         self.assertEqual(self.calls, calls)
         self.assertTrue(self.conspect_md(request).is_file())
+
+    def test_first_execution_reports_journal_stop_after_saving_model_result(self):
+        request = self.prepare_request()
+        recording = workflow.get(self.store, request)["recording_id"]
+        binding = recordings.document_binding(self.store, recording)
+        journal = conspect._journal_path(Path(binding["root"]) / binding["paths"]["json"])
+
+        with self.assertRaises(llm_provider.ProviderError) as error:
+            self.execute(request, before_answer=lambda: journal.write_bytes(b"{broken"))
+
+        self.assertEqual(error.exception.code, "files_not_written")
+        self.assertIn("нужно ручное восстановление", str(error.exception))
+        self.assertIn("Выгрузка сохранённой свёртки не требует нового вызова модели", str(error.exception))
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(workflow.get(self.store, request)["state"], "completed")
+        self.assertEqual(len(self.store.list_conspects(recording)), 1)
+        self.assertEqual(journal.read_bytes(), b"{broken")
+
+    def test_completed_workflow_preserves_journal_stop_reason_without_calling_model(self):
+        request = self.prepare_request()
+        self.assertEqual(self.execute(request)["state"], "completed")
+        calls = self.calls
+        before = workflow.get(self.store, request)
+        binding = recordings.document_binding(self.store, before["recording_id"])
+        journal = conspect._journal_path(Path(binding["root"]) / binding["paths"]["json"])
+        journal.write_bytes(b"{broken")
+        markdown = self.conspect_md(request)
+        pair = {path: path.read_bytes() for path in (markdown, markdown.with_suffix(".json"))}
+
+        with self.assertRaises(llm_provider.ProviderError) as error:
+            self.execute(request)
+
+        self.assertEqual(error.exception.code, "files_not_written")
+        self.assertIn("нужно ручное восстановление", str(error.exception))
+        self.assertIn("на экране конфликтов такого случая нет", str(error.exception))
+        self.assertIn("Выгрузка сохранённой свёртки не требует нового вызова модели", str(error.exception))
+        self.assertEqual(self.calls, calls)
+        self.assertEqual(workflow.get(self.store, request), before)
+        self.assertEqual(journal.read_bytes(), b"{broken")
+        self.assertEqual({path: path.read_bytes() for path in pair}, pair)
 
     def test_restart_and_retry_together_are_refused(self):
         request = self.prepare_request()

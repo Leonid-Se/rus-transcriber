@@ -379,6 +379,9 @@ def _card(T, data, it, q):
         question = _contradiction_question(T, data, it)
     if q.get("open_after_answer") and not question.startswith(OPEN_AFTER_ANSWER):
         question = OPEN_AFTER_ANSWER + question
+    note = q.get("note")
+    if not note and it.get("merged_voice"):
+        note = it.get("note")
     manifest_item = {
         "id": it["id"], "rev": 1, "t": T.hms(it["t"]), "t1": round(t1, 2), "t2": round(t2, 2),
         **target,
@@ -389,7 +392,7 @@ def _card(T, data, it, q):
         "question": question,
         "options": [{"label": str(o.get("label", "")), "decision": o.get("decision") or {}} for o in opts],
         "recommended": None if it.get("asr_problem") or gap or contradiction else q.get("recommended"),
-        "note": q.get("note", it.get("note") if it.get("merged_voice") else None)}
+        "note": note}
     if contradiction:
         # варианты привязаны к словам, которые видел человек: ответ сверяется с ними при «Применить»
         manifest_item["seen_fp"] = _seen_fp(data, it)

@@ -637,6 +637,15 @@ def card_edits(item, answer, words, names, corpus=frozenset(), vocab_words=froze
         rep["human"] = ("в паузе нет слов: одно имя ничего не подписывает; "
                         "напишите «Имя: услышанные слова»")
         return {"kind": "unmatched", "edits": [], "covered": None, "report": rep}
+    if c["kind"] == "name" and item.get("answer_mode") == "speaker" and place and not is_gap and \
+            all(w.get("_spk") == c["speaker"] for w in place):
+        # Карточка подтверждения говорящего: человек назвал того, кто уже подписан у всего места, — это ответ
+        # «верно», как кнопка «Оставить как есть»: слова и подпись не меняются, место закрывает человек.
+        # Если часть слов места подписана другим именем, остаётся обычная подпись ниже (она их переподпишет).
+        rep["confirm_as_is"] = True
+        rep["confirm_speaker"] = True
+        rep["applied"] = [f"подтверждено: говорит {c['speaker']}, слова и подпись не менялись"]
+        return {"kind": "name", "edits": [], "covered": None, "report": rep}
     if c["kind"] == "name":
         eds = [{"op": "relabel", "t": w["s"], "w": w["w"], "word_id": w.get("word_id"), "speaker": c["speaker"], "card": cid, "in_place": True}
                for w in place if w.get("_spk") != c["speaker"]]

@@ -117,6 +117,7 @@ class Append(Base):
             self.assertEqual(rep["replaced"], [{"id": "r4", "rev": 2, "clip": True}])
             item = review_pack.manifest(jp)["items"][ids(jp).index("r4")]
             self.assertEqual(item["history"][-1]["rev"], 1)
+            self.assertEqual(item["history"][-1]["answer"]["option"], 1)
             self.assertRegex(item["clip"] or "", r"r4.r2(.[0-9a-f]+)?.mp3$", item)
 
     def test_old_listening_card_without_listen_fp_is_not_refreshed(self):
@@ -317,6 +318,104 @@ class Risky(Base):
                              (version, 1, ["r3", "r4"]))
             man = review_pack.manifest(jp)
             self.assertEqual(man["clips_dir"], old_dir, "клипы порции не в папке клипов пакета")
+
+
+class NeutralPriority(Base):
+    @staticmethod
+    def result(**kwargs):
+        data = six.result(**kwargs, extra_review=[{"id": "late", "status": "open", "t": 4.0, "t1": 4.0,
+                                         "t2": 6.5, "gap": [4.0, 6.5], "speaker": "Анна",
+                                         "reasons": ["missed"], "text": ""}])
+        data.update(duration="00:00:07", timing={"total_sec": 7})
+        data["review"][0]["status"] = "resolved"
+        data["review"][2].update(status="human", reasons=["voice"], merged_voice=True, note="Объединение групп")
+        return data
+
+    def test_cli_build_and_neutral_rebuild_keep_order_and_voice_question(self):
+        import rt
+
+        for build in (lambda: rt.main(["review-build", "demo"]),
+                      lambda: core.build_review_pack("demo", rebuild=True)):
+            with files(self.result(), qs=[]) as (jp, _md, _version), \
+                    mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
+                with mock.patch("sys.stdout"):
+                    build()
+                cards = review_pack.manifest(jp)["items"]
+                self.assertEqual([card["id"] for card in cards], ["late", "r3", "r2", "r4"])
+                self.assertEqual(cards[1]["answer_mode"], "speaker")
+                self.assertIn("Кто говорит", cards[1]["question"])
+                self.assertEqual(cards[1]["note"], "Объединение групп")
+                self.assertEqual(cards[2]["options"], [six.AS_IS])
+
+    def test_append_takes_highest_priority_and_retains_saved_answer(self):
+        initial = [q for q in first() if q["id"] == "r2"]
+        with files(self.result(), qs=initial) as (jp, _md, version), \
+                mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
+            self.save(jp, version, "r2", text="вон")
+            review_pack.add_interaction_event(jp, "r2", version, "audio_play", "session-1")
+            before = copy.deepcopy(review_pack.answers_state(jp))
+            with mock.patch.object(review_pack, "APPEND_LIMIT", 2):
+                rep = core.build_review_pack("demo")
+                self.assertFalse(core.build_review_pack("demo")["written"])
+            self.assertEqual(rep["version"], version)
+            self.assertEqual(ids(jp), ["r2", "late"])
+            self.assertEqual([row["id"] for row in rep["added"]], ["late"])
+            self.assertIn("пакет полон", {row["id"]: row["why"] for row in rep["skipped"]}["r4"])
+            after = review_pack.answers_state(jp)
+            for key in ("answers", "interaction_events"):
+                self.assertEqual(after[key], before[key])
+            self.assertEqual(after["manifest"]["items"][0], before["manifest"]["items"][0])
+            self.assertIn("r4", [row["id"] for row in six.transcript.review_list(jp)["items"]])
+            self.append(jp, [q for q in second() if q["id"] == "r4"])
+            self.assertEqual(ids(jp), ["r2", "late", "r4"])
+
+    def test_explicit_list_keeps_order_question_and_note(self):
+        questions = [{"id": "r2", "question": "Уточните слово", "options": [six.AS_IS]},
+                     {"id": "r3", "question": "Уточните говорящего", "note": "Примечание клиента",
+                      "options": [six.AS_IS]}, {"id": "late", "options": [six.AS_IS]}]
+        for reasons in (["voice"], ["asr", "voice"]):
+            data = self.result()
+            data["review"][2]["reasons"] = reasons
+            with self.subTest(reasons=reasons), files(data, qs=[]) as (jp, _md, _version):
+                self.append(jp, [], rebuild=True)
+                self.assertEqual(ids(jp), [])
+                self.append(jp, questions, rebuild=True)
+                self.assertEqual(ids(jp), ["r2", "r3", "late"])
+                card = review_pack.manifest(jp)["items"][1]
+                self.assertEqual(card["question"], "Уточните говорящего")
+                self.assertEqual(card["note"], "Примечание клиента")
+                self.assertEqual(card.get("answer_mode"), "speaker" if reasons == ["voice"] else None)
+
+    def test_overlapping_answers_have_same_outcomes_in_both_card_orders(self):
+        data = self.result(r2_word="срок")
+        early = data["review"][1]
+        data["review"][2] = dict(early, id="r3", reasons=["asr"])
+        question = "Проверьте текст и говорящего. При необходимости введите свой ответ."
+        original_order = [{"id": row["id"], "question": question, "options": [six.AS_IS]}
+                          for row in data["review"] if row["status"] != "resolved"]
+        results = []
+        for items, expected in ((None, ["late", "r3", "r2", "r4"]),
+                                (original_order, ["r2", "r3", "r4", "late"])):
+            with files(data, qs=[]) as (jp, md, _version), \
+                    mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
+                version = core.build_review_pack("demo", items, rebuild=True)["version"]
+                self.assertEqual(ids(jp), expected)
+                review_pack.add_answers(jp, [
+                    {"id": "r2", "version": version, "text": "вон", "ts": "2026-11-24T10:00:00"},
+                    {"id": "r3", "version": version, "text": "тут", "ts": "2026-11-24T10:00:01"},
+                    {"id": "r4", "version": version, "text": "тот", "ts": "2026-11-24T10:00:02"},
+                ], "local", trusted_actor="human")
+                report = self.outcomes(self.apply(jp, md))
+                self.assertEqual(set(report), {"r2", "r3", "r4"})
+                outcomes = {aid: row["outcome"] for aid, row in report.items()}
+                self.assertEqual(outcomes, {"r2": "blocked_preflight", "r3": "blocked_preflight", "r4": "applied"})
+                state = review_pack.answers_state(jp)
+                results.append((self.texts(jp), outcomes,
+                                {aid: row["state"] for aid, row in review_pack.answer_states(jp).items()},
+                                {aid: {key: row.get(key) for key in ("text", "ts", "by", "rev")}
+                                 for aid, row in state["answers"].items()},
+                                {card["id"]: card.get("history") for card in state["manifest"]["items"]}))
+        self.assertEqual(*results)
 
 
 class Entry(Base):

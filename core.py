@@ -1145,11 +1145,13 @@ def build_review_pack(job_id, items=None, rebuild=False):
     import transcript
     jp = _done_json(job_id)["json"]
     if items is None:
+        import priority
+
         data = transcript.load(jp)
+        places = [place for place in data.get("review", []) if transcript.place_unresolved(place)]
+        places.sort(key=lambda place: priority.LEVELS.index(priority.assess(place)["level"]))
         items = []
-        for place in data.get("review", []):
-            if not transcript.place_unresolved(place):
-                continue
+        for place in places:
             card = {"id": place["id"], "question": "Проверьте текст и говорящего. При необходимости введите свой ответ.",
                     "options": [{"label": "Оставить как есть", "decision": {}}]}
             if place.get("merged_voice") and place.get("reasons") == ["voice"]:

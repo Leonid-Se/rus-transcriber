@@ -1137,6 +1137,19 @@ def conversation_hotspots(job_id, limit=20, min_score=0.0):
             "note": hotspots.NOTE}
 
 
+def _group_terms(data):
+    """Контекст `priority.assess`: имена участников и термины словаря группы по `quality.vocab` записи.
+    Словаря нет, ссылка битая или словарь невалиден — None (уровни без словаря)."""
+    import vocab
+    quality = data.get("quality")
+    ref = quality.get("vocab") if isinstance(quality, dict) else None
+    vd = vocab.inspect(ref, "quality.vocab")[1] if ref else None
+    if not vd:
+        return None
+    terms = list(vd.get("terms") or []) + [p["name"] for p in vd.get("participants") or [] if p.get("name")]
+    return {"terms": terms} if terms else None
+
+
 def build_review_pack(job_id, items=None, rebuild=False):
     """Подготовка карточек без зависимости от MCP или конкретной модели. Пакет уже собран и rebuild не задан —
     порция дописывается в него (PR 17а, только запись в базе; в файлах — отказ). rebuild — полная пересборка
@@ -1148,8 +1161,9 @@ def build_review_pack(job_id, items=None, rebuild=False):
         import priority
 
         data = transcript.load(jp)
+        context = _group_terms(data)
         places = [place for place in data.get("review", []) if transcript.place_unresolved(place)]
-        places.sort(key=lambda place: priority.LEVELS.index(priority.assess(place)["level"]))
+        places.sort(key=lambda place: priority.LEVELS.index(priority.assess(place, context)["level"]))
         items = []
         for place in places:
             card = {"id": place["id"], "question": "Проверьте текст и говорящего. При необходимости введите свой ответ.",

@@ -4,32 +4,61 @@ on:
   workflow_run:
     workflows: ["Tests"]
     types: [completed]
-  # A draft marked ready is queued by the result its commit already has. This event has a
+  # A draft marked ready is queued by the result its commit already has - if the repository's
+  # Actions event policy allows pull_request_target (GitHub blocks it by default in public
+  # repositories since 2026-12-02); otherwise the scheduled pass picks the PR up. This event has a
   # write token also for forks: never add a checkout or run pull-request code here.
   pull_request_target:
     branches: [main]
     types: [ready_for_review]
+  # Fallback pass over all open pull requests. It picks up what no event reaches: a Tests run
+  # approved by a person on a commit pushed by github-actions[bot] (its completion starts no
+  # workflow, whoever approved it), a code-owner approval given after the job stopped watching,
+  # an event lost in a GitHub outage.
+  schedule:
+    - cron: "23,53 * * * *"
+  workflow_dispatch:
 
 permissions: {}
 
 # Одно задание на PR за раз: два задания по одному PR (завершение Tests и снятие черновика) не вызывают
-# update-branch и не ждут запуск одновременно. Группа — номер PR (у PR из форков в workflow_run номера нет:
-# тогда номер запуска, то есть без очереди, как раньше). cancel-in-progress: false — идущее задание нельзя
-# обрывать: оно может стоять между update-branch и одобрением запуска Tests, и PR застрял бы в
+# update-branch и не ждут запуск одновременно. Группа — номер PR; у PR из форков в workflow_run номера нет,
+# поэтому для них группа — репозиторий и ветка форка (для обоих событий одинаково). Проход по расписанию —
+# своя группа и с заданием по PR не сериализован: оба могут работать с одним PR одновременно
+# (expected_head_sha этого не исключает, запрос асинхронный). Тогда возможны повторные действия — лишний
+# коммит обновления и прогон Tests, повторная постановка в очередь, повторная попытка одобрить тот же
+# запуск; перечень не исчерпывающий. Защиту main это не обходит: автослияние ставится только на сверенную
+# голову, сливает GitHub по своим требованиям. cancel-in-progress: false — идущее задание нельзя обрывать: оно может стоять между update-branch и одобрением запуска Tests, и PR застрял бы в
 # «action_required». Следующее задание ждёт; GitHub держит одно ожидающее, более новое заменяет старое.
 concurrency:
-  group: automerge-${{ github.event.workflow_run.pull_requests[0].number || github.event.pull_request.number || github.run_id }}
+  group: >-
+    automerge-${{ github.event.workflow_run.pull_requests[0].number
+    || (github.event.workflow_run && format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch))
+    || (github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && format('{0}:{1}', github.event.pull_request.head.repo.full_name, github.event.pull_request.head.ref))
+    || github.event.pull_request.number
+    || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
   queue:
     # PR от Dependabot (ветки dependabot/...) в очередь не ставится: их сливает владелец по своему слову.
+    # Проход по расписанию — только в самом репозитории, не в его форках.
     if: >-
-      !startsWith(github.event.workflow_run.head_branch || github.event.pull_request.head.ref, 'dependabot/') &&
+      ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      github.repository == 'denII-sudo/rus-transcriber') ||
+      (!startsWith(github.event.workflow_run.head_branch || github.event.pull_request.head.ref, 'dependabot/') &&
       (github.event_name == 'pull_request_target' ||
       (github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success'))
+      github.event.workflow_run.conclusion == 'success')))
     runs-on: ubuntu-latest
+    # The owner's token is a secret of this environment only, which the owner limits to the branch
+    # main (docs/ci-automerge.md). pull_request_target, workflow_run and schedule run with ref main
+    # (the default branch); a dispatch may pick another branch or tag, and such a run, like a
+    # workflow from a PR branch, is not admitted to the environment. deployment: false - no
+    # deployment records.
+    environment:
+      name: automerge-update
+      deployment: false
     # watches the queued PR (WATCH_MINUTES) and waits for approved Tests runs
     timeout-minutes: 120
     permissions:
@@ -41,86 +70,208 @@ jobs:
       REPOSITORY: ${{ github.repository }}
       TESTED_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
       READY_PR: ${{ github.event.pull_request.number }}
+      SWEEP: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1' || '' }}
+      # Whose review counts as the code owner's (.github/CODEOWNERS names only the repository owner).
+      CODE_OWNER: ${{ github.repository_owner }}
     steps:
       # This privileged workflow deliberately does not check out or execute
-      # pull-request code. It only updates a behind PR branch or enables
-      # GitHub's built-in auto-merge after confirming the open PR matches the
-      # SHA whose Tests workflow just passed. An updated branch must pass Tests
-      # again before it can be merged. Branch protection remains responsible
-      # for the code-owner approval requirement.
+      # pull-request code. It only updates a behind PR branch, approves the
+      # Tests run on such an update, and enables GitHub's built-in auto-merge
+      # after confirming the open PR matches the SHA whose Tests workflow
+      # passed. An updated branch must pass Tests again before it can be
+      # merged. Branch protection remains responsible for the code-owner
+      # approval requirement.
+      #
+      # A branch is updated with the owner's fine-grained token from the
+      # AUTOMERGE_UPDATE_TOKEN secret of the automerge-update environment
+      # (this repository only; Contents and Pull requests: write; no Workflows). The update commit is then the owner's:
+      # its Tests run needs no approval, and its completion starts this
+      # workflow again, which queues the PR. The token is passed only to the
+      # update-branch call. Without the secret, or when GitHub refuses it,
+      # the branch is updated with GITHUB_TOKEN as before:
       #
       # The update commit is pushed by github-actions[bot]. Its pull_request
-      # run waits for manual approval ("first-time contributor" policy). For
-      # branches of this repository the update contains only main and the
-      # already tested branch, so this workflow approves that waiting run
-      # (actions: write) and enables auto-merge: GitHub merges only after the
-      # required "tests" check passes on the updated commit. (A workflow_dispatch
-      # run is not counted as the PR's required check, so it is not used.)
-      # Pull requests from forks keep the manual approval. Their branch update
-      # is refused when main changed files in .github/workflows (GITHUB_TOKEN
-      # has no "workflows" permission): then the PR gets one comment asking
-      # the author to merge main, and the job goes on with other PRs.
+      # run waits for manual approval ("first-time contributor" policy). The
+      # workflow approves that waiting run (actions: write) only when the
+      # commit is the update of the very head it asked to update: authored by
+      # github-actions[bot], committed and signed by GitHub, with two parents -
+      # that head, whose Tests passed, and a commit of main. (The same check,
+      # with the owner as author, guards queueing after an update with the
+      # owner's token.) The scheduled pass does not know which head a waiting
+      # update was made from and leaves such runs to a person. For a pull
+      # request from a fork the code owner must also have
+      # approved the tested head (or this update); otherwise the run keeps the
+      # manual approval. (A workflow_dispatch run is not counted as the PR's
+      # required check, so it is not used.) A fork branch update is refused
+      # when main changed files in .github/workflows (no token here has the
+      # "workflows" permission): when GitHub's answer has its known text about
+      # workflow files, the PR gets one comment asking the author to merge main. Auto-merge is
+      # enabled only for the checked head (--match-head-commit).
       #
-      # A run approved here does not trigger this workflow again when it
-      # finishes (events caused by GITHUB_TOKEN start no workflows). So the job
-      # waits for the approved run itself. Merges done by auto-merge start no
-      # workflows either, so a queued PR that falls behind because another PR
-      # merged first would wait forever: the job keeps watching the queued PR
-      # until it is merged or closed (up to WATCH_MINUTES) and repeats the
-      # update whenever it is behind (up to MAX_ROUNDS times).
+      # A run approved here - or by a person - does not trigger this workflow
+      # again when it finishes (its actor is github-actions[bot]; events caused
+      # by GITHUB_TOKEN start no workflows). So the job waits for the approved
+      # run itself. Merges done by auto-merge start no workflows either, so a
+      # queued PR that falls behind because another PR merged first would wait
+      # forever: the job keeps watching the queued PR until it is merged or
+      # closed (up to WATCH_MINUTES) and repeats the update whenever it is
+      # behind (up to MAX_ROUNDS times). The scheduled pass (SWEEP) does one
+      # step per open PR without watching and picks up what is left.
       - name: Update or queue the passing PR
         shell: bash
         env:
+          # Owner's token for update-branch only; empty when the secret is not set.
+          UPDATE_TOKEN: ${{ secrets.AUTOMERGE_UPDATE_TOKEN }}
           MAX_ROUNDS: "5"
           WATCH_MINUTES: "60"
         run: |
+          # The owner's token goes into an unexported shell variable and leaves the environment:
+          # only the update-branch call gets it (as GH_TOKEN), no other process sees it.
+          upd="${UPDATE_TOKEN:-}"
+          unset UPDATE_TOKEN
+
           pr_field() { gh pr view "$1" --repo "$REPOSITORY" --json "$2" --jq ".$2"; }
 
-          # Update a behind PR branch of this repository, approve the waiting
-          # Tests run on the update and wait for it. Prints the result.
-          update_and_test() {
-            local pr="$1" old head run_id
-            old="$(pr_field "$pr" headRefOid)"
-            echo "PR #${pr} is behind main; requesting a branch update."
-            gh pr update-branch "$pr" --repo "$REPOSITORY" || return 1
-            # The update is asynchronous: wait for the new head commit.
-            head="$old"
-            for _ in $(seq 1 30); do
-              head="$(pr_field "$pr" headRefOid)"
-              [ "$head" != "$old" ] && break
-              sleep 5
-            done
-            if [ "$head" = "$old" ]; then
-              echo "PR #${pr}: branch update did not appear in time; leaving it as is."
-              return 1
-            fi
-            echo "PR #${pr} updated to ${head}; approving its waiting Tests run."
-            run_id=""
-            for _ in $(seq 1 30); do
-              run_id="$(gh run list --repo "$REPOSITORY" --workflow tests.yml --commit "$head" \
-                --event pull_request --json databaseId,status,conclusion \
-                --jq '[.[] | select(.status == "action_required" or .conclusion == "action_required")][0].databaseId // empty')"
-              [ -n "$run_id" ] && break
-              sleep 5
-            done
-            if [ -z "$run_id" ]; then
-              echo "PR #${pr}: no Tests run waiting for approval on ${head}."
-              return 1
-            fi
-            if ! gh api -X POST "repos/${REPOSITORY}/actions/runs/${run_id}/approve" > /dev/null; then
-              echo "PR #${pr}: could not approve Tests run ${run_id}; approve it in the Actions tab."
-              return 1
-            fi
-            gh pr merge "$pr" --repo "$REPOSITORY" --auto --squash
-            if ! gh run watch "$run_id" --repo "$REPOSITORY" --exit-status > /dev/null; then
-              echo "PR #${pr}: Tests run ${run_id} did not succeed."
-              return 1
-            fi
-            echo "PR #${pr}: Tests passed on ${head}."
+          # Result of the latest pull_request Tests run on a commit: none, a status or a conclusion.
+          tests_result() {
+            gh run list --repo "$REPOSITORY" --workflow tests.yml --commit "$1" \
+              --event pull_request --limit 1 --json status,conclusion \
+              --jq '.[0] | if . == null then "none" elif .status != "completed" then .status else .conclusion end'
           }
 
-          # A fork branch cannot be updated by this token when main changed
-          # .github/workflows: ask the author once, in a PR comment.
+          # Is the PR head $2 behind main? Counted by compare, which does not depend on GitHub
+          # having recomputed the merge state; mergeStateStatus only if compare fails.
+          is_behind() {
+            local n
+            n="$(gh api "repos/${REPOSITORY}/compare/main...$2" --jq .behind_by 2>/dev/null)" || n=""
+            case "$n" in
+              ''|*[!0-9]*) [ "$(pr_field "$1" mergeStateStatus)" = "BEHIND" ] ;;
+              *) [ "$n" -gt 0 ] ;;
+            esac
+          }
+
+          # Enable auto-merge for PR $1 only while its head is $2, the checked commit:
+          # --match-head-commit makes GitHub refuse it for any other head (gh sends it as
+          # expectedHeadOid for auto-merge and for a direct merge of an already mergeable PR).
+          # Right after a change GitHub still computes mergeability; "--auto" fails on a clean PR
+          # if it is asked before that is known. A failure is reported only.
+          queue_pr() {
+            local state
+            for _ in $(seq 1 30); do
+              # an API error skips this PR (and, in the scheduled pass, only this PR)
+              if ! state="$(pr_field "$1" mergeStateStatus)"; then
+                echo "::warning::PR #$1: could not read its merge state; not queued."
+                return 0
+              fi
+              case "$state" in
+                UNKNOWN) sleep 2 ;;
+                *) break ;;
+              esac
+            done
+            if [ "$state" = "DRAFT" ] || [ "$(pr_field "$1" isDraft)" = "true" ]; then
+              echo "PR #$1 is a draft; not queued."
+              return 0
+            fi
+            if [ "$(pr_field "$1" headRefOid)" != "$2" ]; then
+              echo "PR #$1: head is no longer $2; not queued."
+              return 0
+            fi
+            gh pr merge "$1" --repo "$REPOSITORY" --auto --squash --match-head-commit "$2" ||
+              echo "::warning::PR #$1: could not enable auto-merge for $2."
+          }
+
+          # Did the code owner's latest deciding review approve exactly commit $2 of PR $1?
+          # All pages are read (reviews come oldest first); COMMENTED does not decide.
+          # reviewDecision is not used: GitHub leaves it empty on these PRs. An API error: no.
+          owner_approved() {
+            local decisions
+            decisions="$(gh api --paginate "repos/${REPOSITORY}/pulls/$1/reviews?per_page=100" --jq "
+              .[] | select(.user.login == \"${CODE_OWNER}\" and
+                (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\" or .state == \"DISMISSED\"))
+              | .state + \" \" + .commit_id")" || return 1
+            [ "${decisions##*$'\n'}" = "APPROVED $2" ]
+          }
+
+          # Do the files of PR $1 need the code owner's review? Conservatively, they do not only when
+          # every file is a .md outside .github/ and not one of the .md files .github/CODEOWNERS
+          # names; an incomplete or unreadable file list counts as needing review.
+          needs_owner_review() {
+            [ "$(gh pr view "$1" --repo "$REPOSITORY" --json files,changedFiles --jq '
+              if .changedFiles != (.files | length) then 1 else
+                [.files[].path | select((test("[.]md$") and (startswith(".github/") | not) and
+                  . != "AGENTS.md" and . != "CLAUDE.md" and . != "THIRD_PARTY_NOTICES.md") | not)]
+                | length end')" != "0" ]
+          }
+
+          # Is $1 the commit GitHub made by merging main into $2 for the token user $3? Author $3,
+          # committed and signed by GitHub, parents exactly $2 and a commit of main.
+          update_commit_ok() {
+            local info author committer verified parents p1 p2
+            info="$(gh api "repos/${REPOSITORY}/commits/$1" --jq '[.author.login // "-", .committer.login // "-",
+              (.commit.verification.verified | tostring), (.parents | length | tostring),
+              .parents[0].sha // "-", .parents[1].sha // "-"] | join(" ")')" || return 1
+            read -r author committer verified parents p1 p2 <<< "$info"
+            [ "$author" = "$3" ] && [ "$committer" = "web-flow" ] && [ "$verified" = "true" ] &&
+              [ "$parents" = "2" ] && [ "$p1" = "$2" ] || return 1
+            case "$(gh api "repos/${REPOSITORY}/compare/${p2}...main" --jq .status 2>/dev/null)" in
+              identical|ahead) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # PUT update-branch for PR $1 with expected head $2 and token $3. On failure UPDATE_ANSWER
+          # collects gh's whole stderr of every failed attempt in memory (to recognise the reason;
+          # never printed; the response body on stdout is not kept) and UPDATE_ERROR only its first
+          # line - the API message and HTTP status - for the log.
+          request_update() {
+            local err
+            if err="$(GH_TOKEN="$3" gh api -X PUT "repos/${REPOSITORY}/pulls/$1/update-branch" \
+                -f expected_head_sha="$2" 2>&1 > /dev/null)"; then
+              return 0
+            fi
+            UPDATE_ANSWER="${UPDATE_ANSWER}${err}"$'\n'
+            err="${err%%$'\n'*}"
+            UPDATE_ERROR="${err:0:200}"
+            return 1
+          }
+
+          # Ask GitHub to merge main into the branch of PR $1 whose head is $2 (expected_head_sha:
+          # a request for a head that already changed is refused): with the owner's token if it is
+          # set, otherwise or when it is refused with GITHUB_TOKEN. Sets UPDATE_HEAD and UPDATE_BY.
+          update_branch() {
+            local head
+            UPDATE_HEAD=""
+            UPDATE_BY=""
+            UPDATE_ERROR=""
+            UPDATE_ANSWER=""
+            if [ -n "$upd" ] && request_update "$1" "$2" "$upd"; then
+              UPDATE_BY="owner"
+            else
+              if [ -n "$upd" ]; then
+                echo "::warning::PR #$1: update with AUTOMERGE_UPDATE_TOKEN refused (expired or missing rights?): ${UPDATE_ERROR}"
+                echo "Trying the Actions token."
+              fi
+              request_update "$1" "$2" "$GH_TOKEN" || return 1
+              UPDATE_BY="actions"
+            fi
+            UPDATE_ERROR=""
+            UPDATE_ANSWER=""
+            for _ in $(seq 1 30); do
+              # a failed read gives no SHA: keep waiting rather than take it for a new head
+              head="$(pr_field "$1" headRefOid)" || head=""
+              if [ -n "$head" ] && [ "$head" != "$2" ]; then
+                UPDATE_HEAD="$head"
+                return 0
+              fi
+              sleep 5
+            done
+            echo "PR #$1: branch update did not appear in time; leaving it as is."
+            return 1
+          }
+
+          # A fork branch cannot be updated by these tokens when main changed .github/workflows.
+          # When GitHub's answer looks like that, ask the author once, in a PR comment (a fixed
+          # text: the answer itself stays in the job log).
           fork_update_refused() {
             local pr="$1" marker="<!-- automerge: fork update refused -->" body
             # count with --jq, not "| grep -q": with pipefail an early grep exit fails gh
@@ -128,15 +279,214 @@ jobs:
                 --jq "[.comments[].body | select(contains(\"${marker}\"))] | length")" != "0" ]; then
               return 0
             fi
-            body="${marker}"$'\n'"Автослияние не может подтянуть main в ветку этого PR: в main менялись файлы .github/workflows, а токену GitHub Actions менять их в ветке форка нельзя. Влейте, пожалуйста, свежий main в свою ветку (или нажмите «Update branch»): после проверок PR встанет в очередь как обычно."$'\n\n'"Auto-merge cannot update this branch: main changed files in .github/workflows, which the Actions token may not push to a fork. Please merge the latest main into your branch (or use Update branch)."
+            body="${marker}"$'\n'"Автослияние не смогло подтянуть main в ветку этого PR — вероятно, из-за изменений в .github/workflows: токенам автослияния менять эти файлы в ветке форка нельзя. Влейте, пожалуйста, свежий main в свою ветку (или нажмите «Update branch»): после проверок PR встанет в очередь как обычно."$'\n\n'"Auto-merge could not update this branch, probably because main changed files in .github/workflows, which its tokens may not push to a fork. Please merge the latest main into your branch (or use Update branch)."
             gh pr comment "$pr" --repo "$REPOSITORY" --body "$body"
           }
 
+          # Why did the update of PR $1 (head $2) fail? Only a refusal with GitHub's known text about
+          # workflow files ("... to create or update workflow ...") gets a comment for the author.
+          update_failed() {
+            local pr="$1" fork="$3" head modify
+            head="$(pr_field "$pr" headRefOid)" || head=""
+            modify="$(pr_field "$pr" maintainerCanModify)" || modify=""
+            if [ -z "$head" ]; then
+              echo "::warning::PR #${pr}: branch update failed and the PR could not be read: ${UPDATE_ERROR}"
+            elif [ "$head" != "$2" ]; then
+              echo "PR #${pr}: a new commit arrived; its own Tests run takes over."
+            elif [ "$(pr_field "$pr" mergeable)" = "CONFLICTING" ]; then
+              echo "::warning::PR #${pr}: conflicts with main; the author has to merge main."
+            elif [ -z "$fork" ]; then
+              echo "::warning::PR #${pr}: branch update refused: ${UPDATE_ERROR}"
+            elif [ "$modify" = "false" ]; then
+              echo "::warning::PR #${pr}: the author does not allow edits by maintainers; the branch cannot be updated here."
+            elif [ "$modify" != "true" ]; then
+              echo "::warning::PR #${pr}: fork branch update refused (edits by maintainers unknown): ${UPDATE_ERROR}"
+            else
+              case "$UPDATE_ANSWER" in
+                *"to create or update workflow"*)
+                  echo "::warning::PR #${pr}: fork branch update refused, probably because of workflow files: ${UPDATE_ERROR}"
+                  fork_update_refused "$pr" || true
+                  ;;
+                *)
+                  echo "::warning::PR #${pr}: fork branch update refused: ${UPDATE_ERROR}"
+                  ;;
+              esac
+            fi
+          }
+
+          # A Tests run waits for approval on $2, the head of PR $1 and the update of $3 made here
+          # by GITHUB_TOKEN (checked by update_commit_ok); $4 non-empty: from a fork, which also
+          # needs the code owner's approval of $3 or $2. Sets APPROVED_RUN.
+          approve_update_run() {
+            local pr="$1" head="$2" p1="$3" fork="$4" head_repo run_id
+            APPROVED_RUN=""
+            if [ -n "$fork" ] && ! owner_approved "$pr" "$p1" && ! owner_approved "$pr" "$head"; then
+              echo "PR #${pr}: Tests on ${head} wait for approval; it is given here after the code owner approves the PR (or approve it in the Actions tab)."
+              return 1
+            fi
+            head_repo="$(gh pr view "$pr" --repo "$REPOSITORY" --json headRepositoryOwner,headRepository \
+              --jq '.headRepositoryOwner.login + "/" + .headRepository.name')"
+            run_id=""
+            for _ in $(seq 1 30); do
+              run_id="$(gh api "repos/${REPOSITORY}/actions/workflows/tests.yml/runs?head_sha=${head}&event=pull_request" \
+                --jq "[.workflow_runs[] | select(.status == \"action_required\" or .status == \"waiting\" or .conclusion == \"action_required\")
+                  | select(.actor.login == \"github-actions[bot]\" and .head_repository.full_name == \"${head_repo}\")][0].id // empty")"
+              [ -n "$run_id" ] && break
+              sleep 5
+            done
+            if [ -z "$run_id" ]; then
+              echo "PR #${pr}: no Tests run waiting for approval on ${head}."
+              return 1
+            fi
+            # The last check before approving: nothing was pushed after the update.
+            if [ "$(pr_field "$pr" headRefOid)" != "$head" ]; then
+              echo "PR #${pr}: a new commit arrived; Tests run ${run_id} is not approved."
+              return 1
+            fi
+            if [ -n "$fork" ] && ! owner_approved "$pr" "$head"; then
+              echo "PR #${pr}: the code owner's approval did not carry over to ${head}; manual approval."
+              return 1
+            fi
+            if ! gh api -X POST "repos/${REPOSITORY}/actions/runs/${run_id}/approve" > /dev/null; then
+              echo "PR #${pr}: could not approve Tests run ${run_id}; approve it in the Actions tab."
+              return 1
+            fi
+            echo "PR #${pr}: approved Tests run ${run_id} on ${head}."
+            APPROVED_RUN="$run_id"
+          }
+
+          # Update the behind PR $1 (head $2) and queue it. After an update with the owner's token
+          # the Tests run on it starts this workflow again: returns 1 to stop watching. After an
+          # update with GITHUB_TOKEN: approve the waiting Tests run on it and, unless this is the
+          # scheduled pass, wait for it. Sets UPDATED_HEAD.
+          update_and_test() {
+            local pr="$1" old="$2" fork="$3" head author
+            UPDATED_HEAD=""
+            echo "PR #${pr} is behind main; requesting a branch update."
+            if ! update_branch "$pr" "$old"; then
+              update_failed "$pr" "$old" "$fork"
+              return 1
+            fi
+            head="$UPDATE_HEAD"
+            echo "PR #${pr} updated to ${head} (token: ${UPDATE_BY})."
+            author="github-actions[bot]"
+            [ "$UPDATE_BY" = "actions" ] || author="$CODE_OWNER"
+            # Before queueing: the new head must be exactly this update of the checked head $old.
+            if ! update_commit_ok "$head" "$old" "$author"; then
+              echo "PR #${pr}: ${head} is not the update of ${old} by ${author}; not queued, its own Tests run takes over."
+              return 1
+            fi
+            # GitHub merges only after "tests" passes on the new head and the review requirement is met.
+            queue_pr "$pr" "$head"
+            if [ "$UPDATE_BY" = "owner" ]; then
+              echo "PR #${pr}: Tests on ${head} need no approval; their completion queues the PR again."
+              return 1
+            fi
+            approve_update_run "$pr" "$head" "$old" "$fork" || return 1
+            # The scheduled pass does not wait: the next pass queues the PR once the run passed.
+            [ -z "$SWEEP" ] || return 0
+            if ! gh run watch "$APPROVED_RUN" --repo "$REPOSITORY" --exit-status > /dev/null; then
+              echo "PR #${pr}: Tests run ${APPROVED_RUN} did not succeed."
+              return 1
+            fi
+            echo "PR #${pr}: Tests passed on ${head}."
+            UPDATED_HEAD="$head"
+          }
+
+          # Queue the open PR $1 whose head $2 passed Tests; update it while it is behind and
+          # watch it until it is merged or closed. The scheduled pass does one step only.
+          handle_pr() {
+            local pr="$1" tested="$2" fork="" rounds=0 deadline state head
+            [ "$(pr_field "$pr" isCrossRepository)" = "false" ] || fork=1
+            if [ -n "$SWEEP" ]; then
+              if ! is_behind "$pr" "$tested"; then
+                queue_pr "$pr" "$tested"
+              elif [ "$(gh pr view "$pr" --repo "$REPOSITORY" --json author --jq .author.login)" != "$CODE_OWNER" ] &&
+                  needs_owner_review "$pr" && ! owner_approved "$pr" "$tested"; then
+                # An update starts a full Tests run; wait for the code owner instead of repeating it.
+                echo "PR #${pr} is behind main and waits for the code owner's approval."
+              else
+                update_and_test "$pr" "$tested" "$fork" || true
+              fi
+              return 0
+            fi
+            if ! is_behind "$pr" "$tested"; then
+              queue_pr "$pr" "$tested"
+            fi
+            deadline=$((SECONDS + WATCH_MINUTES * 60))
+            while [ "$SECONDS" -lt "$deadline" ]; do
+              state="$(pr_field "$pr" state)"
+              if [ "$state" != "OPEN" ]; then
+                echo "PR #${pr}: ${state}."
+                break
+              fi
+              if [ "$(pr_field "$pr" isDraft)" = "true" ]; then
+                echo "PR #${pr} is a draft; stopped watching it."
+                break
+              fi
+              head="$(pr_field "$pr" headRefOid)"
+              if [ "$head" != "$tested" ]; then
+                echo "PR #${pr}: new commit ${head}; its own Tests run takes over."
+                break
+              fi
+              if is_behind "$pr" "$head"; then
+                rounds=$((rounds + 1))
+                if [ "$rounds" -gt "$MAX_ROUNDS" ]; then
+                  echo "PR #${pr}: still behind after ${MAX_ROUNDS} updates; leaving it as is."
+                  break
+                fi
+                update_and_test "$pr" "$head" "$fork" || break
+                tested="$UPDATED_HEAD"
+                continue
+              fi
+              sleep 30
+            done
+          }
+
+          check_number() {
+            case "$1" in
+              ''|*[!0-9]*)
+                echo "Skipping unexpected pull-request number."
+                exit 1
+                ;;
+            esac
+          }
+
+          if [ -n "$SWEEP" ]; then
+            # One pass over open non-draft PRs (Dependabot PRs are merged by the owner's word).
+            list="$(gh pr list --repo "$REPOSITORY" --state open --base main --limit 1000 \
+              --json number,headRefOid,isDraft,headRefName \
+              --jq '.[] | select(.isDraft == false and (.headRefName | startswith("dependabot/") | not)) | "\(.number) \(.headRefOid)"')"
+            entries=()
+            if [ -n "$list" ]; then
+              mapfile -t entries <<< "$list"
+            fi
+            # for over an array, not while-read: commands inside the loop must not consume the list
+            for entry in "${entries[@]}"; do
+              read -r pr head <<< "$entry"
+              check_number "$pr"
+              # an API error skips this PR, not the rest of the pass
+              result="$(tests_result "$head")" || result="unreadable"
+              case "$result" in
+                success)
+                  handle_pr "$pr" "$head"
+                  ;;
+                action_required|waiting)
+                  # Which head this update was made from is not known here: no approval.
+                  echo "PR #${pr}: Tests on ${head} wait for approval; approve them in the Actions tab."
+                  ;;
+                *)
+                  echo "PR #${pr}: Tests ${result} on ${head}; nothing to do."
+                  ;;
+              esac
+            done
+            echo "Checked ${#entries[@]} open pull requests."
+            exit 0
+          fi
+
           if [ -n "$READY_PR" ]; then
             # Marked ready: go on only if Tests already passed on exactly this commit.
-            result="$(gh run list --repo "$REPOSITORY" --workflow tests.yml --commit "$TESTED_SHA" \
-              --event pull_request --limit 1 --json status,conclusion \
-              --jq '.[0] | if . == null then "none" elif .status != "completed" then .status else .conclusion end')"
+            result="$(tests_result "$TESTED_SHA")"
             case "$result" in
               success) ;;
               queued|in_progress|waiting|pending|requested)
@@ -148,14 +498,6 @@ jobs:
                 exit 0
                 ;;
             esac
-            # Right after the change GitHub still computes mergeability; "--auto" fails on a
-            # clean PR if it is asked before that is known.
-            for _ in $(seq 1 30); do
-              case "$(pr_field "$READY_PR" mergeStateStatus)" in
-                UNKNOWN|DRAFT) sleep 2 ;;
-                *) break ;;
-              esac
-            done
           fi
 
           prs="$(gh pr list --repo "$REPOSITORY" --state open --base main --limit 1000 \
@@ -163,53 +505,13 @@ jobs:
             --jq ".[] | select(.headRefOid == \"${TESTED_SHA}\" and .isDraft == false) | .number")"
           if [ -z "$prs" ]; then
             # Draft PRs are left alone: GitHub refuses auto-merge for drafts.
-            # Marking a PR ready for review starts this workflow again (pull_request_target).
+            # Marking a PR ready for review starts this workflow again (pull_request_target, if the
+            # Actions event policy allows it; otherwise the scheduled pass picks the PR up).
             echo "No open non-draft pull request for tested commit ${TESTED_SHA}."
             exit 0
           fi
           # for, not while-read: commands inside the loop must not consume the list
           for pr in $prs; do
-            case "$pr" in
-              ''|*[!0-9]*)
-                echo "Skipping unexpected pull-request number."
-                exit 1
-                ;;
-            esac
-            if [ "$(pr_field "$pr" isCrossRepository)" != "false" ]; then
-              if [ "$(pr_field "$pr" mergeStateStatus)" = "BEHIND" ]; then
-                echo "PR #${pr} comes from a fork; requesting a branch update."
-                if gh pr update-branch "$pr" --repo "$REPOSITORY"; then
-                  echo "Tests on the update needs manual approval."
-                else
-                  echo "::warning::PR #${pr}: fork branch update refused (main changed workflow files?)."
-                  fork_update_refused "$pr" || true
-                fi
-              else
-                gh pr merge "$pr" --repo "$REPOSITORY" --auto --squash
-              fi
-              continue
-            fi
-            if [ "$(pr_field "$pr" mergeStateStatus)" != "BEHIND" ]; then
-              gh pr merge "$pr" --repo "$REPOSITORY" --auto --squash
-            fi
-            # Watch the PR until it is merged or closed.
-            rounds=0
-            deadline=$((SECONDS + WATCH_MINUTES * 60))
-            while [ "$SECONDS" -lt "$deadline" ]; do
-              state="$(pr_field "$pr" state)"
-              if [ "$state" != "OPEN" ]; then
-                echo "PR #${pr}: ${state}."
-                break
-              fi
-              if [ "$(pr_field "$pr" mergeStateStatus)" = "BEHIND" ]; then
-                rounds=$((rounds + 1))
-                if [ "$rounds" -gt "$MAX_ROUNDS" ]; then
-                  echo "PR #${pr}: still behind after ${MAX_ROUNDS} updates; leaving it as is."
-                  break
-                fi
-                update_and_test "$pr" || break
-                continue
-              fi
-              sleep 30
-            done
+            check_number "$pr"
+            handle_pr "$pr" "$TESTED_SHA"
           done

@@ -379,26 +379,53 @@ class MergeTests(unittest.TestCase):
                          {"Спикер 1": "Анна", "Спикер 2": "Анна", "Спикер 3": "Борис"})
         self.assertEqual(got["Спикер 2"][1], 0.7)     # сходство 0,70 при пороге MATCH_MIN = 0,50
 
-    def test_main_merges_the_labels_and_records_the_pairing_only_in_quality_match(self):
+    def test_main_merges_the_labels_and_records_the_pairing_in_quality_match(self):
         out = run_main(None)
         self.addCleanup(out.cleanup)
         cap = out.captured
         self.assertEqual([t["label"] for t in cap["turns"]], ["Спикер 1", "Спикер 1", "Спикер 3", "Спикер 1"])
         self.assertEqual({l: m["name"] for l, m in cap["quality"]["match"].items()},
                          {"Спикер 1": "Анна", "Спикер 2": "Анна", "Спикер 3": "Борис"})
-        self.assertNotIn("Спикер 2", out.md)          # в тексте стенограммы кластера нет (слит)
+        self.assertNotIn("Спикер 2", out.md)
+        self.assertEqual(out.data["review"], [])
 
-    @unittest.expectedFailure
-    def test_merge_of_two_clusters_is_visible_to_the_human(self):
-        """Д2 (подтверждено прогоном): реплика другого человека (кластер «Спикер 2», сходство с Анной 0,70)
-        становится репликами Анны без пометки: ни сомнительного места, ни строки в шапке, ни карточки;
-        group_doubt срабатывает только когда узнано меньше половины речи. Запись о слиянии — лишь
-        quality.match в JSON. Ожидание: слитый кластер назван там, где человек читает стенограмму."""
+    def test_merge_of_two_clusters_is_visible_as_initial_attribution(self):
         out = run_main(None)
         self.addCleanup(out.cleanup)
-        header = out.md.split("**[", 1)[0]
-        self.assertIn("Спикер 2", header)
-        self.assertEqual(out.data["review"], [])      # сейчас сомнений нет; ожидаем хотя бы одно
+        expected = "Исходные имена и число групп до ручных правок: «Анна» — 2."
+        self.assertIn(expected, out.md.partition("**[")[0])
+        self.assertIn(expected, out.read_md.partition("**[")[0])
+
+        job = "recording:" + out.status["recording_id"]
+        with mock.patch.object(settings.paths, "STATE_DB", out.db):
+            saved = core.read_transcript(job, "md", extra=True)
+            quality = json.loads(core.read_transcript(job, "json", extra=True))["transcript"]["quality"]
+            renamed, unknown = transcript.rename(out.status["json"], None, {"Анна": "Вера"})
+            rendered = core.read_transcript(job, "md")
+            saved_after = core.read_transcript(job, "md", extra=True)
+        self.assertIn(expected, saved)
+        self.assertEqual(quality["merged_speaker_cluster_counts"], {"Анна": 2})
+        self.assertNotIn("match", quality)
+        self.assertNotIn("cluster_sims", quality)
+        self.assertIn(expected, saved_after)
+        self.assertIn("Вера", saved_after)
+        self.assertEqual(unknown, [])
+        self.assertTrue(renamed["names_confirmed"])
+        self.assertEqual(renamed["quality"]["match"], out.data["quality"]["match"])
+        self.assertIn(expected, transcript.render_md(renamed).partition("**[")[0])
+        header, _, replies = rendered.partition("**[")
+        self.assertIn(expected, header)
+        self.assertNotIn("Спикер 2", header)
+        self.assertIn("Вера", replies)
+        self.assertNotIn("Спикер 2", replies)
+
+    def test_notice_is_absent_for_missing_or_distinct_matches(self):
+        data = {"file": "synthetic.wav", "duration": "00:00:01", "speakers": [], "segments": []}
+        quality = ({}, {"match": []}, {"match": {"Спикер 1": {"name": "Анна"}, "Спикер 2": {"name": "Борис"}}})
+        for fields in quality:
+            with self.subTest(fields=fields):
+                rendered = transcript.render_md({**data, "quality": fields})
+                self.assertNotIn("несколько групп реплик получили одно имя", rendered)
 
 
 def gender_segment(speaker, text, sims):

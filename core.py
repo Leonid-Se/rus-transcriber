@@ -1146,9 +1146,15 @@ def build_review_pack(job_id, items=None, rebuild=False):
     jp = _done_json(job_id)["json"]
     if items is None:
         data = transcript.load(jp)
-        items = [{"id": it["id"], "question": "Проверьте текст и говорящего. При необходимости введите свой ответ.",
-                  "options": [{"label": "Оставить как есть", "decision": {}}]}
-                 for it in data.get("review", []) if transcript.place_unresolved(it)]
+        items = []
+        for place in data.get("review", []):
+            if not transcript.place_unresolved(place):
+                continue
+            card = {"id": place["id"], "question": "Проверьте текст и говорящего. При необходимости введите свой ответ.",
+                    "options": [{"label": "Оставить как есть", "decision": {}}]}
+            if place.get("merged_voice") and place.get("reasons") == ["voice"]:
+                card["question"] = "Кто говорит в этом фрагменте? Прослушайте клип и укажите имя."
+            items.append(card)
     other = None
     if not rebuild and P.manifest(jp):
         try:

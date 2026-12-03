@@ -1111,6 +1111,10 @@ def review_items(segments, min_gap_words=1, missed=None, name_of=None):
                           "reasons": reasons,
                           "voices": dict(sorted(((n, round(v, 2)) for n, v in sims.items()), key=lambda x: -x[1])),
                           "conf_min": round(min(w.get("c", 1.0) for w in span), 2)})
+            voice_words = [w for w in span if "voice" in w.get("flags", ())]
+            if voice_words and all(w.get("merged_voice") for w in voice_words):
+                items[-1]["merged_voice"] = True
+                items[-1]["note"] = "Этот отрезок включает реплики из группы, объединённой с другой под одним именем."
             k = j + 1
         for g in seg.get("gender_flag", []):
             items.append({"id": f"r{len(items) + 1}", "seg": si, "w1": 0, "w2": len(ws), "t": seg["start"],

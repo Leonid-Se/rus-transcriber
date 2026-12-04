@@ -222,6 +222,7 @@ def apply_plan(json_path, markdown):
     (core.refresh_unapplicable_cards, только хранение в базе); blocked — нужно действие человека (ответ за словами места, ответы двух
     карточек на одни слова: не впишется ни один)."""
     import transcript as T
+    import vocab
     man = P.manifest(json_path) or {}
     items = {it.get("id"): it for it in man.get("items") or []}
     store = P.answers_state(json_path, {"answers": {}})
@@ -251,6 +252,7 @@ def apply_plan(json_path, markdown):
     if not waiting:
         return {"rows": []}
     data = T.load(json_path)
+    priority_context = vocab.priority_context(data)
     places = {r.get("id"): r for r in data.get("review") or []}
     partners = {}
     for conflict in P.preflight_answers(json_path, markdown, decisions, free):
@@ -279,7 +281,7 @@ def apply_plan(json_path, markdown):
             if guard != P.FREE_OUTSIDE and aid in places:   # будет ли новая редакция (append_cards)
                 q = {k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note")
                      if items[aid].get(k) is not None}
-                new, _ = P._card(T, data, places[aid], {**q, "id": aid})
+                new, _ = P._card(T, data, places[aid], {**q, "id": aid}, priority_context)
                 renew = new is not None and not P._same_question(items[aid], new)
             rows.append({**row, "group": "refresh" if renew else "blocked", "why": guard})
             continue

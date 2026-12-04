@@ -331,9 +331,11 @@ def contradiction_cards(json_path, ids, why="противоречие"):
     return out
 
 
-def _card(T, data, it, q):
+def _card(T, data, it, q, context):
     """Карточка пакета для места it по вопросу q — без клипа; одна для build и upsert_cards.
     -> (карточка, (t1, t2)) или (None, причина пропуска)."""
+    from priority import card_priority
+
     opts = q.get("options") or []
     gap = T.gap_interval(it) if T.is_gap_place(it) else None
     contradiction = T.contradiction_pending(it)
@@ -392,7 +394,7 @@ def _card(T, data, it, q):
         "question": question,
         "options": [{"label": str(o.get("label", "")), "decision": o.get("decision") or {}} for o in opts],
         "recommended": None if it.get("asr_problem") or gap or contradiction else q.get("recommended"),
-        "note": note}
+        "note": note, "priority": card_priority(it, context)}
     if contradiction:
         # варианты привязаны к словам, которые видел человек: ответ сверяется с ними при «Применить»
         manifest_item["seen_fp"] = _seen_fp(data, it)
@@ -520,6 +522,8 @@ def build(json_path, items, base_url_note=None):
 
 
 def _build_pack(json_path, items, T, data, src, review, pd, clips_dir):
+    import vocab
+    context = vocab.priority_context(data)
     out, skipped = [], []
     listed = {q.get("id") for q in items}
     items = list(items) + [{"id": i["id"]} for i in data.get("review") or []
@@ -529,7 +533,7 @@ def _build_pack(json_path, items, T, data, src, review, pd, clips_dir):
         if not it:
             skipped.append({"id": q.get("id"), "why": "нет такого места"})
             continue
-        manifest_item, times = _card(T, data, it, q)
+        manifest_item, times = _card(T, data, it, q, context)
         if manifest_item is None:
             skipped.append({"id": it["id"], "why": times})
             continue
@@ -895,6 +899,8 @@ def _source_refresh(T, place, state, aid, stale):
 def _append_plan(T, data, man, store, cards, only=None, stale=frozenset()):
     """Какие карточки дописать или обновить. stale — карточки без версии стенограммы в базе (В-2).
     -> ([(вопрос, карточка, (t1, t2))], skipped)."""
+    import vocab
+    context = vocab.priority_context(data)
     review = {it["id"]: it for it in data.get("review") or []}
     in_pack = {it.get("id") for it in man.get("items") or []}
     states = answer_states_of(store, man)
@@ -925,7 +931,7 @@ def _append_plan(T, data, man, store, cards, only=None, stale=frozenset()):
                                                   "соберите новый пакет (rebuild=true)"})
                 continue
             room -= 1
-        new, times = _card(T, data, it, q)
+        new, times = _card(T, data, it, q, context)
         if new is None:
             skipped.append({"id": aid, "why": times})
             continue
@@ -1057,6 +1063,8 @@ def _upsert_cards_locked(json_path, cards, why, only_if=None, reverted=frozenset
     pd = pack_dir(json_path)
     clips_rel = _pack_clips_dir(man)
     src = Path(data.get("file") or "")
+    import vocab
+    context = vocab.priority_context(data)
     review = {it["id"]: it for it in data.get("review") or []}
     items = list(man.get("items") or [])
     index = {it.get("id"): n for n, it in enumerate(items)}
@@ -1076,7 +1084,7 @@ def _upsert_cards_locked(json_path, cards, why, only_if=None, reverted=frozenset
         if only_if is not None and not only_if(store, aid):
             rep.setdefault("not_due", []).append(aid)
             continue
-        new, times = _card(T, data, it, q)
+        new, times = _card(T, data, it, q, context)
         if new is None:
             rep["skipped"].append({"id": aid, "why": times})
             continue

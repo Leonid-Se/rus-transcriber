@@ -87,13 +87,14 @@ class MergedVoiceReviewTests(unittest.TestCase):
                                             ("Уточнение", "Уточнение")):
                 with self.subTest(note=override):
                     custom, _ = review_pack._card(
-                        transcript, data, data["review"][0], {**question, "note": override})
+                        transcript, data, data["review"][0], {**question, "note": override}, None)
                     self.assertEqual(custom["answer_mode"], "speaker")
                     self.assertEqual(custom["note"], expected_note)
 
             mixed, _ = review_pack._card(
                 transcript, data, {**data["review"][0], "reasons": ["asr", "voice"]},
-                {"question": "Какие слова произнесены?", "options": [{"label": "Оставить как есть", "decision": {}}]})
+                {"question": "Какие слова произнесены?",
+                 "options": [{"label": "Оставить как есть", "decision": {}}]}, None)
             self.assertNotIn("answer_mode", mixed)
             self.assertEqual(mixed["question"], "Какие слова произнесены?")
             self.assertEqual(mixed["note"], card["note"])

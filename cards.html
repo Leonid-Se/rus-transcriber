@@ -45,6 +45,7 @@ button.chip[aria-pressed="true"]{background:var(--fg);color:var(--bg);border-col
 mark{background:var(--mark);color:var(--mark-ink);padding:0 2px;border-radius:2px}
 audio{width:100%;height:36px}
 .q{font-weight:600;margin:0}
+.priority{color:var(--muted);margin:0}
 .opts{display:grid;gap:6px}
 .opt:disabled{opacity:.55;cursor:not-allowed}
 .opt{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:flex-start;text-align:left;width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--fg);font:inherit;cursor:pointer}
@@ -734,10 +735,14 @@ audio{width:100%;height:36px}
     if (hasConflict(it)) { const w = document.createElement("span"); w.className = "m conflict"; w.textContent = CONFLICT_TEXT; box.append(w); }
     return box;
   }
+  function priorityText(it) {
+    return it.priority?.label && it.priority?.reason ? `Приоритет: ${it.priority.label}. ${it.priority.reason}` : "";
+  }
   function speak(it) {
     if (!("speechSynthesis" in window)) return;
     speechSynthesis.cancel();
-    const text = `${it.question} ` + it.options.map((o, k) => `Вариант ${k + 1}: ${o.label}.`).join(" ")
+    const priority = priorityText(it);
+    const text = (priority ? `${priority} ` : "") + `${it.question} ` + it.options.map((o, k) => `Вариант ${k + 1}: ${o.label}.`).join(" ")
       + (it.recommended != null ? ` Рекомендую вариант ${it.recommended + 1}.` : "");
     const u = new SpeechSynthesisUtterance(text); u.lang = "ru-RU";
     const v = speechSynthesis.getVoices().find(v => /^ru/i.test(v.lang)); if (v) u.voice = v;
@@ -1097,7 +1102,13 @@ audio{width:100%;height:36px}
     c.append(ctx);
 
     const stale = cannotApply(it, a);
-    const q = document.createElement("p"); q.className = "q"; q.textContent = it.question; if (!stale) c.append(q);
+    if (!stale) {
+      const priority = priorityText(it);
+      if (priority) {
+        const p = document.createElement("p"); p.className = "priority"; p.textContent = priority; c.append(p);
+      }
+      const q = document.createElement("p"); q.className = "q"; q.textContent = it.question; c.append(q);
+    }
     if ((it.history || []).length) c.append(historyNote(it));
     if (it.automation_diagnostic) {
       const d = it.automation_diagnostic, candidate = d.candidate || {}, interval = d.speech_interval || {};

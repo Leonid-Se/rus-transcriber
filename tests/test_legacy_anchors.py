@@ -857,8 +857,8 @@ class RepairReview(Case):
         не трогает такое место, оба ответа на месте; другое место записи ремонтируется."""
         real = review_pack._card
 
-        def card(T, data, it, q):
-            return (None, "нужно 1–4 варианта") if it.get("id") == "r1" else real(T, data, it, q)
+        def card(T, data, it, q, context):
+            return (None, "нужно 1–4 варианта") if it.get("id") == "r1" else real(T, data, it, q, context)
         with record() as (jp, md, version, _db, _rid):
             self.as_before_fix(jp, md, version, "r1", option=1)
             self.answer(jp, version, "r1", option=0)

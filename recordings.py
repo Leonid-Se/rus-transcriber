@@ -925,16 +925,24 @@ def _materialize_conspects_locked(store, recording_id):
     return completed, damaged
 
 
+def transcript_document(payload):
+    """Восстановить поля стенограммы, отдельно сохранённые в quality.runtime."""
+    transcript = dict(payload)
+    quality = transcript.get("quality")
+    if isinstance(quality, dict) and "runtime" in quality:
+        quality = dict(quality)
+        runtime = quality.pop("runtime")
+        transcript["quality"] = quality
+        if isinstance(runtime, dict):
+            transcript.update(runtime)
+    return transcript
+
+
 def load_recording(store, recording_id):
     """Прочитать текущую согласованную пару и ссылки документов без job-файла."""
     current = store.get_current(recording_id)
-    transcript = copy.deepcopy(current["transcript"]["payload"])
+    transcript = transcript_document(copy.deepcopy(current["transcript"]["payload"]))
     review = copy.deepcopy(current["review"]["payload"])
-    quality = transcript.get("quality")
-    if isinstance(quality, dict):
-        runtime = quality.pop("runtime", None)
-        if isinstance(runtime, dict):
-            transcript.update(runtime)
     data = {**transcript, **review,
             "recording_id": recording_id,
             "source_revision": current["transcript"]["revision"],

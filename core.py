@@ -746,9 +746,11 @@ def workflow_change_policy(request_id, policy, expected_revision):
 
 def workflow_questions(request_id):
     """Показать ограниченный пакет добровольных уточнений без автоматического ответа."""
+    import priority
     import recordings
     import storage
     import transcript
+    import vocab
     import workflow
     store = recordings.open_store()
     try:
@@ -771,7 +773,13 @@ def workflow_questions(request_id):
                                      "WHERE request_id=? ORDER BY slot", (request_id,)).fetchall()
             seen = {slot["question_id"] for slot in slots}
             next_slot = max((slot["slot"] for slot in slots), default=0)
-            for item in items:
+            candidates = ()
+            if next_slot < budget:
+                document = recordings.transcript_document(current["transcript"]["payload"])
+                context = vocab.priority_context(document)
+                candidates = sorted((item for item in items if item["id"] not in seen),
+                                    key=lambda item: priority.LEVELS.index(priority.assess(item, context)["level"]))
+            for item in candidates:
                 if next_slot >= budget:
                     break
                 if item["id"] not in seen:

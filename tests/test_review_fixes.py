@@ -926,6 +926,60 @@ class ReviewList(unittest.TestCase):
         self.assertEqual(T.review_list(c.json, limit=1)["next_offset"], 1)
 
 
+    def test_priority_mode_filters_then_sorts_all_items_before_pagination(self):
+        import core
+        import rt
+        import server
+
+        review = [item("r1", 0.0, 0.2, "Анна", "слово", ("conf",)),
+                  item("r2", 1.0, 1.2, "Анна", "было", ("voice",)),
+                  {**item("r3", 2.0, 4.5, "Анна", "", ("missed",)), "status": "resolved"},
+                  item("r4", 5.0, 5.2, "Анна", "ещё", ("voice",)),
+                  item("r5", 6.0, 8.5, "Анна", "", ("missed",))]
+        c = Case([seg("Анна", W("слово было ещё", 0.0))], review)
+        with mock.patch.object(core, "_done_json", return_value={"json": str(c.json)}):
+            normal = core.review_items("demo", limit=2)
+            self.assertEqual([row["id"] for row in normal["items"]], ["r1", "r2"])
+            self.assertNotIn("order", normal)
+            with mock.patch.object(rt, "out") as print_result:
+                rt.main(["review", "demo", "--order", "priority", "--limit", "2"])
+            first, = print_result.call_args.args
+            self.assertEqual([row["id"] for row in first["items"]], ["r5", "r2"])
+            self.assertEqual(first["order"], "priority")
+            self.assertEqual(first["total"], 4)
+            self.assertEqual(first["by_reason"], normal["by_reason"])
+            second = json.loads(server.review_items("demo", offset=first["next_offset"], limit=2,
+                                                   brief=True, order="priority"))
+            self.assertEqual([row["id"] for row in second["items"]], ["r4", "r1"])
+            self.assertNotIn("next_offset", second)
+            filtered = core.review_items("demo", reasons="voice", order="priority")
+            self.assertEqual([row["id"] for row in filtered["items"]], ["r2", "r4"])
+
+    def test_priority_mode_uses_recording_vocabulary(self):
+        import core
+
+        with tempfile.TemporaryDirectory(dir=_TMP) as temp:
+            path = Path(temp) / "vocab.json"
+            path.write_text(json.dumps({"group": "demo", "terms": ["Лисицын"]}), encoding="utf-8")
+            data = {
+                "file": str(Path(temp) / "synthetic.wav"), "duration": "00:00:02", "speakers": ["Анна"],
+                "segments": [seg("Анна", W("слово лисицын", 0.0))], "group": "demo",
+                "quality": {"vocab": str(path)}, "review": [
+                    item("r1", 0.0, 0.2, "Анна", "слово", ("voice",)),
+                    item("r2", 1.0, 1.2, "Анна", "лисицын", ("overlap",)),
+                ],
+            }
+            jp, _, _ = DB.new_record(None, data, Path(temp))
+            with mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
+                for brief in (False, True):
+                    result = core.review_items("demo", order="priority", brief=brief)
+                    self.assertEqual([(row["id"], row["priority"]) for row in result["items"]],
+                                     [("r2", "required"), ("r1", "wanted")])
+                with self.assertRaisesRegex(core.CoreError, "order"):
+                    core.review_items("demo", order="unknown")
+
+
+
 class SharedVocab(unittest.TestCase):
     def test_transcript_with_shared_vocab_never_feeds_group_profile(self):
         try:

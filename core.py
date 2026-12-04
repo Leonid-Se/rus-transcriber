@@ -1096,7 +1096,7 @@ def _done_json(job_id):
 REASONS = ("asr", "conf", "voice", "overlap", "gender", "missed")
 
 
-def review_items(job_id, offset=0, limit=40, reasons="", min_sec=0.0, brief=False, status="open"):
+def review_items(job_id, offset=0, limit=40, reasons="", min_sec=0.0, brief=False, status="open", order="source"):
     """Сомнительные места готовой расшифровки (список для смыслового разбора). reasons — через запятую."""
     import transcript
     s = _done_json(job_id)
@@ -1106,8 +1106,11 @@ def review_items(job_id, offset=0, limit=40, reasons="", min_sec=0.0, brief=Fals
         raise CoreError(f"неизвестные причины: {', '.join(bad)}; есть: {', '.join(REASONS)}")
     if status not in ("open", "human", "resolved", "all"):
         raise CoreError("status: open, human, resolved или all")
+    if order not in ("source", "priority"):
+        raise CoreError("order: source или priority")
     limit = max(1, min(int(limit), 200 if brief else 60))
-    return transcript.review_list(s["json"], max(0, int(offset)), limit, want, float(min_sec or 0), bool(brief), status)
+    return transcript.review_list(s["json"], max(0, int(offset)), limit, want, float(min_sec or 0), bool(brief), status,
+                                  order=order)
 
 
 def conversation_hotspots(job_id, limit=20, min_score=0.0):

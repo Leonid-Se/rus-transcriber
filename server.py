@@ -94,7 +94,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.01.4"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.04.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -645,7 +645,7 @@ async def rename_speakers(job_id: str, names: dict[str, str]) -> str:
 
 @mcp.tool()
 def review_items(job_id: str, offset: int = 0, limit: int = 40, reasons: str = "", min_sec: float = 0.0,
-                 brief: bool = False, status: str = "open") -> str:
+                 brief: bool = False, status: str = "open", order: str = "source") -> str:
     """Сомнительные места готовой расшифровки (пословная обработка) — для смыслового разбора ИИ-агентом.
 
     Метки: asr — модели распознали по-разному (alt_ctc — вариант второй модели, alt_whisper — третьей;
@@ -655,11 +655,12 @@ def review_items(job_id: str, offset: int = 0, limit: int = 40, reasons: str = "
     У каждого места: реплика с выделенным местом ⟦…⟧, соседние реплики (before/after).
     Фильтры: reasons — через запятую (например "voice,gender"); min_sec — места не короче (с);
     brief=True — кратко, без контекста (до 200 мест за раз, иначе до 60); status — open (по умолчанию),
-    human, resolved или all. В ответе by_reason — сколько мест по каждой причине, next_offset — продолжение.
+    human, resolved или all. order — source (исходный порядок) или priority (важные места раньше).
+    В ответе by_reason — сколько мест по каждой причине, next_offset — продолжение.
     Много мест — сначала brief=True, потом подробно только нужные. Разбирать по смыслу (вопрос педагога —
     ответ ребёнка, обращение по имени, род глагола), выбирая из имеющихся вариантов; решения — apply_review."""
     try:
-        return json.dumps(core.review_items(job_id, offset, limit, reasons, min_sec, brief, status),
+        return json.dumps(core.review_items(job_id, offset, limit, reasons, min_sec, brief, status, order=order),
                           ensure_ascii=False, indent=None if brief else 1)
     except core.CoreError as ex:
         return str(ex)

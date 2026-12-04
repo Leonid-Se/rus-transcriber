@@ -275,6 +275,8 @@ def build():
     v = sub.add_parser("review"); v.add_argument("job"); v.add_argument("--offset", type=int, default=0); v.add_argument("--limit", type=int, default=40)
     v.add_argument("--reasons", default=""); v.add_argument("--min-sec", type=float, default=0.0)
     v.add_argument("--brief", action="store_true"); v.add_argument("--status", default="open")
+    v.add_argument("--order", choices=("source", "priority"), default="source",
+                   help="порядок списка: исходный или по приоритету")
     hs = sub.add_parser("hotspots"); hs.add_argument("job"); hs.add_argument("--limit", type=int, default=20)
     hs.add_argument("--min-score", type=float, default=0.0)
     es = sub.add_parser("edit-span"); es.add_argument("job"); es.add_argument("t1", type=float); es.add_argument("t2", type=float)
@@ -476,7 +478,7 @@ def run(a):
     elif c == "read":
         print(core.read_transcript(a.job, a.fmt, a.offset, a.max_chars, a.extra))
     elif c == "review":
-        out(core.review_items(a.job, a.offset, a.limit, a.reasons, a.min_sec, a.brief, a.status))
+        out(core.review_items(a.job, a.offset, a.limit, a.reasons, a.min_sec, a.brief, a.status, order=a.order))
     elif c == "hotspots":
         out(core.conversation_hotspots(a.job, a.limit, a.min_score))
     elif c == "review-build":

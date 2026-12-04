@@ -101,7 +101,11 @@ def inspect(path, source):
     if not isinstance(path, (str, Path)) or not str(path).strip():
         return {"path": None, "source": source, "status": "invalid",
                 "group": None, "reason": "invalid_path"}, None
-    p = Path(path).expanduser()
+    try:
+        p = Path(path).expanduser()
+    except RuntimeError:
+        return {"path": None, "source": source, "status": "invalid",
+                "group": None, "reason": "invalid_path"}, None
     try:
         p = p.resolve()
     except (OSError, RuntimeError):
@@ -194,6 +198,11 @@ def resolve_candidates(candidates, expected_group=None, allow_ungrouped=False):
 
 def transcript_binding(data):
     """Сверяет встроенную группу и прямую ссылку quality.vocab без поиска по дереву."""
+    binding, _ = _transcript_binding(data)
+    return binding
+
+
+def _transcript_binding(data):
     if not isinstance(data, dict):
         raise ValueError("Расшифровка должна быть объектом")
     embedded = data.get("group")
@@ -206,11 +215,11 @@ def transcript_binding(data):
     result = {"group": embedded, "embedded_group": embedded, "vocab_path": None,
               "vocab_group": None, "vocab_status": "not_referenced", "conflict": False}
     if not ref:
-        return result
+        return result, None
     if not isinstance(ref, (str, Path)) or not str(ref).strip():
         result.update(vocab_status="invalid", vocab_reason="invalid_path")
-        return result
-    item, vocab = inspect(ref, "quality.vocab")
+        return result, None
+    item, dictionary = inspect(ref, "quality.vocab")
     result.update(vocab_path=item["path"], vocab_status=item["status"],
                   vocab_group=item.get("group"), vocab_reason=item.get("reason"))
     if item["status"] == "valid":
@@ -219,7 +228,23 @@ def transcript_binding(data):
             result["conflict"] = True
         else:
             result["group"] = embedded or referenced_group
-    return result
+    return result, dictionary
+
+
+def priority_context(data):
+    """Термины и имена из словаря записи для оценки приоритета сомнений."""
+    try:
+        binding, dictionary = _transcript_binding(data)
+    except ValueError:
+        return None
+    if not dictionary or binding["conflict"]:
+        return None
+    if binding["embedded_group"] and not binding["vocab_group"]:
+        return None
+    terms = dictionary.get("terms", []) + [
+        person["name"] for person in dictionary.get("participants", []) if person.get("name")
+    ]
+    return {"terms": terms} if terms else None
 
 
 def related_candidates(audio_path=None, transcript_path=None, quality_path=None):

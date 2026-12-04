@@ -395,15 +395,28 @@ class NeutralPriority(Base):
             vocab_path = Path(temp) / "rus-transcriber.vocab.json"
             vocab_path.write_text(json.dumps({"group": "demo", "terms": ["Лисицын"]}, ensure_ascii=False),
                                   encoding="utf-8")
-            cases = ((str(vocab_path), ["late", "term", "r3", "r2", "r4"]),
-                     (None, ["late", "r3", "r2", "r4", "term"]),
-                     (str(Path(temp) / "нет.json"), ["late", "r3", "r2", "r4", "term"]))
-            for ref, expected in cases:
+            legacy_path = Path(temp) / "legacy.json"
+            legacy_path.write_text(json.dumps({"terms": ["Лисицын"]}), encoding="utf-8")
+            broken_path = Path(temp) / "broken.json"
+            broken_path.write_text("{", encoding="utf-8")
+            fallback = ["late", "r3", "r2", "r4", "term"]
+            raised = ["late", "term", "r3", "r2", "r4"]
+            cases = ((str(vocab_path), "demo", raised),
+                     (str(vocab_path), "different", fallback),
+                     (str(vocab_path), None, raised),
+                     (str(broken_path), "demo", fallback),
+                     (str(legacy_path), "demo", fallback),
+                     (str(legacy_path), None, raised),
+                     (None, "demo", fallback),
+                     (str(Path(temp) / "missing.json"), "demo", fallback),
+                     ("~rt_nonexistent_test_user/vocab.json", "demo", fallback))
+            for ref, group, expected in cases:
                 data = self.result()
+                data["group"] = group
                 data["review"].append(dict(overlap))
                 if ref:
                     data["quality"]["vocab"] = ref
-                with self.subTest(vocab=ref), files(data, qs=[]) as (jp, _md, _version), \
+                with self.subTest(vocab=ref, group=group), files(data, qs=[]) as (jp, _md, _version), \
                         mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
                     core.build_review_pack("demo", rebuild=True)
                     self.assertEqual(ids(jp), expected)

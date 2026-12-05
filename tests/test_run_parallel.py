@@ -200,6 +200,46 @@ class RunTests(Synthetic):
         self.assertEqual(code, 0, seq)
         self.assertRegex(seq, r"Ran 6 tests in [\d.]+s")
 
+    def test_modules_file_runs_only_the_named_modules_and_still_checks_discover(self):
+        for name in ("test_a", "test_b", "test_c"):
+            self.module(name)
+        chosen = self.repo / "chosen.txt"
+        chosen.write_text("test_c\ntest_a\n", encoding="utf-8")
+        code, text = self.run_launcher("--jobs", "2", "--modules-file", str(chosen))
+        self.assertEqual(code, 0, text)
+        self.assertRegex(text, r"Ran 4 tests in [\d.]+s")
+        self.assertIn("модулей 2 из 3 (выборка)", text)
+        # нарочная поломка в невыбранном модуле выборку не роняет, в выбранном — роняет
+        self.module("test_b", fail_module())
+        code, text = self.run_launcher("--jobs", "2", "--modules-file", str(chosen))
+        self.assertEqual(code, 0, text)
+        self.module("test_c", fail_module())
+        code, text = self.run_launcher("--jobs", "2", "--modules-file", str(chosen))
+        self.assertEqual(code, 1, text)
+        self.assertIn("failures=1", text)
+
+    def test_import_error_outside_the_selection_fails_the_run(self):
+        # S342-2: невыбранный модуль не загружается (переименовали имя, которое он импортирует): полный набор упал бы
+        self.module("test_a")
+        self.module("test_broken_import", "from no_such_module_for_this_test import gone\n" + OK_MODULE)
+        chosen = self.repo / "chosen.txt"
+        chosen.write_text("test_a\n", encoding="utf-8")
+        code, text = self.run_launcher("--modules-file", str(chosen))
+        self.assertEqual(code, 1, text)
+        self.assertIn("discover не загрузил модуль test_broken_import (вне выборки)", text)
+        self.assertIn("no_such_module_for_this_test", text)
+
+    def test_modules_file_with_an_unknown_or_no_module_is_refused(self):
+        self.module("test_a")
+        chosen = self.repo / "chosen.txt"
+        for content, word in (("test_a\ntest_gone\n", "test_gone"), ("\n", "список пуст")):
+            chosen.write_text(content, encoding="utf-8")
+            code, text = self.run_launcher("--modules-file", str(chosen))
+            self.assertEqual(code, 2, text)
+            self.assertIn(word, text)
+        code, text = self.run_launcher("--sequential", "--modules-file", str(chosen))
+        self.assertEqual(code, 2, text)
+
     def test_failing_test_is_seen_in_the_total_with_full_output_of_its_group(self):
         self.module("test_good")
         self.module("test_broken", fail_module())

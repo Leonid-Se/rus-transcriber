@@ -5,17 +5,24 @@ on:
     branches: [main]
     # No ready_for_review: the commit is already tested, automerge.yml reuses that result.
     types: [opened, synchronize, reopened]
-  # A push to main, a daily schedule and a manual run (workflow_dispatch) run the full suite sequentially, in one
-  # process, as a control for the parallel run in pull requests: a hidden dependency between modules would show as
-  # "green in parallel, red in sequence". A merge by automerge.yml (GITHUB_TOKEN) starts no push run, so for such
-  # merges the daily schedule or a manual run is the control. The control also fills the dependency cache that
-  # every PR can read (GitHub drops a cache unused for 7 days). automerge.yml ignores these runs: it queues only
-  # pull_request ones.
+  # A pull request runs a selection (tests/select_tests.py: a fixed core plus the tests of the changed files; shared
+  # mechanisms, the installer and CI changes run everything). A push to main, the daily schedule and a manual run
+  # (workflow_dispatch) are the full, strengthened control: the whole suite sequentially in one process (a hidden
+  # dependency between modules shows as "green in parallel, red in sequence"), then again in parallel groups in a
+  # shuffled order, with the extended installer checks (RT_TESTS_EXTENDED=1). A merge by automerge.yml (GITHUB_TOKEN)
+  # starts no push run, so for such merges the daily schedule is the control. The schedule skips the run when the
+  # head of main already passed a green full control (no new commits since): job daily-gate. The control also fills
+  # the dependency cache that every PR can read. automerge.yml ignores these runs: it queues only pull_request ones.
   push:
     branches: [main]
   schedule:
     - cron: "41 1 * * *"
   workflow_dispatch:
+    inputs:
+      skip_if_checked:
+        description: Skip like the schedule when this commit already passed a green full control
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,14 +33,73 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Только расписание (и ручной запуск с skip_if_checked): пропустить контроль, если голова ветки уже прошла
+  # зелёный полный контроль (оба шага тестов) — коммитов с тех пор не было. Сбой запроса — не пропуск.
+  # В PR задание пропускается и обязательную проверку tests не задерживает.
+  daily-gate:
+    name: daily-gate
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.skip_if_checked)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+        # Контролем считается только полностью зелёный запуск этой головы: итог запуска и задания tests — success, и в
+        # последней попытке ОБА шага «Run unit tests (control …)» завершились success. Не считаются: пропущенный (tests
+        # skipped), упавший до тестов (установка, сеть), с красным шагом тестов, с зелёными тестами, но красной
+        # самопроверкой, Behavior changes или проверкой слов — такой контроль повторяется каждый день, пока голова не
+        # станет зелёной. Имена шагов сверяет tests/test_select_tests.py.
+        run: |
+          set -u
+          api="repos/${REPOSITORY}/actions"
+          prior=""
+          if ids="$(gh api "${api}/workflows/tests.yml/runs?head_sha=${SHA}&branch=${BRANCH}&status=completed&per_page=100" \
+                --jq "[.workflow_runs[] | select(.id != ${RUN_ID} and .event != \"pull_request\" and .conclusion == \"success\")] | sort_by(.created_at) | .[].id")"; then
+            for id in $ids; do
+              done_steps="$(gh api "${api}/runs/${id}/jobs" --jq '[.jobs[] | select(.name == "tests" and .conclusion == "success") | .steps[]
+                  | select((.name | startswith("Run unit tests (control ")) and .conclusion == "success")] | length')" || continue
+              if [ "$done_steps" = "2" ]; then
+                prior="https://github.com/${REPOSITORY}/actions/runs/${id}"
+                break
+              fi
+            done
+          else
+            echo "::warning::Could not list earlier Tests runs: the control runs."
+          fi
+          if [ -n "$prior" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Daily control SKIPPED: ${BRANCH} head ${SHA} already passed the full control ${prior}"
+            printf '### Ежедневный контроль пропущен\n\nНовых коммитов нет: голова `%s` (`%s`) уже прошла зелёный контроль %s.\n' \
+              "$BRANCH" "$SHA" "$prior" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "Daily control runs: ${BRANCH} head ${SHA} has no green full control run yet."
+          fi
+
   tests:
     name: tests
+    needs: daily-gate
+    # needs + !cancelled(): задание идёт и при пропущенном daily-gate (PR, push, ручной запуск); не идёт только по
+    # явному «run=false» (пустой ответ сбойного daily-gate — тоже запуск).
+    if: ${{ !cancelled() && needs.daily-gate.outputs.run != 'false' }}
     runs-on: windows-latest
-    timeout-minutes: 20
+    # PR — выборка, около 2–4 минут; контроль — два полных прогона подряд (около 8 + 4 минут).
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 20 || 40 }}
     env:
       PYTHONDONTWRITEBYTECODE: "1"
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+      # Усиленные проверки контроля (tests/test_install_stale.py: все сценарии установщика ещё раз под chcp 65001).
+      RT_TESTS_EXTENDED: ${{ github.event_name != 'pull_request' && '1' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,14 +109,15 @@ jobs:
           # "git fetch/push" do it in temporary repositories with a local bare "origin" (tests/test_agent_workspaces.py).
           persist-credentials: false
       # От docs/*.md и README.md зависят шесть модулей тестов (список - в шаге документов ниже): test_text_hygiene,
-      # четыре теста, читающих README.md или docs/*.md, и test_repo_clean (личные данные во всех файлах репозитория). Любой другой файл,
-      # событие не PR или сбой определения - полный набор.
+      # четыре теста, читающих README.md или docs/*.md, и test_repo_clean (личные данные во всех файлах репозитория). Любой другой
+      # файл в PR или сбой определения - выборка tests/select_tests.py (scope=pr); событие не PR - полный контроль (scope=full).
       - name: Choose the test scope
         id: scope
         shell: pwsh
         run: |
           $scope = "full"
           if ($env:GITHUB_EVENT_NAME -eq "pull_request") {
+            $scope = "pr"
             $files = @(git -c core.quotePath=false diff --no-renames --name-only "HEAD^1" HEAD)
             if ($LASTEXITCODE -eq 0 -and $files.Count -gt 0 -and
                 @($files | Where-Object { $_ -cnotmatch '^(docs/.+\.md|README\.md)$' }).Count -eq 0) {
@@ -142,20 +209,63 @@ jobs:
         with:
           path: ${{ runner.temp }}/test-venv
           key: ${{ steps.deps.outputs.cache-primary-key }}
-      # В PR набор идёт параллельно: tests/run_parallel.py делит модули на 4 группы (по процессу unittest, у
-      # каждой своя песочница). Состав групп детерминирован (по tests/parallel_durations.json), --shuffle меняет только порядок
-      # модулей внутри групп; его seed печатается в журнале (повтор — --shuffle SEED).
-      # Число тестов и состав модулей запускатель сверяет с discover; при падении печатает полный вывод группы.
-      # --durations: секунды по тестам остаются в журнале, из него таблица раскладки пересчитывается одной командой:
-      # python tests/run_parallel.py --table-from журнал.log
-      - name: Run unit tests (parallel groups)
-        if: steps.scope.outputs.scope != 'docs' && github.event_name == 'pull_request'
-        run: python -B tests/run_parallel.py -v --shuffle --durations
-      # Контроль по расписанию и на каждый push в main (слияние) — прежний последовательный прогон одним
-      # процессом: «параллельно зелёно, последовательно красно» показало бы скрытую зависимость модулей.
-      - name: Run unit tests (sequential control)
-        if: steps.scope.outputs.scope != 'docs' && github.event_name != 'pull_request'
+      # В PR — выборка модулей: ядро (стражи репозитория, приоритет, эталоны поведения, карточки) и тесты изменённых
+      # файлов; общий механизм, установщик, запускатель тестов и CI — полный набор (правила — tests/select_tests.py).
+      # Скрипт выбора берётся из базового коммита, если он там есть: правка самого скрипта в PR выбор не сузит.
+      # Сбой выбора - полный набор, а не пропуск.
+      - name: Select tests for this pull request
+        id: select
+        if: steps.scope.outputs.scope == 'pr'
+        shell: pwsh
+        run: |
+          # Выбор только скриптом базового коммита. Нет его в базе (первое внедрение), сбой git ls-tree или чтения -
+          # полный набор (пустой modules), а не скрипт из PR: PR не может сузить собственную выборку.
+          $out = Join-Path $env:RUNNER_TEMP "pr-test-modules.txt"
+          $script = Join-Path $env:RUNNER_TEMP "base-select-tests.py"
+          $inBase = git ls-tree --name-only "HEAD^1" -- "tests/select_tests.py"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::warning::Could not list the base commit (HEAD^1): the full suite runs."
+          } elseif (-not $inBase) {
+            Write-Output "::notice::tests/select_tests.py is not in the base commit (HEAD^1): the full suite runs."
+          } else {
+            python -B -c "import subprocess, sys; open(sys.argv[2], 'wb').write(subprocess.run(['git', 'show', sys.argv[1]], check=True, capture_output=True).stdout)" "HEAD^1:tests/select_tests.py" $script
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::warning::Could not read tests/select_tests.py from the base commit (HEAD^1): the full suite runs."
+            } else {
+              python -B $script --root . --base "HEAD^1" --head HEAD --out $out
+              if ($LASTEXITCODE -ne 0) {
+                Write-Output "::warning::Test selection failed: the full suite runs."
+                Remove-Item $out -ErrorAction SilentlyContinue
+              }
+            }
+          }
+          "modules=$(if (Test-Path $out) { $out } else { '' })" >> $env:GITHUB_OUTPUT
+          exit 0
+      # tests/run_parallel.py делит модули на 4 группы (по процессу unittest, у каждой своя песочница). Состав групп
+      # детерминирован (по tests/parallel_durations.json), --shuffle меняет только порядок модулей внутри групп; его seed
+      # печатается в журнале (повтор — --shuffle SEED). Число тестов и состав модулей запускатель сверяет с discover;
+      # при падении печатает полный вывод группы. --durations: секунды по тестам остаются в журнале, из него таблица
+      # раскладки пересчитывается одной командой: python tests/run_parallel.py --table-from журнал.log
+      - name: Run unit tests (pull request selection, parallel groups)
+        if: steps.scope.outputs.scope == 'pr'
+        shell: pwsh
+        env:
+          MODULES: ${{ steps.select.outputs.modules }}
+        run: |
+          if ($env:MODULES) { python -B tests/run_parallel.py -v --shuffle --durations --modules-file $env:MODULES }
+          else { python -B tests/run_parallel.py -v --shuffle --durations }
+          exit $LASTEXITCODE
+      # Контроль (расписание, push в main, вручную), шаг 1 — весь набор последовательно, одним процессом, порядок discover:
+      # «параллельно зелёно, последовательно красно» показало бы скрытую зависимость модулей.
+      - name: Run unit tests (control 1 of 2, sequential)
+        if: steps.scope.outputs.scope == 'full'
         run: python -B -m unittest discover -s tests -v
+      # Шаг 2 — весь набор ещё раз, группами в отдельных процессах, в случайном порядке модулей (seed в журнале):
+      # ловит тест, который проходит только благодаря соседу по процессу, и зависимость от порядка. Идёт и после
+      # упавшего шага 1 (!cancelled()), чтобы разбор видел оба результата.
+      - name: Run unit tests (control 2 of 2, parallel, shuffled)
+        if: ${{ !cancelled() && steps.scope.outputs.scope == 'full' }}
+        run: python -B tests/run_parallel.py -v --shuffle --durations
       - name: Run text tests for a documentation-only change
         if: steps.scope.outputs.scope == 'docs'
         shell: pwsh

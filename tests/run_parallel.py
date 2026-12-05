@@ -29,6 +29,8 @@
 
 
 `--plan` печатает раскладку и ожидаемую нагрузку групп, ничего не запуская.
+`--modules-file ФАЙЛ` запускает только названные модули (по одному в строке; выборка PR — `tests/select_tests.py`).
+Сверка с `discover` при этом прежняя: весь список модулей и число тестов каждого запущенного модуля.
 """
 import argparse
 import fnmatch
@@ -346,7 +348,7 @@ def tree_state(repo):
 
 COUNT_CODE = (
     "import json, unittest\n"
-    "counts, classes = {}, {}\n"
+    "counts, classes, broken = {}, {}, {}\n"
     "def walk(suite):\n"
     "    for t in suite:\n"
     "        if isinstance(t, unittest.TestSuite):\n"
@@ -355,12 +357,15 @@ COUNT_CODE = (
     "            failed = type(t).__name__ == '_FailedTest'\n"
     "            mod = t._testMethodName if failed else type(t).__module__\n"
     "            counts[mod] = counts.get(mod, 0) + 1\n"
+    "            if failed:\n"
+    "                broken[mod] = (str(getattr(t, '_exception', '') or '').strip().splitlines() or [''])[-1]\n"
     "            if not failed:\n"
     "                cls = mod + '.' + type(t).__qualname__\n"
     "                classes[cls] = classes.get(cls, 0) + 1\n"
     "walk(unittest.defaultTestLoader.discover('tests'))\n"
     "print('@@COUNTS@@' + json.dumps(counts))\n"
-    "print('@@CLASSES@@' + json.dumps(classes))\n")
+    "print('@@CLASSES@@' + json.dumps(classes))\n"
+    "print('@@BROKEN@@' + json.dumps(broken))\n")
 
 
 def skipped_whole(text):
@@ -411,12 +416,23 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
     ap.add_argument("--plan", action="store_true", help="напечатать раскладку и нагрузку групп, ничего не запуская")
     ap.add_argument("--no-count", action="store_true", help="не сверять число тестов с discover")
     ap.add_argument("--strict-tmp", action="store_true", help="остаток во временной папке группы — отказ")
+    ap.add_argument("--modules-file", metavar="ФАЙЛ", help="запустить только эти модули (по одному в строке)")
     args = ap.parse_args(argv)
 
     repo = Path(repo)
     tests_dir = repo / "tests"
     table_path = Path(args.table) if args.table else tests_dir / "parallel_durations.json"
-    modules = list_modules(tests_dir)
+    all_modules = modules = list_modules(tests_dir)
+    if args.modules_file:
+        if args.sequential:
+            print("--modules-file не сочетается с --sequential", file=out)
+            return 2
+        chosen = sorted(set(Path(args.modules_file).read_text(encoding="utf-8").split()))
+        unknown = [m for m in chosen if m not in all_modules]
+        if unknown or not chosen:
+            print("--modules-file: " + (f"нет в наборе: {', '.join(unknown)}" if unknown else "список пуст"), file=out)
+            return 2
+        modules = chosen
     seed = None
     if args.shuffle is not None:
         seed = secrets.randbelow(10 ** 9) if args.shuffle == "random" else int(args.shuffle)
@@ -431,7 +447,7 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
             print("в журнале нет блока «Slowest test durations»: запустите с --durations", file=out)
             return 2
         table = build_table(times, together)
-        keep_old_seconds(table, seconds, modules)
+        keep_old_seconds(table, seconds, all_modules)
         write_table(table_path, table)
         print(f"таблица пересчитана из журнала: {len(table['modules'])} модулей, "
               f"{sum(table['modules'].values()):.0f} с", file=out)
@@ -478,7 +494,7 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
         if seed is not None:
             say(f"порядок модулей в группах: seed={seed} (повтор: python -B tests/run_parallel.py --jobs {len(groups)} --shuffle {seed})")
         say(f"запуск: {'последовательно, один процесс' if args.sequential else f'{len(runs)} групп(ы) параллельно'}"
-            f", модулей {len(modules)}")
+            f", модулей {len(modules)}" + (f" из {len(all_modules)} (выборка)" if modules != all_modules else ""))
         for r in runs:
             r.start()
             say(f"{r.label}: начата" + ("" if args.sequential else f", модулей {len(r.modules)}"))
@@ -520,9 +536,14 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
             if counts is None or classes is None:
                 problems.append("не удалось посчитать тесты через discover: " + (counter.output.strip()[-300:] or "нет вывода"))
             else:
-                if sorted(counts) != modules:
+                # Модуль, который discover не смог загрузить (_FailedTest), но не вошёл в выборку, — нарушение: иначе
+                # выборка зелёная, а полный набор упал бы на ошибке импорта. Выбранный модуль падает в своей группе.
+                for name, why in sorted((read_counts(counter, "@@BROKEN@@") or {}).items()):
+                    if name not in modules:
+                        problems.append(f"discover не загрузил модуль {name} (вне выборки): {why}")
+                if sorted(counts) != all_modules:
                     problems.append("список модулей не совпал с найденным discover: только в discover "
-                                    f"{sorted(set(counts) - set(modules))}, только у запускателя {sorted(set(modules) - set(counts))}")
+                                    f"{sorted(set(counts) - set(all_modules))}, только у запускателя {sorted(set(all_modules) - set(counts))}")
                 for r in runs:
                     want = sum(counts.get(m, 0) for m in r.modules)
                     skipped = 0                     # тесты классов и модулей, пропущенных целиком, в «Ran» не входят
@@ -545,7 +566,7 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
             for r in runs:
                 times.update(test_durations(r.output))
             table = build_table(times, together)
-            keep_old_seconds(table, seconds, modules)
+            keep_old_seconds(table, seconds, all_modules)
             write_table(table_path, table)
             say(f"таблица длительностей записана: {table_path.name}")
         for r in bad:

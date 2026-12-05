@@ -2,7 +2,7 @@
 # install.ps1 запускается в режиме -AcceptanceCopyOnly внутри временной папки с файлом-меткой: копируются
 # только файлы программы (шаг 4), без Python-окружения, сети и настоящих данных. Источник — синтетический,
 # с копией install.ps1 и buildinfo.py из этого репозитория; настоящая установка и папка данных не затрагиваются.
-param([string]$Script)
+param([string]$Script, [switch]$CodePageRegressionOnly)
 $ErrorActionPreference = "Continue"
 $results = @()
 $global:LastRun = $null; $global:Diags = @()
@@ -66,6 +66,7 @@ function Install([string]$srcDir, [hashtable]$more = @{}) {
 }
 function Manifest-Files { (Get-Content (At "build-info.json") -Raw -Encoding UTF8 | ConvertFrom-Json).files.PSObject.Properties.Name }
 
+if (-not $CodePageRegressionOnly) {
 # ---------- A: первая установка прежней сборки ----------
 $v1 = New-Source "v1" @("old_mod.py", "cards.html", "tools/check.py", "tools/gone.py", "tests/test_old.py",
                         "tests/test_changed_old.py", "tests/sub/nested_old.py", "tests/test_keep.py", "examples/e.json")
@@ -216,9 +217,11 @@ Check "K2 kept stale files stay in the manifest" (((Manifest-Files) -contains "s
 $r = Install $v11
 Check "K2 next update without the parameter: kept files are offered and removed (tests/ is not in the source: left alone)" ($r.code -eq 0 -and -not (Has "stale_root.py") -and -not (Has "tools/stale_tool.py") -and (Has "tests/test_stale.py"))
 Check "K2 removed files leave the manifest" (-not ((Manifest-Files) -contains "stale_root.py"))
+}
 
-# ---------- L: консоль с кодовой страницей 65001 (в Windows PowerShell 5.1 конвейер в программу начинается с BOM) ----------
-# $OutputEncoding с преамбулой даёт тот же BOM в начале ввода внешней программы, что и chcp 65001
+# ---------- L: обновление в консоли 65001 и чтение списка с BOM ----------
+# Установщик передаёт список файлом без BOM. $OutputEncoding с преамбулой сохраняет проверку на случай,
+# если список снова начнут передавать через конвейер Windows PowerShell 5.1.
 Get-ChildItem $prog -Force | Remove-Item -Recurse -Force
 $v12 = New-Source "v12" @("cards.html", "tools/check.py", "l_stale.py", "tools/l_stale_tool.py")
 $r = Install $v12
@@ -227,13 +230,14 @@ $v13 = New-Source "v13" @("cards.html", "tools/check.py")
 $savedEncoding = $OutputEncoding
 $OutputEncoding = New-Object System.Text.UTF8Encoding $true
 try { $r = Install $v13 @{ ExtraFiles = "Delete" } } finally { $OutputEncoding = $savedEncoding }
-Check "L BOM in piped input: stale files are still removed" ($r.code -eq 0 -and -not (Has "l_stale.py") -and -not (Has "tools/l_stale_tool.py"))
-Check "L BOM in piped input: no error shown" ($r.flat -notmatch "неудалосьудалить" -and $r.flat -notmatch "couldnotbelisted")
+Check "L update with BOM-capable output: stale files are removed" ($r.code -eq 0 -and -not (Has "l_stale.py") -and -not (Has "tools/l_stale_tool.py"))
+Check "L update with BOM-capable output: no error shown" ($r.flat -notmatch "неудалосьудалить" -and $r.flat -notmatch "couldnotbelisted")
 $bomFile = Join-Path $base "bom-shown.json"
 [IO.File]::WriteAllBytes($bomFile, [byte[]](0xEF, 0xBB, 0xBF) + [Text.Encoding]::ASCII.GetBytes('{"stale":[]}'))
 $o = & python -B (Join-Path $v13 "buildinfo.py") --source $v13 --target $prog --prune stale --shown-file $bomFile
 Check "L shown list with a BOM is read" ($LASTEXITCODE -eq 0 -and (($o -join "") -match '"removed": \[\]'))
 
+if (-not $CodePageRegressionOnly) {
 # ---------- M: переименование только регистра, точные имена ----------
 Get-ChildItem $prog -Force | Remove-Item -Recurse -Force
 $m1 = New-Source "m1" @("cards.html", "tools/Foo.py", "tests/Case_Test.py")
@@ -295,6 +299,7 @@ Check "user folders: failed copy reports exit code 2" ($r.code -eq 2)
 foreach ($sub in @("tools", "tests", "examples")) {
     Check "user folders: $sub/$sub kept" (Has "$sub/$sub/user.txt")
     Check "user folders: $sub/__pycache__ kept" (Has "$sub/__pycache__/user.txt")
+}
 }
 
 $results | Format-Table -AutoSize | Out-String -Width 200

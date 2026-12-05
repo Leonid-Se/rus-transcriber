@@ -4,7 +4,7 @@ on:
   workflow_run:
     workflows: ["Tests"]
     types: [completed]
-  # A draft marked ready is queued by the result its commit already has - if the repository's
+  # A draft marked ready is merged by the result its commit already has - if the repository's
   # Actions event policy allows pull_request_target (GitHub blocks it by default in public
   # repositories since 2026-12-02); otherwise the scheduled pass picks the PR up. This event has a
   # write token also for forks: never add a checkout or run pull-request code here.
@@ -27,8 +27,8 @@ permissions: {}
 # своя группа и с заданием по PR не сериализован: оба могут работать с одним PR одновременно
 # (expected_head_sha этого не исключает, запрос асинхронный). Тогда возможны повторные действия — лишний
 # коммит обновления и прогон Tests, повторная постановка в очередь, повторная попытка одобрить тот же
-# запуск; перечень не исчерпывающий. Защиту main это не обходит: автослияние ставится только на сверенную
-# голову, сливает GitHub по своим требованиям. cancel-in-progress: false — идущее задание нельзя обрывать: оно может стоять между update-branch и одобрением запуска Tests, и PR застрял бы в
+# запуск; перечень не исчерпывающий. Защиту main это не обходит: сливается только голова, принятая шлюзом
+# (или её обновление от main), с привязкой к голове, и GitHub сливает по своим требованиям. cancel-in-progress: false — идущее задание нельзя обрывать: оно может стоять между update-branch и одобрением запуска Tests, и PR застрял бы в
 # «action_required». Следующее задание ждёт; GitHub держит одно ожидающее, более новое заменяет старое.
 concurrency:
   group: >-
@@ -42,14 +42,15 @@ concurrency:
 jobs:
   queue:
     # PR от Dependabot (ветки dependabot/...) в очередь не ставится: их сливает владелец по своему слову.
-    # Проход по расписанию — только в самом репозитории, не в его форках.
+    # Проход по расписанию — только в самом репозитории, не в его форках. Завершение Tests с любым итогом
+    # запускает задание: сначала оно выключает автослияние GitHub у PR с этой головой, а сливает только
+    # после успешных Tests (TESTS_CONCLUSION).
     if: >-
       ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       github.repository == 'denII-sudo/rus-transcriber') ||
       (!startsWith(github.event.workflow_run.head_branch || github.event.pull_request.head.ref, 'dependabot/') &&
       (github.event_name == 'pull_request_target' ||
-      (github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success')))
+      github.event.workflow_run.event == 'pull_request'))
     runs-on: ubuntu-latest
     # The owner's token is a secret of this environment only, which the owner limits to the branch
     # main (docs/ci-automerge.md). pull_request_target, workflow_run and schedule run with ref main
@@ -59,7 +60,7 @@ jobs:
     environment:
       name: automerge-update
       deployment: false
-    # watches the queued PR (WATCH_MINUTES) and waits for approved Tests runs
+    # watches the PR until merged (WATCH_MINUTES) and waits for approved Tests runs
     timeout-minutes: 120
     permissions:
       actions: write
@@ -70,23 +71,39 @@ jobs:
       REPOSITORY: ${{ github.repository }}
       TESTED_SHA: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha }}
       READY_PR: ${{ github.event.pull_request.number }}
+      TESTS_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
       SWEEP: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1' || '' }}
       # Whose review counts as the code owner's (.github/CODEOWNERS names only the repository owner).
       CODE_OWNER: ${{ github.repository_owner }}
     steps:
       # This privileged workflow deliberately does not check out or execute
       # pull-request code. It only updates a behind PR branch, approves the
-      # Tests run on such an update, and enables GitHub's built-in auto-merge
-      # after confirming the open PR matches the SHA whose Tests workflow
-      # passed. An updated branch must pass Tests again before it can be
-      # merged. Branch protection remains responsible for the code-owner
-      # approval requirement.
+      # Tests run on such an update, and merges the PR after confirming the
+      # open PR matches the SHA whose Tests workflow passed and that this SHA
+      # is the head accepted by the owner's gate (below). An updated branch
+      # must pass Tests again before it can be merged. Branch protection
+      # remains responsible for the code-owner approval requirement.
+      #
+      # Accepted head. The owner's gate (ops tools/pr-ready.sh N) checks one
+      # head of PR N and, before marking the PR ready, sets the commit status
+      # pr-gate/accepted/pr-N (success) on that head with the owner's token.
+      # A head is merged only if its latest status of that context is
+      # success, created by the code owner, or if it has none and is GitHub's
+      # update from main of such a head (update_parent). A failure status
+      # (revoked), any other state or a read error anywhere in the chain:
+      # not merged. The check is repeated right before each merge.
+      # The merge is direct (gh pr merge --match-head-commit, no --auto):
+      # GitHub merges exactly that head or refuses. Auto-merge checks the head
+      # only when it is enabled, and a push by anyone with write access does
+      # not turn it off - an unaccepted commit would be merged by its Tests.
+      # So auto-merge is not used: it is turned off on every PR this
+      # workflow looks at, whatever its head.
       #
       # A branch is updated with the owner's fine-grained token from the
       # AUTOMERGE_UPDATE_TOKEN secret of the automerge-update environment
       # (this repository only; Contents and Pull requests: write; no Workflows). The update commit is then the owner's:
       # its Tests run needs no approval, and its completion starts this
-      # workflow again, which queues the PR. The token is passed only to the
+      # workflow again, which merges the PR. The token is passed only to the
       # update-branch call. Without the secret, or when GitHub refuses it,
       # the branch is updated with GITHUB_TOKEN as before:
       #
@@ -96,7 +113,7 @@ jobs:
       # commit is the update of the very head it asked to update: authored by
       # github-actions[bot], committed and signed by GitHub, with two parents -
       # that head, whose Tests passed, and a commit of main. (The same check,
-      # with the owner as author, guards queueing after an update with the
+      # with the owner as author, guards merging after an update with the
       # owner's token.) The scheduled pass does not know which head a waiting
       # update was made from and leaves such runs to a person. For a pull
       # request from a fork the code owner must also have
@@ -105,25 +122,28 @@ jobs:
       # required check, so it is not used.) A fork branch update is refused
       # when main changed files in .github/workflows (no token here has the
       # "workflows" permission): when GitHub's answer has its known text about
-      # workflow files, the PR gets one comment asking the author to merge main. Auto-merge is
-      # enabled only for the checked head (--match-head-commit).
+      # workflow files, the PR gets one comment asking the author to merge main. Only the checked
+      # head is merged (--match-head-commit).
       #
       # A run approved here - or by a person - does not trigger this workflow
       # again when it finishes (its actor is github-actions[bot]; events caused
       # by GITHUB_TOKEN start no workflows). So the job waits for the approved
-      # run itself. Merges done by auto-merge start no workflows either, so a
-      # queued PR that falls behind because another PR merged first would wait
-      # forever: the job keeps watching the queued PR until it is merged or
-      # closed (up to WATCH_MINUTES) and repeats the update whenever it is
-      # behind (up to MAX_ROUNDS times). The scheduled pass (SWEEP) does one
-      # step per open PR without watching and picks up what is left.
-      - name: Update or queue the passing PR
+      # run itself. Merges done here (GITHUB_TOKEN) start no workflows either,
+      # so a PR that falls behind because another PR merged first, or that
+      # GitHub does not merge yet (a review it requires), would wait forever:
+      # the job keeps watching the PR until it is merged or closed (up to
+      # WATCH_MINUTES), repeats the update whenever it is behind (up to
+      # MAX_ROUNDS times) and the merge every RETRY_SECONDS. The scheduled
+      # pass (SWEEP) does one step per open PR without watching and picks up
+      # what is left.
+      - name: Update or merge the passing PR
         shell: bash
         env:
           # Owner's token for update-branch only; empty when the secret is not set.
           UPDATE_TOKEN: ${{ secrets.AUTOMERGE_UPDATE_TOKEN }}
           MAX_ROUNDS: "5"
           WATCH_MINUTES: "60"
+          RETRY_SECONDS: "300"
         run: |
           # The owner's token goes into an unexported shell variable and leaves the environment:
           # only the update-branch call gets it (as GH_TOKEN), no other process sees it.
@@ -131,6 +151,10 @@ jobs:
           unset UPDATE_TOKEN
 
           pr_field() { gh pr view "$1" --repo "$REPOSITORY" --json "$2" --jq ".$2"; }
+
+          # The commit status the owner's gate sets on the head it accepted, followed by /pr-N (gate_mark).
+          ACCEPT_CONTEXT="pr-gate/accepted"
+          NOT_ACCEPTED=""
 
           # Result of the latest pull_request Tests run on a commit: none, a status or a conclusion.
           tests_result() {
@@ -150,34 +174,108 @@ jobs:
             esac
           }
 
-          # Enable auto-merge for PR $1 only while its head is $2, the checked commit:
-          # --match-head-commit makes GitHub refuse it for any other head (gh sends it as
-          # expectedHeadOid for auto-merge and for a direct merge of an already mergeable PR).
-          # Right after a change GitHub still computes mergeability; "--auto" fails on a clean PR
-          # if it is asked before that is known. A failure is reported only.
-          queue_pr() {
-            local state
+          # Merge PR $1 now if its head is still $2, the checked commit, and the gate's acceptance of
+          # $2 for this PR still holds (head_accepted, read again: a revoked mark stops the merge).
+          # A direct merge with --match-head-commit (expectedHeadOid): GitHub merges exactly $2 or
+          # refuses. Returns 0 merged; 1 not to be merged (a draft, another head, not accepted);
+          # 2 not now (GitHub refused - a review it requires, mergeability still computed - or the
+          # state could not be read): the watching job and the scheduled pass try again.
+          merge_pr() {
+            local state=""
             for _ in $(seq 1 30); do
               # an API error skips this PR (and, in the scheduled pass, only this PR)
               if ! state="$(pr_field "$1" mergeStateStatus)"; then
-                echo "::warning::PR #$1: could not read its merge state; not queued."
-                return 0
+                echo "::warning::PR #$1: could not read its merge state; not merged now."
+                return 2
               fi
               case "$state" in
                 UNKNOWN) sleep 2 ;;
                 *) break ;;
               esac
             done
-            if [ "$state" = "DRAFT" ] || [ "$(pr_field "$1" isDraft)" = "true" ]; then
-              echo "PR #$1 is a draft; not queued."
-              return 0
+            if [ "$state" = "DRAFT" ] || [ "$(pr_field "$1" isDraft)" != "false" ]; then
+              echo "PR #$1 is a draft (or unreadable); not merged."
+              return 1
             fi
             if [ "$(pr_field "$1" headRefOid)" != "$2" ]; then
-              echo "PR #$1: head is no longer $2; not queued."
+              echo "PR #$1: head is no longer $2; not merged."
+              return 1
+            fi
+            if ! head_accepted "$1" "$2"; then
+              echo "::warning::PR #$1: $2 is no longer accepted by the gate (${NOT_ACCEPTED}); not merged."
+              return 1
+            fi
+            if gh pr merge "$1" --repo "$REPOSITORY" --squash --match-head-commit "$2"; then
+              echo "PR #$1: merged $2."
               return 0
             fi
-            gh pr merge "$1" --repo "$REPOSITORY" --auto --squash --match-head-commit "$2" ||
-              echo "::warning::PR #$1: could not enable auto-merge for $2."
+            echo "PR #$1: GitHub did not merge $2 now (merge state ${state}); trying again later."
+            return 2
+          }
+
+          # The gate's mark for PR $1 on commit $2. ops tools/pr-ready.sh N sets the status
+          # pr-gate/accepted/pr-N (success) with the code owner's token on the head it accepted: the
+          # context names the PR, so accepting one PR does not accept another PR with the same head.
+          # The latest status of that context (the list comes newest first) decides. Returns 0: success
+          # created by the code owner (Tests, contents: read, cannot set statuses; one set by
+          # GITHUB_TOKEN is github-actions[bot]'s); 1: no status of that context; 2: anything else -
+          # failure (a revoked acceptance), error, pending, another creator, an API error.
+          # All pages are read (newest first; the first line is the latest status of the context): a
+          # revocation pushed off the first page by other statuses still counts. A page that cannot be
+          # read fails the whole call: refusal.
+          gate_mark() {
+            local mark
+            mark="$(gh api --paginate "repos/${REPOSITORY}/commits/$2/statuses?per_page=100" --jq "
+              .[] | select(.context == \"${ACCEPT_CONTEXT}/pr-$1\")
+              | (.state // \"none\") + \" \" + (.creator.login // \"-\")")" || return 2
+            mark="${mark%%$'\n'*}"
+            case "$mark" in
+              "success ${CODE_OWNER}") return 0 ;;
+              "") return 1 ;;
+              *) return 2 ;;
+            esac
+          }
+
+          # Was head $2 of PR $1 accepted by the gate? It carries the mark for this PR, or it has no
+          # status of that context and is GitHub's update from main of an accepted commit
+          # (update_parent), at most 10 updates deep. A negative or unreadable mark on any commit of the
+          # chain, any other commit, an API error: no, and the PR is not merged. Sets NOT_ACCEPTED.
+          head_accepted() {
+            local sha="$2" rc
+            for _ in $(seq 0 10); do
+              rc=0
+              gate_mark "$1" "$sha" || rc=$?
+              case "$rc" in
+                0) NOT_ACCEPTED=""; return 0 ;;
+                2) NOT_ACCEPTED="mark on ${sha} not success by ${CODE_OWNER}, or unreadable"; return 1 ;;
+              esac
+              if ! sha="$(update_parent "$sha")"; then
+                NOT_ACCEPTED="no mark and not GitHub's update from main of a marked commit"
+                return 1
+              fi
+            done
+            NOT_ACCEPTED="more than 10 updates since the marked head: run the gate again"
+            return 1
+          }
+
+          # Turn off auto-merge of PR $1 if it is on. Only this workflow merges, directly and after the
+          # check above; GitHub's auto-merge would merge any head that passes Tests (a push by anyone
+          # with write access leaves it on). Called for every PR the workflow looks at, whatever its
+          # head. Unreadable: try anyway.
+          disable_auto() {
+            local on
+            on="$(gh pr view "$1" --repo "$REPOSITORY" --json autoMergeRequest --jq '.autoMergeRequest != null')" ||
+              on="unknown"
+            [ "$on" = "false" ] && return 0
+            gh pr merge "$1" --repo "$REPOSITORY" --disable-auto > /dev/null || true
+            # confirmed by reading it back, not by the answer
+            on="$(gh pr view "$1" --repo "$REPOSITORY" --json autoMergeRequest --jq '.autoMergeRequest != null')" ||
+              on="unknown"
+            if [ "$on" = "false" ]; then
+              echo "PR #$1: auto-merge turned off (only this workflow merges, after checking the head)."
+            else
+              echo "::error::PR #$1: auto-merge could not be turned off (read back: ${on}); GitHub may merge an unchecked head - turn it off by hand."
+            fi
           }
 
           # Did the code owner's latest deciding review approve exactly commit $2 of PR $1?
@@ -203,20 +301,35 @@ jobs:
                 | length end')" != "0" ]
           }
 
-          # Is $1 the commit GitHub made by merging main into $2 for the token user $3? Author $3,
-          # committed and signed by GitHub, parents exactly $2 and a commit of main.
-          update_commit_ok() {
+          # Is $1 a commit GitHub made by merging main into another commit (update-branch here, or
+          # "Update branch")? Then print that other commit, its first parent. Author: $2 if given,
+          # otherwise the code owner or github-actions[bot]; committed and signed by GitHub; two
+          # parents, the second an ancestor of the current main (compare: main identical to it or ahead
+          # of it). A commit of another branch merged in, e.g. through the merges API, is not in main
+          # and does not pass. Any read error: no.
+          update_parent() {
             local info author committer verified parents p1 p2
             info="$(gh api "repos/${REPOSITORY}/commits/$1" --jq '[.author.login // "-", .committer.login // "-",
               (.commit.verification.verified | tostring), (.parents | length | tostring),
               .parents[0].sha // "-", .parents[1].sha // "-"] | join(" ")')" || return 1
             read -r author committer verified parents p1 p2 <<< "$info"
-            [ "$author" = "$3" ] && [ "$committer" = "web-flow" ] && [ "$verified" = "true" ] &&
-              [ "$parents" = "2" ] && [ "$p1" = "$2" ] || return 1
+            if [ -n "${2:-}" ]; then
+              [ "$author" = "$2" ] || return 1
+            else
+              [ "$author" = "$CODE_OWNER" ] || [ "$author" = "github-actions[bot]" ] || return 1
+            fi
+            [ "$committer" = "web-flow" ] && [ "$verified" = "true" ] && [ "$parents" = "2" ] || return 1
             case "$(gh api "repos/${REPOSITORY}/compare/${p2}...main" --jq .status 2>/dev/null)" in
-              identical|ahead) return 0 ;;
+              identical|ahead) printf '%s\n' "$p1" ;;
               *) return 1 ;;
             esac
+          }
+
+          # Is $1 the commit GitHub made by merging main into $2 for the token user $3?
+          update_commit_ok() {
+            local p1
+            p1="$(update_parent "$1" "$3")" || return 1
+            [ "$p1" = "$2" ]
           }
 
           # PUT update-branch for PR $1 with expected head $2 and token $3. On failure UPDATE_ANSWER
@@ -355,10 +468,10 @@ jobs:
             APPROVED_RUN="$run_id"
           }
 
-          # Update the behind PR $1 (head $2) and queue it. After an update with the owner's token
+          # Update the behind PR $1 (head $2, accepted). After an update with the owner's token
           # the Tests run on it starts this workflow again: returns 1 to stop watching. After an
           # update with GITHUB_TOKEN: approve the waiting Tests run on it and, unless this is the
-          # scheduled pass, wait for it. Sets UPDATED_HEAD.
+          # scheduled pass, wait for it. Sets UPDATED_HEAD: the update, accepted as an update of $2.
           update_and_test() {
             local pr="$1" old="$2" fork="$3" head author
             UPDATED_HEAD=""
@@ -371,19 +484,18 @@ jobs:
             echo "PR #${pr} updated to ${head} (token: ${UPDATE_BY})."
             author="github-actions[bot]"
             [ "$UPDATE_BY" = "actions" ] || author="$CODE_OWNER"
-            # Before queueing: the new head must be exactly this update of the checked head $old.
+            # The new head must be exactly this update of the checked head $old.
             if ! update_commit_ok "$head" "$old" "$author"; then
-              echo "PR #${pr}: ${head} is not the update of ${old} by ${author}; not queued, its own Tests run takes over."
+              echo "PR #${pr}: ${head} is not the update of ${old} by ${author}; not merged, its own Tests run takes over."
               return 1
             fi
-            # GitHub merges only after "tests" passes on the new head and the review requirement is met.
-            queue_pr "$pr" "$head"
+            # The merge waits until "tests" passes on the new head.
             if [ "$UPDATE_BY" = "owner" ]; then
-              echo "PR #${pr}: Tests on ${head} need no approval; their completion queues the PR again."
+              echo "PR #${pr}: Tests on ${head} need no approval; their completion starts the merge."
               return 1
             fi
             approve_update_run "$pr" "$head" "$old" "$fork" || return 1
-            # The scheduled pass does not wait: the next pass queues the PR once the run passed.
+            # The scheduled pass does not wait: the next pass merges the PR once the run passed.
             [ -z "$SWEEP" ] || return 0
             if ! gh run watch "$APPROVED_RUN" --repo "$REPOSITORY" --exit-status > /dev/null; then
               echo "PR #${pr}: Tests run ${APPROVED_RUN} did not succeed."
@@ -393,14 +505,19 @@ jobs:
             UPDATED_HEAD="$head"
           }
 
-          # Queue the open PR $1 whose head $2 passed Tests; update it while it is behind and
-          # watch it until it is merged or closed. The scheduled pass does one step only.
+          # Merge the open PR $1 whose head $2 passed Tests, if the gate accepted $2; update it while
+          # it is behind and watch it until it is merged or closed. The scheduled pass does one step only.
           handle_pr() {
-            local pr="$1" tested="$2" fork="" rounds=0 deadline state head
+            local pr="$1" tested="$2" fork="" rounds=0 deadline state head next_try=0 rc
+            disable_auto "$pr"
+            if ! head_accepted "$pr" "$tested"; then
+              echo "::warning::PR #${pr}: ${tested} is not accepted by the gate (status ${ACCEPT_CONTEXT}/pr-${pr} by ${CODE_OWNER}): ${NOT_ACCEPTED}; not merged. Run the gate (ops tools/pr-ready.sh) or merge by hand."
+              return 0
+            fi
             [ "$(pr_field "$pr" isCrossRepository)" = "false" ] || fork=1
             if [ -n "$SWEEP" ]; then
               if ! is_behind "$pr" "$tested"; then
-                queue_pr "$pr" "$tested"
+                merge_pr "$pr" "$tested" || true
               elif [ "$(gh pr view "$pr" --repo "$REPOSITORY" --json author --jq .author.login)" != "$CODE_OWNER" ] &&
                   needs_owner_review "$pr" && ! owner_approved "$pr" "$tested"; then
                 # An update starts a full Tests run; wait for the code owner instead of repeating it.
@@ -409,9 +526,6 @@ jobs:
                 update_and_test "$pr" "$tested" "$fork" || true
               fi
               return 0
-            fi
-            if ! is_behind "$pr" "$tested"; then
-              queue_pr "$pr" "$tested"
             fi
             deadline=$((SECONDS + WATCH_MINUTES * 60))
             while [ "$SECONDS" -lt "$deadline" ]; do
@@ -427,6 +541,8 @@ jobs:
               head="$(pr_field "$pr" headRefOid)"
               if [ "$head" != "$tested" ]; then
                 echo "PR #${pr}: new commit ${head}; its own Tests run takes over."
+                # an auto-merge someone turned on would merge the new head by its Tests: off now
+                disable_auto "$pr"
                 break
               fi
               if is_behind "$pr" "$head"; then
@@ -437,7 +553,14 @@ jobs:
                 fi
                 update_and_test "$pr" "$head" "$fork" || break
                 tested="$UPDATED_HEAD"
+                next_try=0
                 continue
+              fi
+              if [ "$SECONDS" -ge "$next_try" ]; then
+                rc=0
+                merge_pr "$pr" "$tested" || rc=$?
+                [ "$rc" != 1 ] || break
+                next_try=$((SECONDS + RETRY_SECONDS))
               fi
               sleep 30
             done
@@ -452,6 +575,7 @@ jobs:
             esac
           }
 
+          # --- main part --- (tests/test_automerge_head_check.py runs the functions above with a fake gh)
           if [ -n "$SWEEP" ]; then
             # One pass over open non-draft PRs (Dependabot PRs are merged by the owner's word).
             list="$(gh pr list --repo "$REPOSITORY" --state open --base main --limit 1000 \
@@ -465,6 +589,8 @@ jobs:
             for entry in "${entries[@]}"; do
               read -r pr head <<< "$entry"
               check_number "$pr"
+              # whatever its Tests: only this workflow merges
+              disable_auto "$pr"
               # an API error skips this PR, not the rest of the pass
               result="$(tests_result "$head")" || result="unreadable"
               case "$result" in
@@ -484,13 +610,36 @@ jobs:
             exit 0
           fi
 
+          # First, on every event: only this workflow merges, so GitHub's auto-merge is turned off on
+          # every open PR with this head (drafts included), before any exit for Tests not (yet) green.
+          # The PR marked ready is known from the event: it goes first, so a list error cannot skip it.
+          if [ -n "$READY_PR" ]; then
+            check_number "$READY_PR"
+            disable_auto "$READY_PR"
+          fi
+          if all_prs="$(gh pr list --repo "$REPOSITORY" --state open --base main --limit 1000 \
+            --json number,headRefOid --jq ".[] | select(.headRefOid == \"${TESTED_SHA}\") | .number")"; then
+            for pr in $all_prs; do
+              [ "$pr" = "$READY_PR" ] && continue
+              check_number "$pr"
+              disable_auto "$pr"
+            done
+          else
+            # Not fatal: the ready PR above still goes the usual way (accepted-head check included).
+            echo "::error::Open PRs with head ${TESTED_SHA} could not be listed; their auto-merge is not turned off by this pass (the scheduled pass does it)."
+          fi
+          if [ -n "$TESTS_CONCLUSION" ] && [ "$TESTS_CONCLUSION" != "success" ]; then
+            echo "Tests ${TESTS_CONCLUSION} on ${TESTED_SHA}; nothing to merge."
+            exit 0
+          fi
+
           if [ -n "$READY_PR" ]; then
             # Marked ready: go on only if Tests already passed on exactly this commit.
             result="$(tests_result "$TESTED_SHA")"
             case "$result" in
               success) ;;
               queued|in_progress|waiting|pending|requested)
-                echo "PR #${READY_PR}: Tests are ${result}; their completion will queue it."
+                echo "PR #${READY_PR}: Tests are ${result}; their completion will merge it."
                 exit 0
                 ;;
               *)

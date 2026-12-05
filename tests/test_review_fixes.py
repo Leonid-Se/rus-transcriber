@@ -978,6 +978,30 @@ class ReviewList(unittest.TestCase):
                 with self.assertRaisesRegex(core.CoreError, "order"):
                     core.review_items("demo", order="unknown")
 
+    def test_priority_mode_without_matching_vocabulary_keeps_plain_levels(self):
+        """T334-5: словарь чужой группы и запись без словаря — термин не поднимается, порядок исходный."""
+        import core
+
+        with tempfile.TemporaryDirectory(dir=_TMP) as temp:
+            path = Path(temp) / "vocab.json"
+            path.write_text(json.dumps({"group": "other", "terms": ["Лисицын"]}), encoding="utf-8")
+            for name, quality in (("foreign", {"vocab": str(path)}), ("none", {})):
+                with self.subTest(name):
+                    data = {
+                        "file": str(Path(temp) / f"{name}.wav"), "duration": "00:00:02", "speakers": ["Анна"],
+                        "segments": [seg("Анна", W("слово лисицын", 0.0))], "group": "demo",
+                        "quality": quality, "review": [
+                            item("r1", 0.0, 0.2, "Анна", "слово", ("voice",)),
+                            item("r2", 1.0, 1.2, "Анна", "лисицын", ("overlap",)),
+                        ],
+                    }
+                    (Path(temp) / name).mkdir()
+                    jp, _, _ = DB.new_record(None, data, Path(temp) / name)
+                    with mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
+                        result = core.review_items("demo", order="priority", brief=True)
+                    self.assertEqual([(row["id"], row["priority"]) for row in result["items"]],
+                                     [("r1", "wanted"), ("r2", "optional")])
+
 
 
 class SharedVocab(unittest.TestCase):

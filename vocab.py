@@ -21,9 +21,12 @@
   ]
 }
 """
+import copy
 import difflib
 import json
 import re
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 FILE_NAME = "rus-transcriber.vocab.json"
@@ -219,7 +222,7 @@ def _transcript_binding(data):
     if not isinstance(ref, (str, Path)) or not str(ref).strip():
         result.update(vocab_status="invalid", vocab_reason="invalid_path")
         return result, None
-    item, dictionary = inspect(ref, "quality.vocab")
+    item, dictionary = _inspect_snapshot(ref)
     result.update(vocab_path=item["path"], vocab_status=item["status"],
                   vocab_group=item.get("group"), vocab_reason=item.get("reason"))
     if item["status"] == "valid":
@@ -231,20 +234,52 @@ def _transcript_binding(data):
     return result, dictionary
 
 
+_SNAPSHOT = threading.local()
+
+
+@contextmanager
+def priority_snapshot():
+    """Один снимок словаря на вызов (S341-4): внутри блока каждый путь словаря читается с диска один раз,
+    чтобы отбор, сортировка и подписи карточек одной сборки опирались на одно содержимое."""
+    outer = getattr(_SNAPSHOT, "reads", None)
+    if outer is None:
+        _SNAPSHOT.reads = {}
+    try:
+        yield
+    finally:
+        if outer is None:
+            _SNAPSHOT.reads = None
+
+
+def _inspect_snapshot(ref):
+    reads = getattr(_SNAPSHOT, "reads", None)
+    if reads is None:
+        return inspect(ref, "quality.vocab")
+    key = str(ref)
+    if key not in reads:
+        reads[key] = inspect(ref, "quality.vocab")
+    item, dictionary = reads[key]
+    return dict(item), copy.deepcopy(dictionary)
+
+
 def priority_context(data):
-    """Термины и имена из словаря записи для оценки приоритета сомнений."""
+    """Контекст оценки приоритета сомнений (`priority.assess`): термины и имена из словаря записи и положение
+    мест в репликах (`priority.place_positions`). Нечего передать — None. Внутри `priority_snapshot` словарь
+    читается один раз."""
+    import priority
     try:
         binding, dictionary = _transcript_binding(data)
     except ValueError:
         return None
-    if not dictionary or binding["conflict"]:
-        return None
-    if binding["embedded_group"] and not binding["vocab_group"]:
-        return None
-    terms = dictionary.get("terms", []) + [
-        person["name"] for person in dictionary.get("participants", []) if person.get("name")
-    ]
-    return {"terms": terms} if terms else None
+    terms = []
+    if dictionary and not binding["conflict"] and not (binding["embedded_group"] and not binding["vocab_group"]):
+        terms = dictionary.get("terms", []) + [
+            person["name"] for person in dictionary.get("participants", []) if person.get("name")
+        ]
+    positions = priority.place_positions(data.get("segments"), data.get("review"))
+    context = {**({"terms": terms} if terms else {}),
+               **{key: value for key, value in positions.items() if value}}
+    return context or None
 
 
 def related_candidates(audio_path=None, transcript_path=None, quality_path=None):

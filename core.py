@@ -761,6 +761,9 @@ def workflow_questions(request_id):
         current = store.get_current(request["recording_id"])
         items = [item for item in (current["review"]["payload"].get("review") or [])
                  if transcript.place_unresolved(item) and isinstance(item.get("id"), str)]
+        # словарь читается с диска до транзакции базы (T336-4); места — из той же пары, что items
+        document = recordings.transcript_document(current["transcript"]["payload"])
+        context = vocab.priority_context({**document, "review": current["review"]["payload"].get("review") or []})
         with store._transaction():
             store.current_identity()
             head = recordings.recording_head(store, request["recording_id"])
@@ -775,8 +778,6 @@ def workflow_questions(request_id):
             next_slot = max((slot["slot"] for slot in slots), default=0)
             candidates = ()
             if next_slot < budget:
-                document = recordings.transcript_document(current["transcript"]["payload"])
-                context = vocab.priority_context(document)
                 candidates = sorted((item for item in items if item["id"] not in seen),
                                     key=lambda item: priority.LEVELS.index(priority.assess(item, context)["level"]))
             for item in candidates:
@@ -1151,7 +1152,14 @@ def conversation_hotspots(job_id, limit=20, min_score=0.0):
 def build_review_pack(job_id, items=None, rebuild=False):
     """Подготовка карточек без зависимости от MCP или конкретной модели. Пакет уже собран и rebuild не задан —
     порция дописывается в него (PR 17а, только запись в базе; в файлах — отказ). rebuild — полная пересборка
-    с проверкой ждущих ответов (17-Б). Пакет другой записи собирается заново."""
+    с проверкой ждущих ответов (17-Б). Пакет другой записи собирается заново. Словарь для приоритета —
+    один снимок на вызов: отбор, сортировка и подписи карточек согласованы (S341-4)."""
+    import vocab
+    with vocab.priority_snapshot():
+        return _build_review_pack(job_id, items, rebuild)
+
+
+def _build_review_pack(job_id, items, rebuild):
     import review_pack as P
     import transcript
     jp = _done_json(job_id)["json"]

@@ -647,6 +647,14 @@ def _history_rows(old, answer, applied_sig, conflicts, why, reverted=False):
     return rows + [waiting], True
 
 
+def _refresh_priority(items, index, old, new, rep):
+    """Тот же вопрос, но другая оценка (например, ожидающее противоречие в карточке, собранной до РАР-5.1 или
+    до правила O51-1): обновить только уровень и причину. Вопрос, редакция, ответы и история не меняются (S341-1)."""
+    if new.get("priority") and old.get("priority") != new["priority"]:
+        items[index[old["id"]]] = {**old, "priority": new["priority"]}
+        rep.setdefault("priority_updated", []).append(old["id"])
+
+
 def _put_card(store, items, index, old, new, applied, why, rep, reverted=False):
     """Записать карточку new в список items (общее для upsert_cards и append_cards). Новая — в конец; заменённая
     (old) уходит в history с её ответом, ответ, отметка применения и снимок отмены прежней редакции снимаются."""
@@ -1016,6 +1024,7 @@ def _append_locked(json_path, parts, skipped, clips_rel, pd):
         # В-2: тот же вопрос по версии, которой нет в базе, — всё равно новая редакция с нынешней версией,
         # иначе карточка так и осталась бы неприменимой
         if old is not None and _same_question(old, new) and aid not in stale:
+            _refresh_priority(items, index, old, new, rep)
             rep["unchanged"].append(aid)
             continue
         new["rev"] = card_rev(old) + 1 if old is not None else 1
@@ -1029,7 +1038,7 @@ def _append_locked(json_path, parts, skipped, clips_rel, pd):
             new["clip"] = final.relative_to(pd).as_posix()
         _put_card(store, items, index, old, new, applied, "дописывание порции", rep)
     pack_rev = man.get("pack_rev", 0)
-    if not rep["added"] and not rep["replaced"]:
+    if not rep["added"] and not rep["replaced"] and not rep.get("priority_updated"):
         _undo_moves(moved)
         return {"version": man["version"], "pack_rev": pack_rev, "written": False, **rep}
     store["manifest"] = dict(man, items=items, pack_rev=pack_rev + 1, clips_dir=clips_rel, updated=_now())
@@ -1090,6 +1099,7 @@ def _upsert_cards_locked(json_path, cards, why, only_if=None, reverted=frozenset
             continue
         old = items[index[aid]] if aid in index else None
         if old is not None and _same_question(old, new):
+            _refresh_priority(items, index, old, new, rep)
             rep["unchanged"].append(aid)
             continue
         new["rev"] = card_rev(old) + 1 if old is not None else 1
@@ -1101,7 +1111,7 @@ def _upsert_cards_locked(json_path, cards, why, only_if=None, reverted=frozenset
         _attach_clip(new, times, src, _free_clip_name(folder, aid, new["rev"]), pd, strict=False)
         _put_card(store, items, index, old, new, applied, why, rep, aid in reverted)
     pack_rev = man.get("pack_rev", 0)
-    if not rep["added"] and not rep["replaced"]:
+    if not rep["added"] and not rep["replaced"] and not rep.get("priority_updated"):
         return {"version": man["version"], "pack_rev": pack_rev, "written": False, **rep}
     man = dict(man, items=items, pack_rev=pack_rev + 1, clips_dir=clips_rel, updated=_now())
     store["manifest"] = man

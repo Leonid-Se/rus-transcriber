@@ -88,6 +88,29 @@ class GapCardTextTests(unittest.TestCase):
         self.assertIn('(it.reasons || []).includes("missed")', CARDS)
 
 
+class PriorityLineTests(unittest.TestCase):
+    """T333-5: строка приоритета над вопросом, её нет у неприменимой карточки, она читается при озвучивании."""
+
+    def function(self, name):
+        start = CARDS.index(f"function {name}(")
+        return CARDS[start:CARDS.index("\n  }\n", start)]
+
+    def test_priority_line_text_and_speech(self):
+        text = self.function("priorityText")
+        self.assertIn("it.priority?.label && it.priority?.reason", text)
+        self.assertIn("`Приоритет: ${it.priority.label}. ${it.priority.reason}`", text)
+        speak = self.function("speak")
+        self.assertLess(speak.index("priorityText(it)"), speak.index("it.question"))
+
+    def test_priority_line_only_on_applicable_card_above_question(self):
+        start = CARDS.index("const stale = cannotApply(it, a);")
+        block = CARDS[start:CARDS.index("if ((it.history || []).length)", start)]
+        guarded = block[block.index("if (!stale) {"):]
+        self.assertLess(guarded.index('p.className = "priority"'), guarded.index('q.className = "q"'))
+        self.assertNotIn("priorityText", block[:block.index("if (!stale) {")])
+        self.assertIn(".priority{", CARDS)
+
+
 class ContradictionReasonTests(cc.Base):
     def test_agent_note_reaches_card_and_message_explains_next_step(self):
         with files() as (jp, md, version):

@@ -94,7 +94,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.04.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.05.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -272,7 +272,8 @@ def workflow_model_task(request_id: str, offset: int = 0, limit: int = 1000, res
 
 @mcp.tool()
 def workflow_questions(request_id: str) -> str:
-    """Ограниченный политикой список добровольных уточнений; не выбирает ответы."""
+    """Ограниченный политикой список добровольных уточнений; не выбирает ответы. Новые уточнения — по важности
+    (обязательно / желательно / по желанию), после уже выданных; внутри уровня исходный порядок."""
     try:
         return json.dumps(core.workflow_questions(request_id), ensure_ascii=False)
     except (storage.StorageError, ValueError, KeyError, OSError) as ex:
@@ -1238,7 +1239,9 @@ def build_review_pack(job_id: str, items: list[dict] | None = None, rebuild: boo
     """Собирает пакет разбора сомнительных мест: клипы (3,5 с до места, 1,5 с после) (mp3 моно 64 кбит/с).
     Manifest хранится в файле для legacy или в SQLite для SQLite-записи. Целиком запись никуда не уходит.
 
-    items — вопросы клиента по местам из review_items; без items — нейтральные вопросы:
+    items — вопросы клиента по местам из review_items, в переданном порядке; без items — нейтральные вопросы
+    по уровням важности (обязательно / желательно / по желанию), внутри уровня исходный порядок. У новых и
+    обновлённых карточек поле priority: label (уровень) и reason (причина). Формат items:
       [{"id": "r5", "question": "Кто говорит «…»?", "options": [
           {"label": "Анна", "decision": {"speaker": "Анна"}},
           {"label": "Вера",   "decision": {"speaker": "Вера"}},

@@ -102,6 +102,165 @@ class Assess(unittest.TestCase):
             "label": "по желанию", "reason": "В этом месте слышится короткое междометие или слово-паразит.",
         })
 
+    def test_contradiction_is_required_with_its_own_reason(self):
+        """O51-1: предложение модели или агента расходится с решением человека — «обязательно» при любых признаках."""
+        record = {"words": ["w1"], "proposals": [{"text": "иначе", "by": "model"}]}
+        for name, base in (("only", {"id": "c", "text": "встреча переносится", "reasons": ["contradiction"]}),
+                           ("with conf", {**conf_place(1, 1.0, text="угу"), "reasons": ["conf", "contradiction"]}),
+                           ("with overlap", {**overlap_place(2, 2.0), "reasons": ["overlap", "contradiction"]})):
+            with self.subTest(name):
+                self.assertNotEqual(P.assess(base)["level"], "required")
+                item = {**base, "contradiction": record}
+                self.assertEqual(P.assess(item)["level"], "required")
+                self.assertEqual(P.card_priority(item), {"label": "обязательно",
+                                                        "reason": "Предложение расходится с вашим решением."})
+        settled = {"id": "c", "text": "встреча переносится", "reasons": ["contradiction"],
+                   "contradiction": {"words": ["w1"], "proposals": [], "history": [{"choice": "keep"}]}}
+        self.assertEqual(P.assess(settled)["level"], "optional")
+
+    def test_capital_at_sentence_start_is_not_important(self):
+        """O51-2: четыре случая отчёта перепроверки и место после точки предыдущего слова реплики."""
+        cases = [
+            ({"id": "a", "text": "Угу.", "reasons": ["overlap"], "w1": 4}, None, "optional"),
+            ({"id": "b", "text": "угу", "reasons": ["overlap"], "w1": 4}, None, "optional"),
+            ({"id": "c", "text": "так. Потом", "reasons": ["overlap"], "w1": 2}, None, "optional"),
+            ({"id": "d", "text": "Угу.", "reasons": ["overlap"], "w1": 0}, None, "optional"),
+            ({"id": "e", "text": "Потом", "reasons": ["overlap"], "w1": 2}, {"after_sentence": frozenset({"e"})},
+             "optional"),
+            ({"id": "f", "text": "Потом", "reasons": ["overlap"], "w1": 2}, None, "required"),
+            ({"id": "g", "text": "так сказал Петров", "reasons": ["overlap"], "w1": 2}, None, "required"),
+            ({"id": "h", "text": "так. Петров сказал", "reasons": ["overlap"], "w1": 2}, {"terms": ["Петров"]},
+             "required"),
+        ]
+        for item, context, level in cases:
+            with self.subTest(item["id"]):
+                self.assertEqual(P.assess(item, context)["level"], level)
+        self.assertEqual(P.card_priority(cases[0][0]), {
+            "label": "по желанию", "reason": "При наложении голосов важное слово не выделено."})
+
+    def test_filler_is_not_raised_to_required(self):
+        """Заглавное междометие внутри реплики с вариантом-междометием: важное только по заглавной — не «обязательно»."""
+        item = {"id": "a", "text": "Ага", "alt_ctc": "Угу", "reasons": ["overlap", "asr"], "w1": 3}
+        self.assertTrue(P.assess(item)["signs"]["filler"])
+        self.assertEqual(P.assess(item)["level"], "optional")
+        item["text"] = "Ага пять"
+        self.assertEqual(P.assess(item)["level"], "required")
+
+    def test_sentence_start_places_finds_previous_word_of_the_reply(self):
+        segments = [{"words": [{"word_id": "a", "w": "Так.", "s": 0.0}, {"word_id": "b", "w": "Потом", "s": 0.5},
+                               {"word_id": "c", "w": "Петров", "s": 1.0}]},
+                    {"words": [{"word_id": "d", "w": "Да?", "s": 2.0}, {"word_id": "e", "w": "Нет", "s": 2.5}]}]
+        places = [{"id": "r1", "word_ids": ["b"], "t1": 0.5}, {"id": "r2", "word_ids": ["c"], "t1": 1.0},
+                  {"id": "r3", "seg": 1, "w1": 1, "t1": 2.5}, {"id": "r4", "seg": 1, "w1": 1, "t1": 9.0},
+                  {"id": "r5", "word_ids": ["a"], "t1": 0.0}, {"id": "r6", "seg": 7, "w1": 1, "t1": 2.5}]
+        self.assertEqual(P.sentence_start_places(segments, places), frozenset({"r1", "r3"}))
+        self.assertEqual(P.sentence_start_places(None, places), frozenset())
+
+    def test_sentence_start_places_uses_transcript_order_and_real_times(self):
+        """T341-2: первое слово — по порядку стенограммы; без w1 или без времени — не совпадение."""
+        segments = [{"words": [{"word_id": "a", "w": "Так.", "s": 0.0}, {"word_id": "b", "w": "Потом", "s": 0.5},
+                               {"word_id": "c", "w": "Петров", "s": 1.0}]},
+                    {"words": [{"word_id": "d", "w": "Да.", "s": None}, {"word_id": "e", "w": "Нет", "s": None}]}]
+        places = [{"id": "bc", "word_ids": ["b", "c"]}, {"id": "cb", "word_ids": ["c", "b"]},
+                  {"id": "no_w1", "seg": 1, "t1": None}, {"id": "no_time", "seg": 1, "w1": 1},
+                  {"id": "none_times", "seg": 1, "w1": 1, "t1": None}]
+        self.assertEqual(P.sentence_start_places(segments, places), frozenset({"bc", "cb"}))
+        for ids in (["b", "c"], ["c", "b"]):
+            item = {"id": "x", "text": "Потом сидоров", "reasons": ["overlap"], "w1": 1, "word_ids": ids}
+            context = {"after_sentence": P.sentence_start_places(segments, [item])}
+            self.assertEqual(P.assess(item, context)["level"], "optional")
+
+    def test_abbreviations_numbers_and_ellipsis_are_not_sentence_ends(self):
+        """T341-1: «г. Москва», инициал, «3.5», многоточие — не граница; «!», «?», точка после числа — граница."""
+        cases = {"город Москва": "required", "г. Москва": "required", "А. Петров": "required",
+                 "в 3.5 Москва": "required", "сло... Петров": "required", "сло…Петров": "required",
+                 "так. Потом": "optional", "да? Потом": "optional", "так.» Потом": "optional"}
+        for text, level in cases.items():
+            with self.subTest(text):
+                self.assertEqual(P.assess({"id": "x", "text": text, "reasons": ["overlap"], "w1": 2})["level"], level)
+        self.assertEqual(P._sentence_starts("было 5. Потом", False), [False, False, True])
+        self.assertEqual(P._sentence_starts("в 3.5 г. Москва", True), [True, False, False, False, False])
+        self.assertTrue(P._ends_sentence("так."))
+        self.assertTrue(P._ends_sentence("так?»"))
+        for word in ("г.", "т.", "А.", "так...", "так…", "так", "3.5", None):
+            with self.subTest(word=word):
+                self.assertFalse(P._ends_sentence(word))
+
+    def test_root_variant_word_keeps_its_position(self):
+        """T341-3: заглавная внутри варианта после начала предложения — важное слово расхождения корней."""
+        item = {"id": "x", "text": "так. потом сидоров", "alt_ctc": "так. потом Петров", "reasons": ["asr"], "w1": 1}
+        self.assertEqual(P.assess(item)["level"], "required")
+        self.assertEqual(P.card_priority(item)["reason"], "Варианты важного слова различаются по корню.")
+        item["alt_ctc"] = "так. Петров потом"
+        self.assertNotEqual(P.assess(item)["level"], "required")
+
+    def test_filler_that_is_a_vocabulary_term_stays_required(self):
+        """T341-4: междометие — термин словаря: при наложении «обязательно», причина — важное слово."""
+        item = {"id": "x", "text": "Понятно", "reasons": ["overlap"], "w1": 3}
+        self.assertEqual(P.assess(item, {"terms": ["Понятно"]})["level"], "required")
+        self.assertEqual(P.card_priority(item, {"terms": ["Понятно"]}),
+                         {"label": "обязательно", "reason": "При наложении голосов есть важное слово."})
+        self.assertEqual(P.assess(item)["level"], "optional")
+
+    def test_quotes_and_lowercase_single_letter_word_close_sentence(self):
+        """S341-2: открывающая кавычка после границы и «я.» — граница; инициал «А.» — нет. Оба пути."""
+        for text in ("да. „Потом сидоров", "сделал я. Потом", "так.» «Потом", "так?! (Потом"):
+            with self.subTest(text):
+                self.assertEqual(P.assess({"id": "x", "text": text, "reasons": ["overlap"], "w1": 2})["level"],
+                                 "optional")
+        self.assertEqual(P.assess({"id": "x", "text": "сказал А. Петров", "reasons": ["overlap"], "w1": 2})["level"],
+                         "required")
+        self.assertTrue(P._ends_sentence("я."))
+        self.assertTrue(P._ends_sentence("так.»"))
+        self.assertFalse(P._ends_sentence("А."))
+        segments = [{"words": [{"word_id": "a", "w": "сделал", "s": 0.0}, {"word_id": "b", "w": "я.", "s": 0.5},
+                               {"word_id": "c", "w": "Потом", "s": 1.0}, {"word_id": "d", "w": "А.", "s": 1.5},
+                               {"word_id": "e", "w": "Петров", "s": 2.0}]}]
+        places = [{"id": "c", "word_ids": ["c"]}, {"id": "e", "word_ids": ["e"]}]
+        self.assertEqual(P.sentence_start_places(segments, places), frozenset({"c"}))
+
+    def test_partial_variant_word_takes_its_reply_position(self):
+        """S341-3: вариант из одних отличающихся слов (words.review_items) — положение слова в реплике."""
+        try:
+            import words
+        except Exception:                                  # noqa: BLE001 — нет numpy в среде
+            self.skipTest("нет numpy")
+        segments = [{"speaker": "Анна", "start": 0.0, "text": "Готово. Потом сидоров",
+                     "words": [{"word_id": "a", "w": "Готово.", "s": 0.0, "e": 0.4},
+                               {"word_id": "b", "w": "Потом", "s": 0.5, "e": 0.9, "flags": ["conf"], "c": 0.4},
+                               {"word_id": "c", "w": "сидоров", "s": 1.0, "e": 1.5, "flags": ["asr"],
+                                "alt": "Петров"}]}]
+        (item,) = words.review_items(segments)
+        self.assertEqual((item["text"], item["alt_ctc"], item["w1"]), ("Потом сидоров", "Петров", 1))
+        positions = P.place_positions(segments, [item])
+        self.assertEqual(positions["variant_starts"], {item["id"]: {"alt_ctc": (False,)}})
+        context = {key: value for key, value in positions.items() if value}
+        self.assertEqual(P.assess(item, context)["level"], "required")
+        self.assertEqual(P.card_priority(item, context)["reason"], "Варианты важного слова различаются по корню.")
+        self.assertEqual(P.assess(item, {"after_sentence": positions["after_sentence"]})["level"], "wanted")
+        stale = dict(item, alt_ctc="Иванов")                # склейка не совпала — положение не берётся
+        self.assertNotIn(item["id"], P.place_positions(segments, [stale])["variant_starts"])
+
+    def test_term_cache_survives_concurrent_calls(self):
+        """T341-5: параллельные оценки с разными наборами терминов не падают при очистке кэша."""
+        import threading
+        errors = []
+
+        def work(n):
+            try:
+                for k in range(200):
+                    terms = [f"термин{n}x{k % 40}"]
+                    P.assess({"id": "x", "text": terms[0], "reasons": ["overlap"], "w1": 1}, {"terms": terms})
+            except Exception as ex:                      # noqa: BLE001 — любой сбой — провал теста
+                errors.append(ex)
+        threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertLessEqual(len(P._TERM_CACHE), 16)
+
     def test_repeat_gives_same_answer_and_input_unchanged(self):
         items = mixed_places()
         before = copy.deepcopy(items)

@@ -74,7 +74,7 @@ class OpenForDocumentTests(Isolated):
         with self.assertRaises(storage.StorageError) as caught:
             recordings.open_for_document(document)
         self.assertNotIsInstance(caught.exception, storage.Conflict)
-        self.assertIn("legacy-read", str(caught.exception))          # S281-2: общий текст отказа
+        self.assertIn("программа не читает", str(caught.exception))          # S281-2: общий текст отказа
         with self.assertRaises(storage.StorageError):
             recordings.read_review_pack_state(document)
 
@@ -90,9 +90,9 @@ class OpenForDocumentTests(Isolated):
 
 
 class LegacyFilesHintWithoutDatabaseTests(Isolated):
-    """S281-1: базы нет — экран (список записей и конфликтов) называет старые файлы и `rt.py legacy-read`, при любом старом значении ключа в настройках."""
+    """S281-1: базы нет — экран (список записей и конфликтов) сообщает об отсутствии поддержки старых файлов, при любом старом значении ключа в настройках."""
 
-    def test_screen_lists_name_legacy_read_when_database_is_missing(self):
+    def test_screen_lists_mention_unsupported_legacy_files_when_database_is_missing(self):
         import core_conflicts
         import core_screen
         for payload in (None, {"recording_backend": "legacy_files"}, {"recording_backend": "sqlite"}):
@@ -104,10 +104,10 @@ class LegacyFilesHintWithoutDatabaseTests(Isolated):
                 listed = core_screen.recording_list()
                 self.assertFalse(listed["available"])
                 self.assertIn("Базы записей ещё нет", listed["reason"])
-                self.assertIn("rt.py legacy-read", listed["reason"])
+                self.assertIn("программа не читает", listed["reason"])
                 conflicts = core_conflicts.list_all_conflicts()
                 self.assertFalse(conflicts["available"])
-                self.assertIn("rt.py legacy-read", conflicts["reason"])
+                self.assertIn("программа не читает", conflicts["reason"])
                 self.assertNotIn("перезаписывает", conflicts["reason"])   # файлового режима записи больше нет
         self.assertFalse(self.db.exists())
 
@@ -128,7 +128,7 @@ class InstallerOnEmptyDataDirTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
             report = json.loads(run.stdout)
             self.assertEqual((report["case"], report["ok"], report["recording_backend"]), ("created", True, "sqlite"))
-            self.assertIn("rt.py legacy-read", report["message"])     # S281-1: новая база — про старые файлы
+            self.assertIn("программа не читает", report["message"])     # S281-1: новая база — про старые файлы
             self.assertTrue((data / "state.sqlite3").is_file())
             # ключ записан явно, хотя совпадает с умолчанием: по нему следующий db-init узнает потерю базы
             self.assertEqual(json.loads((data / "config.json").read_text(encoding="utf-8"))["recording_backend"],
@@ -148,7 +148,7 @@ class InstallerOnEmptyDataDirTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
             report = json.loads(run.stdout)
             self.assertEqual(report["case"], "created")
-            self.assertIn("rt.py legacy-read", report["message"])
+            self.assertIn("программа не читает", report["message"])
             self.assertFalse((data / "state.sqlite3").exists())
 
 

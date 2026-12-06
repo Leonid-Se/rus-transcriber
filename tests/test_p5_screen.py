@@ -322,7 +322,7 @@ class ScreenRecordingListTests(unittest.TestCase):
         listed = core_screen.recording_list()
         self.assertEqual((listed["available"], listed["items"], listed["total"]), (False, [], 0))
         self.assertIn("Базы записей ещё нет", listed["reason"])
-        self.assertIn("rt.py legacy-read", listed["reason"])          # переноса нет (У-1), только чтение
+        self.assertIn("программа не читает", listed["reason"])
         self.assertNotIn("legacy-migration", listed["reason"])
         self.assertNotIn("в файлах", core_screen.recording_list()["reason"])
 

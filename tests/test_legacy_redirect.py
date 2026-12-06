@@ -214,8 +214,7 @@ class Refusals(Fixture):
         s = core.job_status(JOB)
         self.assertEqual(s["json"], str(self.legacy))
         self.assertIn("не перенесена в базу", s["migration_hint"])
-        # переносить нечем (У-1): подсказка ведёт к чтению старых файлов, не к переносу и не к legacy_files
-        self.assertIn("read_legacy_files", s["migration_hint"])
+        self.assertIn("не читает старые файлы записей", s["migration_hint"])
         for advice in ("import_legacy", "legacy-migration", "режим legacy_files", "перенесите"):
             self.assertNotIn(advice, s["migration_hint"])
         self.refused("not registered in the active store; эта стенограмма не перенесена в базу")

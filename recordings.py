@@ -105,10 +105,7 @@ def document_backend_hint(document_path):
         return None
 
 
-# S281: одна подсказка для всех мест, где базы нет (отказ open_for_document, экран, db-init при created):
-# записи прежнего файлового режима рядом с аудио в базу не переносятся, но читаются.
-LEGACY_FILES_HINT = ("старые файлы записей (прежний файловый режим) в базу не переносятся; их можно прочитать: "
-                     "read_legacy_files (rt.py legacy-read)")
+LEGACY_FILES_HINT = "программа не читает старые файлы записей (прежний файловый режим) и не переносит их в базу"
 
 
 def open_for_document(document_path, path=None, readonly=False):
@@ -121,7 +118,8 @@ def open_for_document(document_path, path=None, readonly=False):
         path = paths.STATE_DB
     hint = document_backend_hint(document_path)
     if not Path(path).is_file():
-        raise storage.StorageError("SQLite database is missing for this recording; " + LEGACY_FILES_HINT)
+        raise storage.StorageError("База SQLite для этой записи отсутствует. Проверьте базу командой `rt.py db-init`. "
+                                   f"Учтите, что {LEGACY_FILES_HINT}.")
     store = open_store(path, readonly=readonly)
     try:
         binding = resolve_document(store, document_path)
@@ -218,8 +216,7 @@ def _refs(copies):
 
 _MIGRATION_HINTS = {
     "found": "эта стенограмма перенесена в базу: {refs} — используйте его",
-    "not_migrated": "эта стенограмма не перенесена в базу, и перенести её нечем; старые файлы записи можно "
-                    "прочитать: read_legacy_files (rt.py legacy-read)",
+    "not_migrated": "эта стенограмма не перенесена в базу; программа не читает старые файлы записей",
     "changed": "старый файл изменился после переноса в базу; запись в базе — {refs}; выберите её явно",
     "file_missing": "старого файла нет на диске; записи в базе по этому пути — {refs}; выберите запись явно",
     # файла нет и по его пути ничего не переносили: переносить нечего, но запись могли перенести из другой папки

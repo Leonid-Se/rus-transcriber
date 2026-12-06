@@ -52,10 +52,6 @@ rus-transcriber: расшифровка речи на этом компьюте�
 Ненайденные цитаты готовой свёртки модель исправляет только по просьбе человека: workflow_repair_quotes
 (allow_cloud_model=true — лишь при его прямом согласии на эту отправку) или кнопка на локальном экране.
 Для человека есть локальный экран (rt.py screen); он же показывает историю, конфликты и резерв.
-Старые файлы записи рядом с аудио (прежний файловый режим) в базу не переносятся, их можно только
-прочитать: read_legacy_files(path) — стенограмма, ответы человека и подсказка,
-на месте ли слова карточки (не обещание, что прежнее «Применить» внесло бы ответ: отказы из-за правки слов
-человеком, прослушивания, пересечения карточек не повторены); в базу это не вносится.
 
 1. Запуск: start_transcription(audio_path, names="Анна, Борис", group="…"). names — участники записи, если известны
    (голоса ищутся только среди них); num_speakers — только если число голосов известно точно; group нужен, когда в
@@ -94,7 +90,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.05.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.06.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -421,25 +417,6 @@ def read_recording_revision(recording_id: str, kind: str, revision: int) -> str:
         return json.dumps(core.read_recording_revision(recording_id, kind, revision), ensure_ascii=False)
     except (core.CoreError, storage.StorageError, ValueError, KeyError, OSError) as ex:
         return json.dumps({"error": core.say_error(ex)}, ensure_ascii=False)
-
-
-@mcp.tool()
-def read_legacy_files(path: str, offset: int = 0, limit: int = 40) -> str:
-    """Прочитать старые файлы записи рядом с аудио (прежний файловый режим): path — `<имя>.transcript.json`
-    или `.transcript.md`. Только чтение: ничего не создаёт и не меняет, в базу не вносит. Показывает сводку
-    стенограммы и строки «Говорящий: текст» окном offset/limit, карточки разбора с ответами человека и их
-    состоянием, архивы прежних пакетов и конспекты (с sha256). У ответа, который «Применить» попробовало бы
-    внести (ждёт или прошлое «Применить» его не внесло), apply_hint — подсказка, не предсказание исхода:
-    words_in_place — слова карточки на месте (preview: было → стало, если бы ответ внёсся); отказы «Применить»
-    из-за правки слов человеком, прослушивания, пересечения карточек не повторены, так что внесение не обещано;
-    not_applied — прежнее «Применить» не внесло бы (apply_hint_why); check — решают проверки, которые чтение не
-    повторяет. Это не применение и не подтверждение человека. Если запись перенесена в базу, действующее
-    состояние — в базе (database_note). Документ базы (v4/*.transcript.json) не читается — read_recording_result."""
-    import legacy_read
-    try:
-        return json.dumps(legacy_read.read(path, offset, limit), ensure_ascii=False)
-    except (ValueError, OSError) as ex:
-        return json.dumps({"error": str(ex)}, ensure_ascii=False)
 
 
 @mcp.tool()

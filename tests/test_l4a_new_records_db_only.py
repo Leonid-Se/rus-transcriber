@@ -61,7 +61,7 @@ class StartTranscriptionRefusesWithoutStore(unittest.TestCase):
 
     def assert_refused_with_hint(self, ctx):
         self.assertIn("rt.py db-init", str(ctx.exception))
-        self.assertIn("rt.py legacy-read", str(ctx.exception))       # переноса нет (У-1), только чтение
+        self.assertIn("программа не читает", str(ctx.exception))
         self.assertNotIn("legacy-migration", str(ctx.exception))
         self.launch.assert_not_called()
 

@@ -394,9 +394,8 @@ def start_transcription(audio_path, num_speakers=0, emotions=True, vocab_path=""
     if names_list:
         args += ["--names", ",".join(names_list)]
     # новые записи хранятся только в базе (Л-4а): проверка — после аргументов и до запуска тяжёлой задачи
-    hint = ("Проверьте базу командой `rt.py db-init`; "
-            "старые записи в базу не переносятся, их файлы можно прочитать: rt.py legacy-read.")
     import recordings
+    hint = f"Проверьте базу командой `rt.py db-init`; {recordings.LEGACY_FILES_HINT}."
     import storage
     if not recordings.SQLITE_RUNTIME_READY:
         raise CoreError("SQLite backend ещё не доступен: не все операции записи переведены")

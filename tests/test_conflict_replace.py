@@ -1507,13 +1507,13 @@ class ConflictMCPCompatibilityTests(ScreenCase):
 
 class LegacyPromiseTests(ScreenCase):
     """Базы нет: раздел не обещает защиты записям вне базы. После У-2б файлового режима записи нет (S281-1):
-    вместо предупреждения «перезаписывает» раздел говорит, что старые файлы здесь не видны и как их прочитать."""
+    вместо предупреждения «перезаписывает» раздел говорит, что старые файлы здесь не видны и программа их не читает."""
     with_database = False
 
     def test_legacy_mode_does_not_promise_protection(self):
         reason = self.listing()["reason"]
         self.assertIn("не видны", reason)
-        self.assertIn("rt.py legacy-read", reason)
+        self.assertIn("программа не читает", reason)
         self.assertNotRegex(reason.casefold(), "защищ|не затира")
 
 

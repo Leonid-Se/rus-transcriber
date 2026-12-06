@@ -109,8 +109,6 @@
   "freeform.py -> transcript._place_time": 2,
   "legacy_anchors.py -> transcript._find_span": 1,
   "legacy_anchors.py -> transcript._place_time": 1,
-  "legacy_read.py -> review_pack._applied_map": 3,
-  "legacy_read.py -> review_pack._sig": 1,
   "llm_provider.py -> model_tasks._CLOSING": 1,
   "llm_provider.py -> model_tasks._SENTENCE_END": 2,
   "recordings.py -> conspect._write_files_raw": 1,

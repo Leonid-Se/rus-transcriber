@@ -1,106 +1,36 @@
-"""Эталонные сценарии поведения: старые файлы записи (S07) и свёртка по сохранённому ответу модели (S15).
+"""Эталонные сценарии поведения: свёртка по сохранённому ответу модели (S15).
 
 Продолжение `scenarios.py` (план правил кодом, Б.4). Регистрация — в конце `scenarios.py`. Все данные
-синтетические: образцы `tests/legacy_samples` и `tests/ch0_samples.py`, облако подменено. Рабочий код не меняется."""
+синтетические: `tests/ch0_samples.py`, облако подменено. Рабочий код не меняется."""
 import copy
-import json
-from pathlib import Path
 from unittest import mock
 
-import kit
 from kit import Golden
 
-import legacy_read  # noqa: E402
-
-# случаи S07: (имя из `test_legacy_read.CASES` или образец, что показывает)
-S07_CASES = [
-    ("built", "образец: ответ r3 применён, r4 ждёт «Применить»"),
-    ("built_archive", "после пересборки пакета: в папке разбора есть архив редакции"),
-    ("waiting", "вторая запись: ответ ждёт «Применить» на той же ревизии"),
-    ("built_human_edit", "слово места r4 исправлено в файле правкой автора human (чтение автора правки не показывает)"),
-    ("built_agent_edit", "то же, но автор правки claude (чтение выдаёт то же, что для human)"),
-    ("built_overlap", "две ждущие карточки на одних словах"),
-    ("built_old_card", "ждущая карточка старого вида без ID слов, перекрывает r4"),
-    ("built_word_missing", "слова места r4 в стенограмме нет"),
-    ("built_no_actor", "ответ без автора — «Применить» откажет целиком"),
-    ("built_skip", "пропуск — не ждёт «Применить»"),
-    ("built_revert", "отмена внесённого ответа"),
-    ("waiting_free", "свой ответ человека"),
-    ("waiting_negative", "свой ответ-отрицание"),
-    ("built_pause", "место-пауза с «Оставить как есть»"),
-]
-
-
-def _legacy_view(g, rep):
-    """Чтение, как его видит человек и агент: стенограмма, пакет разбора, подсказки; без путей, хэшей, версий."""
-    tr = rep["transcript"]
-    g.line(f"стенограмма: реплик {tr['segments']}, слов {tr['words']}, говорящие: {', '.join(tr['speakers']) or '—'}; "
-           f"мест {tr['places']}, открытых {tr['places_open']}")
-    for line in tr["lines"]:
-        g.line(f"   {line}")
-    g.line(f"файл .md рядом: {'есть' if rep.get('md') else 'нет'}")
-    pk = rep.get("review_pack")
-    if not pk:
-        g.line("папки разбора нет")
-    else:
-        g.line(f"папка разбора: карточек {pk['cards']}, исходная ревизия стенограммы {pk['source_revision']}; "
-               f"состояния {kit.dump(pk['states'])}")
-        g.line(f"подсказки «на месте ли слова»: {kit.dump(pk['apply_hints'])}")
-        g.line(f"«Применить» откажет целиком: {pk.get('apply_refused') or 'нет'}")
-        for row in pk["archives"]:
-            g.line(f"архив редакции: ответов {row['answers']}, применено {row['applied']}, карточек {row['cards']}")
-        for it in pk["items"]:
-            g.line(f"{it['card']}. {it['id']} «{it.get('text')}» ({it.get('speaker')}, {it.get('t')}): "
-                   f"{it['question']}; варианты: {'; '.join(it['options'])}")
-            g.line(f"   состояние: {it['state']}" + (f" — {it['why']}" if it.get("why") else ""))
-            if it.get("answer"):
-                a = it["answer"]
-                g.line("   ответ: " + kit.dump({k: a[k] for k in ("kind", "option", "text", "actor_kind", "source")
-                                                if a.get(k) is not None}))
-            if it.get("preview"):
-                g.line(f"   было → станет: «{it['preview'].get('before')}» → «{it['preview'].get('after')}»")
-            if it.get("apply_hint"):
-                g.line(f"   подсказка: {it['apply_hint']}")
-    for row in rep.get("conspects") or []:
-        g.line("свёртка в файлах: " + kit.dump({k: v for k, v in row.items() if k not in ("file", "sha256")}))
-    g.line(f"чтение что-то записало: {'да' if rep.get('writes') else 'нет'}")
-
-
 def s07(ctx):
-    """Старые файлы записи рядом с аудио (прежний файловый режим): только чтение `legacy_read.read` —
-    то, что отвечают `rt.py legacy-read` и MCP `read_legacy_files`. По образцам `tests/legacy_samples` и
-    правкам `test_legacy_read.CASES`; чтение не меняет ни одного файла."""
-    import legacy_sample_loader as samples
-    import test_legacy_read as legacy_tests
-    g = Golden("S07", "Прежние файлы записи: только чтение (legacy-read)", human=True)
-    g.roots.append(ctx.root)
-    for n, (case, what) in enumerate(S07_CASES, 1):
-        g.section(f"{n}. {case} — {what}")
-        side, jp = legacy_tests.make_case(case, ctx.root / case)
-        before = legacy_tests.snapshot(side.parent)
-        rep = legacy_read.read(str(jp))
-        _legacy_view(g, rep)
-        g.line(f"файлы записи после чтения не изменились: {'да' if legacy_tests.snapshot(side.parent) == before else 'нет'}")
-    g.section(f"{len(S07_CASES) + 1}. saved — один файл стенограммы без папки разбора")
-    side = ctx.root / "saved" / "запись.rus-transcriber"
-    audio = ctx.root / "saved" / "запись.wav"
-    audio.parent.mkdir(parents=True)
-    audio.write_bytes(b"synthetic audio")
-    jp = samples.load("saved", side, audio)
-    before = legacy_tests.snapshot(side.parent)
-    _legacy_view(g, legacy_read.read(str(jp)))
-    g.line(f"файлы записи после чтения не изменились: {'да' if legacy_tests.snapshot(side.parent) == before else 'нет'}")
-    g.section(f"{len(S07_CASES) + 2}. Отказы чтения")
-    for what, path in (("файла нет", ctx.root / "нет.transcript.json"), ("не стенограмма (звук)", audio)):
-        try:
-            legacy_read.read(str(path))
-            g.line(f"{what}: чтение не отказало")
-        except legacy_read.LegacyReadError as ex:
-            g.line(f"{what}: отказ — {ex}")
+    """Старый файл остаётся на диске после отказа открыть его как запись."""
+    import recordings
+    import storage
+
+    g = Golden("S07", "Прежние файлы записи: отказ открыть без базы", human=True)
+    document = ctx.root / "sample.transcript.json"
+    original = b'{"segments": []}'
+    document.write_bytes(original)
+    original_entries = set(ctx.root.iterdir())
+    database = ctx.root / "state.sqlite3"
+    try:
+        recordings.open_for_document(document, path=database)
+    except storage.StorageError as ex:
+        g.line(str(ex))
+    else:
+        raise AssertionError("старый файл открылся без базы")
+    assert document.read_bytes() == original
+    assert not database.exists()
+    assert set(ctx.root.iterdir()) == original_entries
+    g.line("Старый файл сохранён, база не создана. Состав папки не изменился.")
     return g.text()
 
 
-# ---------- S15: свёртка по сохранённому ответу модели ----------
 def _repair_world():
     """Запись с двумя репликами и сохранённым ответом модели (облако не вызывалось): помощники
     `test_quote_repair.RepairBase`; уборку (`doCleanups`) делает вызывающий."""

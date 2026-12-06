@@ -21,7 +21,6 @@ from urllib.parse import quote
 
 SESSION_PAGES = 10  # session.list pages of 100 per checkout; more is treated as unverifiable
 
-
 def command(args, cwd=None, timeout=30):
     p = subprocess.run([str(x) for x in args], cwd=cwd, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=timeout,
@@ -200,6 +199,17 @@ def worktree_entries(repo_root):
                 entry["locked"] = True
         entries.append(entry)
     return entries
+
+
+def in_main(path, head):
+    """Is this commit already in the last fetched origin/main? No fetch: a stale ref only keeps more."""
+    p = subprocess.run(["git", "--no-optional-locks", "-C", str(path), "merge-base",
+                        "--is-ancestor", head, "refs/remotes/origin/main"],
+                       capture_output=True, timeout=30,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if p.returncode not in (0, 1):
+        raise RuntimeError("command failed")
+    return p.returncode == 0
 
 
 def pr_state(repo, branch, head):
@@ -425,7 +435,10 @@ class Manager:
             raise ValueError("remote branch changed")
         return pr
 
-    def sweep_one(self, path, apply=False):
+    def sweep_one(self, path, apply=False, check_pr=True):
+        """`check_pr=False` (dry run only) skips the merged-PR proof and its fetch, for inventory."""
+        if apply and not check_pr:
+            raise ValueError("merged PR check required")
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("removed"):
             if apply:
@@ -464,7 +477,8 @@ class Manager:
             own_archived = bool(own["time"].get("archived"))
         unchanged_finished = (info["head"] == data.get("base_head")
                               and (data.get("released") or own_archived))
-        pr = None if unchanged_finished else self.merged_pr(repo, info["branch"], info["head"])
+        pr = (None if unchanged_finished or not check_pr
+              else self.merged_pr(repo, info["branch"], info["head"]))
         if not apply:
             return "would-remove"
         # Recheck after network calls. Never remove while another registered owner is active.
@@ -538,22 +552,35 @@ class Manager:
         write_json(self.state / "last-sweep.result", {"time": time.time(), "results": results})
         return results
 
+    def removable(self, record_path, cwd, head):
+        """The dry-run checks of sweep (clean with ignored files, Claude owner, OpenCode sessions),
+        then HEAD still the commit whose PR was checked: a newer commit is unproven work."""
+        try:
+            return (self.sweep_one(record_path, check_pr=False) == "would-remove"
+                    and git(cwd, "rev-parse", "HEAD") == head)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+            return False
+
     def inventory(self, github=True):
         """Read-only survey of every worktree: never removes, moves or writes anything in Git.
 
         `hint` is only a suggestion for a human: review-removal | keep | check | ok.
         Any check that cannot be made leaves the worktree on keep/check, never on removal.
         """
-        records = {}
+        records, owners = {}, {}
         for p in self.state.glob("*.json"):
             try:
                 r = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             if isinstance(r, dict) and isinstance(r.get("cwd"), str) and not r.get("removed"):
-                records[norm_path(r["cwd"])] = r
+                key = norm_path(r["cwd"])
+                records[key] = r
+                owners.setdefault(key, []).append(p)
         rows = []
-        for repo in self.config["repos"]:
+        # `survey` repositories are only listed here: hooks, register and sweep never see them.
+        for repo, survey in ([(r, False) for r in self.config["repos"]] +
+                             [(r, True) for r in self.config.get("survey", [])]):
             excluded = {norm_path(p) for p in repo.get("excluded", [])}
             try:
                 entries = worktree_entries(repo["root"])
@@ -564,10 +591,11 @@ class Manager:
                 path = e["path"]
                 exists = Path(path).exists()
                 try:
-                    managed = index > 0 and safe_checkout(repo["root"], path)
+                    managed = index > 0 and not survey and safe_checkout(repo["root"], path)
                 except OSError:
                     managed = False
-                kind = "main-clone" if index == 0 else ("managed-root" if managed else "outside-roots")
+                kind = ("main-clone" if index == 0 else "survey-only" if survey
+                        else "managed-root" if managed else "outside-roots")
                 changes = None
                 if exists:
                     try:
@@ -577,8 +605,11 @@ class Manager:
                         pass
                 key = norm_path(path)
                 record = records.get(key)
-                registration = ("-" if index == 0 else "excluded" if key in excluded
+                registration = ("-" if index == 0 else "survey-only" if survey
+                                else "excluded" if key in excluded
                                 else "registered" if record else "unregistered")
+                if survey:
+                    record = None  # Another repository: this registry says nothing about it.
                 owner_active = False
                 if record and record.get("tool") == "claude" and record.get("owner"):
                     try:
@@ -592,21 +623,29 @@ class Manager:
                     except (OSError, ValueError, KeyError, TypeError, RuntimeError,
                             subprocess.SubprocessError):
                         pr = "unknown"
+                # For a human only: is the head already in the last fetched origin/main (e.g. a
+                # detached copy whose work was pushed to main without a PR)? Unknown is None.
+                merged_main = None
+                if index > 0 and exists and e["head"]:
+                    try:
+                        merged_main = in_main(path, e["head"])
+                    except (OSError, RuntimeError, subprocess.SubprocessError):
+                        pass
                 if index == 0:
                     hint = "ok" if e["branch"] == "main" and changes == 0 else "check"
                 elif not exists:
                     hint = "check"
-                elif e["locked"] or owner_active or changes != 0:
-                    hint = "keep"
-                elif pr == "merged":
+                elif (pr == "merged" and registration == "registered" and not e["locked"]
+                      and len(owners.get(key, [])) == 1 and self.removable(owners[key][0], path, e["head"])):
                     hint = "review-removal"
                 else:
+                    # Unregistered, excluded and survey copies have no verifiable owner or session.
                     hint = "keep"
                 rows.append({"kind": kind, "worktree": path, "branch": e["branch"],
                              "head": (e["head"] or "")[:12], "detached": e["detached"],
                              "locked": e["locked"], "missing": not exists, "changes": changes,
                              "registration": registration, "owner_active": owner_active,
-                             "pr": pr, "hint": hint})
+                             "pr": pr, "in_main": merged_main, "hint": hint})
         return rows
 
 

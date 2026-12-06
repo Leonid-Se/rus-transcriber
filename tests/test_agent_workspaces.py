@@ -153,9 +153,16 @@ class HousekeepingTests(unittest.TestCase):
     def test_inventory_lists_main_clone_and_task_without_changing_anything(self):
         before_state = sorted((p.name, p.stat().st_mtime_ns) for p in self.m.state.glob("*.json"))
         before_branches = self.g("branch", "--list")
+        calls, sweep_one = [], aw.Manager.sweep_one
+
+        def dry_only(manager, path, apply=False, check_pr=True):
+            calls.append((apply, check_pr))
+            return sweep_one(manager, path, apply, check_pr)
         with patch.object(aw, "pr_state", return_value="merged"), \
-                patch.object(aw.Manager, "sweep_one", side_effect=AssertionError("unexpected sweep")):
+                patch.object(aw.Manager, "sweep_one", dry_only):
             rows = self.m.inventory()
+        self.assertEqual(calls, [(False, False)])
+        self.m.merged_pr.assert_not_called()
         main = self.row(rows, self.repo)
         task = self.row(rows, self.cwd)
         self.assertEqual((main["kind"], main["branch"], main["changes"], main["hint"]),
@@ -185,6 +192,81 @@ class HousekeepingTests(unittest.TestCase):
             row = self.row(self.m.inventory(), self.cwd)
         self.assertEqual((row["pr"], row["hint"]), ("unknown", "keep"))
         self.assertEqual(self.row(self.m.inventory(github=False), self.cwd)["pr"], "-")
+
+    def test_inventory_suggests_removal_only_after_sweep_checks(self):
+        with patch.object(aw, "pr_state", return_value="merged"):
+            # An ignored file is invisible in `changes`, but sweep's check sees it.
+            (self.cwd / "keep.scratch").write_text("x", encoding="utf-8")
+            row = self.row(self.m.inventory(), self.cwd)
+            self.assertEqual((row["changes"], row["hint"]), (0, "keep"))
+            (self.cwd / "keep.scratch").unlink()
+            # A live session (here: OpenCode's "recent session") keeps the copy.
+            with patch.object(aw.Manager, "sweep_one", side_effect=ValueError("recent session")):
+                self.assertEqual(self.row(self.m.inventory(), self.cwd)["hint"], "keep")
+            # A commit made while inventory runs: the merged PR was checked for the old head.
+            sweep_one = aw.Manager.sweep_one
+
+            def commit_meanwhile(manager, path, apply=False, check_pr=True):
+                (self.cwd / "file.txt").write_text("newer\n", encoding="utf-8")
+                aw.git(self.cwd, "commit", "-qam", "newer")
+                return sweep_one(manager, path, apply, check_pr)
+            with patch.object(aw.Manager, "sweep_one", commit_meanwhile):
+                row = self.row(self.m.inventory(), self.cwd)
+            self.assertEqual((row["head"], row["hint"]), (self.head[:12], "keep"))
+            aw.git(self.cwd, "reset", "-q", "--hard", self.head)
+            # Two records for one checkout: no single verifiable owner.
+            twin = self.m.record_path("claude", "synthetic-twin")
+            twin.write_text(self.path.read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertEqual(self.row(self.m.inventory(), self.cwd)["hint"], "keep")
+            twin.unlink()
+            # An unregistered copy has no owner to check, even with a merged PR.
+            other = self.repo / ".claude/worktrees/other"
+            self.g("worktree", "add", "-q", "-b", "feature/other", str(other), "HEAD")
+            rows = self.m.inventory()
+            self.assertEqual(self.row(rows, other)["hint"], "keep")
+            self.assertEqual(self.row(rows, self.cwd)["hint"], "review-removal")
+        # Without GitHub the PR is unknown: never a removal hint.
+        self.assertEqual(self.row(self.m.inventory(github=False), self.cwd)["hint"], "keep")
+        # No origin/main in the sample: "in main" is unknown.
+        self.assertIsNone(self.row(self.m.inventory(github=False), self.cwd)["in_main"])
+
+    def test_sweep_without_pr_check_is_dry_run_only(self):
+        with self.assertRaisesRegex(ValueError, "merged PR check required"):
+            self.m.sweep_one(self.path, apply=True, check_pr=False)
+        self.assertTrue(self.cwd.exists())
+
+    def test_inventory_surveys_other_repository_without_managing_it(self):
+        other = self.root / "other"
+        other.mkdir()
+        aw.git(other, "init", "-q", "-b", "main")
+        aw.git(other, "config", "user.name", "Synthetic")
+        aw.git(other, "config", "user.email", "synthetic@example.invalid")
+        (other / "note.md").write_text("base\n", encoding="utf-8")
+        aw.git(other, "add", ".")
+        aw.git(other, "commit", "-qm", "base")
+        copy_dir = self.root / "temp-copy"
+        aw.git(other, "worktree", "add", "-q", "--detach", str(copy_dir), "HEAD")
+        (copy_dir / "note.md").write_text("pushed\n", encoding="utf-8")
+        aw.git(copy_dir, "commit", "-qam", "pushed")
+        # The copy's work is in origin/main, as after `git push HEAD:main`.
+        aw.git(other, "update-ref", "refs/remotes/origin/main", aw.git(copy_dir, "rev-parse", "HEAD"))
+        self.config["survey"] = [{"root": str(other), "github": "synthetic/other"}]
+        m = aw.Manager(self.config)
+        before = sorted(p.name for p in m.state.glob("*.json"))
+        with patch.object(aw, "pr_state", return_value="merged"):
+            row = self.row(m.inventory(), copy_dir)
+        self.assertEqual((row["kind"], row["registration"], row["detached"], row["in_main"],
+                          row["hint"]), ("survey-only", "survey-only", True, True, "keep"))
+        (copy_dir / "note.md").write_text("local\n", encoding="utf-8")
+        aw.git(copy_dir, "commit", "-qam", "local only")
+        row = self.row(m.inventory(github=False), copy_dir)
+        self.assertEqual((row["in_main"], row["hint"]), (False, "keep"))
+        # Survey repositories never reach the registry or sweep.
+        self.assertEqual(m.register("claude", "survey-session", str(copy_dir)), {"status": "ignored"})
+        self.assertEqual(sorted(p.name for p in m.state.glob("*.json")), before)
+        with patch.object(m, "merged_pr", return_value={"number": 1}):
+            self.assertNotIn(str(copy_dir), json.dumps(m.sweep()))
+        self.assertTrue(copy_dir.exists())
 
     def test_inventory_flags_main_clone_off_main_and_missing_checkout(self):
         self.g("switch", "-q", "-c", "stray")

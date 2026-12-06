@@ -613,6 +613,70 @@ class HousekeepingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "active session"):
                 self.m.opencode_sessions(data)
 
+    def test_opencode_sessions_follow_pages_until_empty(self):
+        # OpenCode 2.4 returns a next cursor even on the last page (live check 06.12.2026).
+        data = {"cwd": str(self.cwd), "session": "ses_a"}
+        a = {"id": "ses_a", "location": {"directory": str(self.cwd)},
+             "time": {"updated": 1, "busy": 0, "idle": 1, "archived": 1}}
+        b = {"id": "ses_b", "location": {"directory": str(self.cwd)},
+             "time": {"updated": 1, "busy": 2, "idle": 1}}
+        pages = {None: [a], "c1": [b], "c2": []}
+        calls = []
+        def api(op, **kw):
+            if op == "session.get":
+                return {"data": a}
+            calls.append(kw.get("cursor"))
+            nxt = {None: "c1", "c1": "c2", "c2": "c3"}[kw.get("cursor")]
+            return {"data": pages[kw.get("cursor")], "cursor": {"next": nxt}}
+        with patch.object(self.m, "api", side_effect=api):
+            with self.assertRaisesRegex(ValueError, "active session"):
+                self.m.opencode_sessions(data)
+        self.assertEqual(calls, [None, "c1", "c2", None])
+        b["time"]["busy"] = 0
+        calls.clear()
+        with patch.object(self.m, "api", side_effect=api):
+            self.assertEqual([s["id"] for s in self.m.opencode_sessions(data)], ["ses_a", "ses_b"])
+
+    def test_opencode_session_updated_while_paging_is_seen(self):
+        # The list is ordered by update time: an unread session updated after page 1
+        # moves in front of the cursor and appears only when page 1 is read again.
+        data = {"cwd": str(self.cwd), "session": "ses_a"}
+        a = {"id": "ses_a", "location": {"directory": str(self.cwd)},
+             "time": {"updated": 1, "busy": 0, "idle": 1, "archived": 1}}
+        live = {"id": "ses_live", "location": {"directory": str(self.cwd)},
+                "time": {"updated": time.time() * 1000, "busy": 0, "idle": 1}}
+        first = [[a], [live, a]]
+        def api(op, **kw):
+            if op == "session.get":
+                return {"data": a}
+            if kw.get("cursor"):
+                return {"data": [], "cursor": {}}
+            return {"data": first.pop(0), "cursor": {"next": "c1"}}
+        with patch.object(self.m, "api", side_effect=api):
+            with self.assertRaisesRegex(ValueError, "recent session"):
+                self.m.opencode_sessions(data)
+
+    def test_opencode_sessions_without_end_are_unverifiable(self):
+        s = {"id": "ses_x", "location": {"directory": str(self.cwd)},
+             "time": {"updated": 1, "busy": 0, "idle": 1, "archived": 1}}
+        with patch.object(self.m, "api", side_effect=lambda op, **kw: {
+                "data": [s], "cursor": {"next": "again"}}):
+            with self.assertRaisesRegex(RuntimeError, "too many sessions"):
+                self.m.opencode_sessions({"cwd": str(self.cwd), "session": "ses_x"})
+
+    def test_opencode_malformed_session_page_is_unverifiable(self):
+        s = {"id": "ses_x", "location": {"directory": str(self.cwd)},
+             "time": {"updated": 1, "busy": 0, "idle": 1, "archived": 1}}
+        for bad in ({}, "", None):
+            with self.subTest(bad=bad):
+                def api(op, **kw):
+                    if kw.get("cursor"):
+                        return {"data": bad, "cursor": {"next": "c2"}}
+                    return {"data": [s], "cursor": {"next": "c1"}}
+                with patch.object(self.m, "api", side_effect=api):
+                    with self.assertRaisesRegex(RuntimeError, "unexpected session page"):
+                        self.m.opencode_sessions({"cwd": str(self.cwd), "session": "ses_x"})
+
     def test_unknown_sandbox_is_not_adopted(self):
         sandbox = self.m.sandbox_path(self.cwd)
         (sandbox / "workspace-sandbox.marker").unlink()

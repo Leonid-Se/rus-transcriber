@@ -4,7 +4,7 @@ No model calls. The configuration and registry live OUTSIDE the repository.
 GitHub workflows and native Claude cleanup remain responsible for their own scope.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import ctypes
 from datetime import datetime, timezone
 import hashlib
@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -45,9 +44,9 @@ def write_json(path, value):
 
 
 @contextmanager
-def registry_lock(state, timeout=20):
+def registry_lock(state, timeout=20, name="registry.lock"):
     state.mkdir(parents=True, exist_ok=True)
-    with (state / "registry.lock").open("a+b") as f:
+    with (state / name).open("a+b") as f:
         # Locking a byte beyond EOF is supported; reading or writing it before
         # locking races with another process on Windows.
         f.seek(0)
@@ -73,6 +72,23 @@ def registry_lock(state, timeout=20):
                 msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(f, fcntl.LOCK_UN)
+
+
+@contextmanager
+def checkout_locks(state, *cwds):
+    keys = sorted({hashlib.sha256(norm_path(p).encode()).hexdigest() for p in cwds})
+    with ExitStack() as stack:
+        for key in keys:
+            stack.enter_context(registry_lock(state, name="checkout-" + key + ".lock"))
+        yield
+
+
+@contextmanager
+def task_lock(state, path, *cwds):
+    """Always record first, then sorted canonical paths; registry is taken only inside."""
+    with registry_lock(state, name=path.stem + ".lock"):
+        with checkout_locks(state, *cwds):
+            yield
 
 
 def linked(path):
@@ -172,7 +188,7 @@ def claude_owner():
 
 
 def norm_path(p):
-    """Comparison key for reporting only; resolves short (8.3) names Git may print differently."""
+    """Canonical comparison/lock key; resolves short (8.3) names Git may print differently."""
     try:
         return os.path.normcase(str(Path(p).resolve()))
     except OSError:
@@ -259,17 +275,18 @@ class Manager:
         """
         if tool != "opencode":
             raise ValueError("task binding cannot be silently replaced")
-        own = path.stem
-        for other_path in self.state.glob("*.json"):
-            if other_path.stem.split("-moved-")[0] == own:
-                continue
-            other = json.loads(other_path.read_text(encoding="utf-8"))
-            if (isinstance(other, dict) and not other.get("removed") and
-                    os.path.normcase(str(other.get("cwd"))) == os.path.normcase(str(cwd))):
-                raise ValueError("checkout bound to another session")
-        earlier = self.moved_path(path, str(cwd))
-        if earlier.exists() and not json.loads(earlier.read_text(encoding="utf-8")).get("removed"):
-            return
+        with registry_lock(self.state):
+            own = path.stem
+            for other_path in self.state.glob("*.json"):
+                if other_path.stem.split("-moved-")[0] == own:
+                    continue
+                other = json.loads(other_path.read_text(encoding="utf-8"))
+                if (isinstance(other, dict) and not other.get("removed") and
+                        os.path.normcase(str(other.get("cwd"))) == os.path.normcase(str(cwd))):
+                    raise ValueError("checkout bound to another session")
+            earlier = self.moved_path(path, str(cwd))
+            if earlier.exists() and not json.loads(earlier.read_text(encoding="utf-8")).get("removed"):
+                return
         if git(cwd, "status", "--porcelain", "--untracked-files=all", "--ignored"):
             raise ValueError("new checkout is not clean")
         try:
@@ -309,21 +326,6 @@ class Manager:
             (p / sub).mkdir(exist_ok=True)
         return p
 
-    def cleanup_sandbox(self, cwd):
-        p = self.sandbox_path(cwd)
-        if not p.exists():
-            return
-        if any(linked(x) for x in (p, p.parent)):
-            raise ValueError("linked sandbox")
-        marker = p / "workspace-sandbox.marker"
-        if linked(marker) or marker.read_text(encoding="ascii").strip() != p.name:
-            raise ValueError("sandbox not owned")
-        for root, dirs, files in os.walk(p, followlinks=False):
-            if any(linked(Path(root) / n) for n in dirs + files):
-                raise ValueError("linked sandbox")
-        # Only this positively identified disposable task sandbox; never user data.
-        shutil.rmtree(p)
-
     def api(self, operation, body=None, **params):
         args = [self.config["opencode"], "api", operation]
         for k, v in params.items():
@@ -334,6 +336,16 @@ class Manager:
         return json.loads(raw) if raw else None
 
     def register(self, tool, session, cwd, owner=None, project=None):
+        path = self.record_path(tool, session)
+        # Serialize this session before reading its old path. A move protects both paths.
+        with registry_lock(self.state, name=path.stem + ".lock"):
+            with registry_lock(self.state):
+                old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            with checkout_locks(self.state, cwd, old.get("cwd", cwd)):
+                return self.register_checkout(tool, session, cwd, owner, project)
+
+    def register_checkout(self, tool, session, cwd, owner, project):
+        """Registration under the session and both checkout locks, not registry.lock."""
         raw = Path(cwd).absolute()
         repo = self.repo_for(raw)
         cwd = raw.resolve()
@@ -351,8 +363,9 @@ class Manager:
             self.check_move(repo["root"], cwd, tool, session, path)
             # The old record stays as a separate file: sweep keeps judging the old
             # checkout by it, so its unsaved work is never treated as ownerless.
-            write_json(self.moved_path(path, old["cwd"]), old)
-            self.moved_path(path, str(cwd)).unlink(missing_ok=True)
+            with registry_lock(self.state):
+                write_json(self.moved_path(path, old["cwd"]), old)
+                self.moved_path(path, str(cwd)).unlink(missing_ok=True)
             old = {}
         self.prepare_sandbox(cwd)
         base = old.get("base_head")
@@ -367,15 +380,18 @@ class Manager:
                 "session": session, "project": project, "owner": owner, "owner_token": token,
                 "branch": info["branch"], "base_head": base,
                 "released": False, "updated": time.time()}
-        write_json(path, data)
+        with registry_lock(self.state):
+            write_json(path, data)
         return {"status": "registered"}
 
     def release(self, tool, session):
         p = self.record_path(tool, session)
-        if p.exists():
-            data = json.loads(p.read_text(encoding="utf-8"))
-            data.update(released=True, updated=time.time())
-            write_json(p, data)
+        with registry_lock(self.state, name=p.stem + ".lock"):
+            with registry_lock(self.state):
+                if p.exists():
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    data.update(released=True, updated=time.time())
+                    write_json(p, data)
         return {"status": "released"}
 
     def session_page(self, data, cursor=None):
@@ -442,7 +458,8 @@ class Manager:
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("removed"):
             if apply:
-                self.cleanup_sandbox(data["cwd"])
+                with registry_lock(self.state):
+                    self.finish_removed(path, data)
             return "already-removed"
         repo = next((r for r in self.config["repos"]
                      if os.path.normcase(str(Path(r["root"]).resolve())) ==
@@ -481,18 +498,45 @@ class Manager:
               else self.merged_pr(repo, info["branch"], info["head"]))
         if not apply:
             return "would-remove"
-        # Recheck after network calls. Never remove while another registered owner is active.
-        for other_path in self.state.glob("*.json"):
-            if other_path == path:
-                continue
-            other = json.loads(other_path.read_text(encoding="utf-8"))
-            if other.get("cwd") == data["cwd"] and not other.get("removed"):
-                raise ValueError("another registered owner")
+        # Slow checks do not hold any locks. Protect this task before rechecking it.
+        with task_lock(self.state, path, data["cwd"]):
+            return self.remove_checkout(path, data, repo, info, sessions, pr)
+
+    def finish_removed(self, path, data):
+        """Under registry.lock: after 30 days, the record of a removed task.
+
+        The record was read before the lock; if the session registered again since, the file
+        holds its new binding and stays.
+        """
+        if json.loads(path.read_text(encoding="utf-8")) != data:
+            raise ValueError("task record changed during verification")
+        if time.time() - path.stat().st_mtime > 30 * 86400:
+            path.unlink()  # Bounded retention for completed task metadata, never for checkouts.
+
+    def remove_checkout(self, path, data, repo, info, sessions, pr):
+        """Second half of sweep_one, under task locks: local rechecks, then removal."""
+        with registry_lock(self.state):
+            if json.loads(path.read_text(encoding="utf-8")) != data:
+                raise ValueError("task record changed during verification")
+            # Never remove while another registered owner is active.
+            for other_path in self.state.glob("*.json"):
+                if other_path == path:
+                    continue
+                other = json.loads(other_path.read_text(encoding="utf-8"))
+                if other.get("cwd") == data["cwd"] and not other.get("removed"):
+                    raise ValueError("another registered owner")
+        cwd = Path(data["cwd"])
         if checkout_info(repo["root"], cwd) != info or git(
                 cwd, "status", "--porcelain", "--untracked-files=all", "--ignored"):
             raise ValueError("checkout changed during verification")
+        if data["tool"] == "claude":
+            if data.get("owner"):
+                if process_token(data["owner"]) == data.get("owner_token"):
+                    raise ValueError("active Claude process")
+            elif not data.get("released"):
+                raise ValueError("owner unknown")
         if data["tool"] == "opencode":
-            self.opencode_sessions(data)
+            self.opencode_sessions(data)  # Local OpenCode calls, well under a second each.
             for s in sessions:
                 if s["location"]["directory"] == data["cwd"]:
                     self.api("session.move", {"directory": repo["root"]}, sessionID=s["id"])
@@ -507,7 +551,11 @@ class Manager:
         else:
             git(repo["root"], "worktree", "remove", str(cwd))
         data.update(removed=True, pr=pr["number"] if pr else None, updated=time.time())
-        write_json(path, data)
+        try:
+            with registry_lock(self.state):
+                write_json(path, data)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError):
+            return "removed-record-unconfirmed"
         # Record successful checkout removal before attempting branch deletion.
         # A changed or undeletable branch remains intact and is reported separately.
         status = "removed"
@@ -519,7 +567,6 @@ class Manager:
                 status = "removed-branch-kept"
         except RuntimeError:
             status = "removed-branch-kept"
-        self.cleanup_sandbox(data["cwd"])
         # Updating main is best effort and never resets a busy/modified checkout.
         if git(repo["root"], "branch", "--show-current") == "main" and not git(
                 repo["root"], "status", "--porcelain", "--untracked-files=all"):
@@ -546,9 +593,18 @@ class Manager:
                 results.append({"task": p.stem, "branch": branch, "cwd": cwd,
                                 "status": status, "reason": reason})
                 continue
-            results.append({"task": p.stem, "branch": branch, "cwd": cwd, "status": status})
-            if apply and status == "already-removed" and time.time() - p.stat().st_mtime > 30 * 86400:
-                p.unlink()  # Bounded retention for completed task metadata, never for checkouts.
+            entry = {"task": p.stem, "branch": branch, "cwd": cwd, "status": status}
+            if status in ("removed", "removed-branch-kept", "removed-record-unconfirmed"):
+                # The cleaner never deletes sandboxes: the session and the OpenCode shell hook
+                # write to them without any lock, so no order of checks proves one unused. It is
+                # named once, in the pass that removed its checkout; later, `inventory` lists it.
+                try:
+                    left = self.sandbox_path(cwd)
+                    if left.exists() and not Path(cwd).exists():
+                        entry["sandbox"] = str(left)
+                except OSError:
+                    pass  # Only a note for the report; the status itself is verified.
+            results.append(entry)
         write_json(self.state / "last-sweep.result", {"time": time.time(), "results": results})
         return results
 
@@ -566,18 +622,25 @@ class Manager:
 
         `hint` is only a suggestion for a human: review-removal | keep | check | ok.
         Any check that cannot be made leaves the worktree on keep/check, never on removal.
+        Unclaimed task sandboxes follow the worktrees, as `sandbox-leftover` when sources are
+        complete, otherwise `sandbox-ownership-unknown` (hint `check`): never deleted here.
         """
         records, owners = {}, {}
+        complete = True
         for p in self.state.glob("*.json"):
             try:
                 r = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError):
+                complete = False
+                continue
+            if not isinstance(r, dict) or not isinstance(r.get("cwd"), str):
+                complete = False
                 continue
             if isinstance(r, dict) and isinstance(r.get("cwd"), str) and not r.get("removed"):
                 key = norm_path(r["cwd"])
                 records[key] = r
                 owners.setdefault(key, []).append(p)
-        rows = []
+        rows, in_use = [], set()
         # `survey` repositories are only listed here: hooks, register and sweep never see them.
         for repo, survey in ([(r, False) for r in self.config["repos"]] +
                              [(r, True) for r in self.config.get("survey", [])]):
@@ -585,6 +648,7 @@ class Manager:
             try:
                 entries = worktree_entries(repo["root"])
             except (OSError, RuntimeError, subprocess.SubprocessError):
+                complete = False
                 rows.append({"kind": "repo-unreadable", "worktree": repo["root"], "hint": "check"})
                 continue
             for index, e in enumerate(entries):
@@ -604,6 +668,8 @@ class Manager:
                     except (OSError, RuntimeError, subprocess.SubprocessError):
                         pass
                 key = norm_path(path)
+                if exists:
+                    in_use.add(self.sandbox_path(path).name)
                 record = records.get(key)
                 registration = ("-" if index == 0 else "survey-only" if survey
                                 else "excluded" if key in excluded
@@ -646,6 +712,15 @@ class Manager:
                              "locked": e["locked"], "missing": not exists, "changes": changes,
                              "registration": registration, "owner_active": owner_active,
                              "pr": pr, "in_main": merged_main, "hint": hint})
+        in_use.update(self.sandbox_path(r["cwd"]).name for r in records.values())
+        sandboxes = self.state / "sandboxes"
+        for p in sorted(sandboxes.iterdir()) if sandboxes.is_dir() else []:
+            if p.name not in in_use:
+                rows.append({"kind": "sandbox-leftover" if complete else "sandbox-ownership-unknown",
+                             "worktree": str(p), "branch": None,
+                             "head": "", "detached": False, "locked": False, "missing": False,
+                             "changes": None, "registration": "-", "owner_active": False,
+                             "pr": "-", "in_main": None, "hint": "check"})
         return rows
 
 
@@ -659,12 +734,13 @@ REPORT_REASONS = {
     "open PR", "remote branch changed", "unmanaged checkout", "branch changed",
     "unsaved or ignored files", "active Claude process", "owner unknown", "project unknown",
     "another registered owner", "checkout changed during verification",
-    "invalid task record",
+    "task record changed during verification", "invalid task record",
 }
 REPORT_STATUS_REASONS = {
     "would-remove": "checks passed; dry-run",
     "removed": "checks passed; removed",
     "removed-branch-kept": "checkout removed; branch retained",
+    "removed-record-unconfirmed": "checkout removed; registry update unconfirmed",
     "already-removed": "previously removed",
     "missing-kept": "checkout missing; metadata kept",
 }
@@ -712,7 +788,9 @@ def write_report(path, apply, results, now=None):
             reason = "verification failed"
         tasks.append({"branch": result.get("branch"), "worktree": result.get("cwd"),
                       "status": result["status"],
-                      "reason": reason or REPORT_STATUS_REASONS.get(result["status"], "unknown")})
+                      "reason": reason or REPORT_STATUS_REASONS.get(result["status"], "unknown"),
+                      **({"sandbox": "kept for review: " + result["sandbox"]}
+                         if result.get("sandbox") else {})})
     entry = {"time": datetime.fromtimestamp(now, timezone.utc).isoformat(),
              "mode": "apply" if apply else "dry-run", "tasks": tasks}
     append_report_line(path, REPORT_PREFIX, entry, now)
@@ -765,21 +843,23 @@ def main():
                 write_inventory_report(a.report, out)
             print(json.dumps(out))  # ASCII-escaped: safe on any console code page
             return 0
-        with registry_lock(manager.state):
-            if a.action == "register":
-                out = manager.register(a.tool, a.session, a.cwd, project=a.project)
-            elif a.action == "release":
-                out = manager.release(a.tool, a.session)
-            elif a.action == "claude-hook":
-                data = json.load(sys.stdin)
-                if data.get("hook_event_name") == "SessionEnd":
-                    out = manager.release("claude", data["session_id"])
-                else:
-                    out = manager.register("claude", data["session_id"], data["cwd"], claude_owner())
+        if a.action == "sweep":
+            # Each removal protects its own task; registry.lock covers only registry IO.
+            out = manager.sweep(a.apply)
+            if a.report:
+                write_report(a.report, a.apply, out)
+            print(json.dumps(out))
+            return 0
+        if a.action == "register":
+            out = manager.register(a.tool, a.session, a.cwd, project=a.project)
+        elif a.action == "release":
+            out = manager.release(a.tool, a.session)
+        else:
+            data = json.load(sys.stdin)
+            if data.get("hook_event_name") == "SessionEnd":
+                out = manager.release("claude", data["session_id"])
             else:
-                out = manager.sweep(a.apply)
-                if a.report:
-                    write_report(a.report, a.apply, out)
+                out = manager.register("claude", data["session_id"], data["cwd"], claude_owner())
         # Hooks must not inject registry paths or task metadata into the model context.
         if a.action != "claude-hook":
             print(json.dumps(out))

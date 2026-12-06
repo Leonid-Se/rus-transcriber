@@ -495,7 +495,7 @@ def _same_question(old, new):
     return _card_fp(old, skip) == _card_fp(new, skip)
 
 
-def build(json_path, items, base_url_note=None):
+def build(json_path, items, base_url_note=None, portion=None):
     """items: [{id, question, options: [{label, decision}], recommended, answer_mode?}] — вопросы Claude
     по местам review. answer_mode="speaker" — карточка подтверждения говорящего: свой ответ на ней
     применяется только как решение о говорящем (имя или «Имя: точные слова»), иначе — человеку.
@@ -503,7 +503,8 @@ def build(json_path, items, base_url_note=None):
     Заменить или дописать карточки, не меняя version и не теряя ответов, — upsert_cards.
     При хранении в базе (PR 17-Б): есть ответы, ждущие «Применить», — RebuildRefused; проверка и запись идут под
     замком ответов, клипы режутся до него в свою папку, при отказе или ошибке она удаляется. В отчёте —
-    unapplicable и undo_lost (rebuild_check)."""
+    unapplicable и undo_lost (rebuild_check). portion — отметка порции по минутам (РАР-5.1, решение 7) в manifest:
+    по ней страница показывает счётчики объёма работы (pack_counters)."""
     import transcript as T
     data = T.load(json_path)
     src = Path(data.get("file") or "")
@@ -514,13 +515,13 @@ def build(json_path, items, base_url_note=None):
     clips_dir = pd / "clips" / uuid.uuid4().hex
     clips_dir.mkdir(parents=True, exist_ok=True)
     try:
-        return _build_pack(json_path, items, T, data, src, review, pd, clips_dir)
+        return _build_pack(json_path, items, T, data, src, review, pd, clips_dir, portion)
     except BaseException:
         shutil.rmtree(clips_dir, ignore_errors=True)
         raise
 
 
-def _build_pack(json_path, items, T, data, src, review, pd, clips_dir):
+def _build_pack(json_path, items, T, data, src, review, pd, clips_dir, portion=None):
     import vocab
     context = vocab.priority_context(data)
     out, skipped = [], []
@@ -545,6 +546,8 @@ def _build_pack(json_path, items, T, data, src, review, pd, clips_dir):
            "recording_id": data.get("recording_id"), "source_revision": data.get("source_revision"),
            "speakers": data.get("speakers"), "created": _now(),
            "clips_dir": clips_dir.relative_to(pd).as_posix(), "items": out}
+    if portion:
+        man["portion"] = portion
     # в базе состояние пакета читается, проверяется и пишется под замком ответов: ответ, сохранённый страницей
     # после ранней проверки, виден здесь (PR 17-Б); порядок замков — ответы, затем запись, как у upsert_cards
     with _answers_lock(json_path):
@@ -556,6 +559,11 @@ def _build_write(json_path, data, pd, clips_dir, out, skipped, version, man):
     guard = rebuild_check(ans, ans.get("manifest") or {})
     if guard["waiting"]:
         raise RebuildRefused(guard["waiting"])
+    old = ans.get("manifest") or {}
+    if man.get("portion") and old.get("recording_id") == data.get("recording_id"):
+        why = portion_gate(ans, old, data)
+        if why:
+            raise PortionRefused(why)
     if ans.get("_expected_versions") != {
             "source_revision": data.get("source_revision"),
             "review_revision": data.get("review_revision")}:
@@ -946,7 +954,7 @@ def _append_plan(T, data, man, store, cards, only=None, stale=frozenset()):
     return plan, skipped
 
 
-def append_cards(json_path, cards, *, actor="model", only=None):
+def append_cards(json_path, cards, *, actor="model", only=None, portion=None):
     """Дописать порцию карточек в собранный пакет записи в базе (PR 17а): version прежняя, ответы, отметки
     применения, снимки отмены и события прежних карточек остаются. Место, у которого карточка уже есть, —
     skipped «уже в пакете», кроме карточек с неприменимым ответом (APPEND_REFRESH: новая редакция, как в
@@ -955,6 +963,7 @@ def append_cards(json_path, cards, *, actor="model", only=None):
     skipped «место изменилось». Ревизия разбора не сравнивается. storage.Conflict («Применить» записало
     стенограмму) — фаза под замком повторяется один раз. only — дописывать только эти карточки, без ожидающих
     противоречий (T257-1: обновление после «Применить» трогает лишь места неудавшихся ответов).
+    portion — отметка порции по минутам в manifest (как в build); пишется, только если порция что-то дописала.
     -> отчёт upsert_cards; None — пакет другой записи."""
     import recordings
     import storage
@@ -980,10 +989,10 @@ def append_cards(json_path, cards, *, actor="model", only=None):
         with recordings.operation_for_document(json_path, actor):
             with _answers_lock(json_path):
                 try:
-                    return _append_locked(json_path, parts, skipped, clips_rel, pd)
+                    return _append_locked(json_path, parts, skipped, clips_rel, pd, portion)
                 except storage.Conflict:
                     try:
-                        return _append_locked(json_path, parts, skipped, clips_rel, pd)
+                        return _append_locked(json_path, parts, skipped, clips_rel, pd, portion)
                     except storage.Conflict as ex:
                         raise RuntimeError("запись изменилась во время дописывания карточек, "
                                            "повторите порцию") from ex
@@ -992,13 +1001,18 @@ def append_cards(json_path, cards, *, actor="model", only=None):
             tmp.unlink(missing_ok=True)
 
 
-def _append_locked(json_path, parts, skipped, clips_rel, pd):
+def _append_locked(json_path, parts, skipped, clips_rel, pd, portion=None):
     import transcript as T
     man = manifest(json_path)
     data = T.load(json_path)
     if man.get("recording_id") and man["recording_id"] != data.get("recording_id"):
         raise RuntimeError("пакет относится к другой стенограмме")
     store = _read_answers(json_path, {"version": man["version"], "answers": {}, "conflicts": [], "rejected": []})
+    if portion:
+        in_pack = {it.get("id") for it in man.get("items") or []}      # TR51-7: уже записанное другим вызовом
+        why = portion_gate(store, man, data, adding={new["id"] for _, new, *_ in parts} - in_pack)
+        if why:
+            raise PortionRefused(why)
     stale = source_unavailable_ids(man, transcript_revisions(json_path))
     fresh, late = _append_plan(T, data, man, store, [q for q, *_ in parts], only={n["id"] for _, n, *_ in parts},
                                stale=stale)
@@ -1041,6 +1055,8 @@ def _append_locked(json_path, parts, skipped, clips_rel, pd):
         _undo_moves(moved)
         return {"version": man["version"], "pack_rev": pack_rev, "written": False, **rep}
     store["manifest"] = dict(man, items=items, pack_rev=pack_rev + 1, clips_dir=clips_rel, updated=_now())
+    if portion and rep["added"]:
+        store["manifest"]["portion"] = portion
     try:
         _write_answers(json_path, store)
     except BaseException:
@@ -1253,6 +1269,58 @@ def _heard_carried(old_store, new_man):
         heard[key] = _merge_spans((heard.get(key) or []) + heard.pop(""))
     heard.setdefault(key, [])
     return heard
+
+
+class PortionRefused(RuntimeError):
+    """Порция по минутам не собирается: прежняя не завершена (РАР-5.1, решение 7)."""
+
+
+def portion_gate(store, man, data, adding=frozenset()):
+    """Следующая порция по минутам — после «Применить» и ответа на каждую открытую карточку пакета (ответ,
+    пропуск, «оставить человеку»; ответ, который внести не удалось, — тоже ответ: карточка с причиной остаётся на
+    странице, место — в счётчике open_in_pack). -> текст отказа или None. adding — карточки этого вызова.
+    Проверяется до резки клипов и ещё раз под замком ответов: параллельная сборка не расширяет пакет."""
+    import transcript as T
+    states = answer_states_of(store, man or {})
+    waiting = [aid for aid, row in states.items() if rebuild_group(row["state"]) == "waiting"]
+    if waiting:
+        return f"Сначала примените сохранённые ответы ({len(waiting)}): следующая порция — после «Применить»."
+    open_ids = {p.get("id") for p in data.get("review") or [] if T.place_unresolved(p)}
+    unanswered = [it.get("id") for it in (man or {}).get("items") or []
+                  if it.get("id") in open_ids and it.get("id") not in adding and it.get("id") not in states]
+    if unanswered:
+        return (f"Прежняя порция не завершена: {len(unanswered)} карточек без ответа. Ответьте, пропустите или "
+                "оставьте их человеку, затем соберите следующую порцию.")
+    return None
+
+
+def pack_counters(json_path, man, store):
+    """Объём работы по пакету (РАР-5.1, решение 7): открытый остаток вне пакета по уровням, отдельно одновременная
+    речь без важного слова, карточки в пакете и сколько их мест ещё открыто, фактические показы (card_visible этой версии) и применённые
+    ответы. Не проверка правильности стенограммы. store — состояние ответов до снятия событий."""
+    import priority
+    import transcript as T
+    import vocab
+    pack = {it.get("id") for it in (man or {}).get("items") or []}
+    data = T.load(json_path)
+    context = vocab.priority_context(data)
+    remaining, overlap, open_in_pack = {level: 0 for level in priority.LEVELS}, 0, 0
+    for place in data.get("review") or []:
+        if not T.place_unresolved(place):
+            continue
+        if place.get("id") in pack:
+            open_in_pack += 1
+            continue
+        a = priority.assess(place, context)
+        if a["queue"] == priority.QUEUE_OVERLAP:
+            overlap += 1
+        else:
+            remaining[a["level"]] += 1
+    shown = {row.get("id") for row in store.get("interaction_events") or []
+             if row.get("type") == "card_visible" and row.get("version") == (man or {}).get("version")}
+    applied = sum(1 for row in answer_states_of(store, man).values() if rebuild_group(row["state"]) == "applied")
+    return {"remaining_by_level": remaining, "overlap_without_important_word": overlap,
+            "pack": {"cards": len(pack), "open": open_in_pack, "shown": len(shown & pack), "answers_applied": applied}}
 
 
 def heard_ids(store, man):

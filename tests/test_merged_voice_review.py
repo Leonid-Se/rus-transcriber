@@ -144,6 +144,40 @@ class MergedVoiceReviewTests(unittest.TestCase):
         self.assertEqual((item["reasons"], item["t1"]), (["asr"], 29))
         self.assertNotIn("merged_voice", item)
 
+    def test_merge_adds_no_places_beyond_ordinary_voice_doubts(self):
+        """L326-1 (решение 6 РАР-5.1, вариант А): объединение групп не создаёт мест. И при сильном (0,95), и при
+        пограничном (0,51) сходстве группы, и при двух поглощённых интервалах одного имени места те же, что без
+        объединения: отметка лишь дополняет места пословного сомнения в голосе примечанием."""
+        def review(spans, margins):
+            source = [{"w": f"слово{k}", "s": 20.0 + k, "e": 20.4 + k, "spk": "Анна", "margin": m}
+                      for k, m in enumerate(margins)]
+            segments = [{"speaker": "Анна", "words": [{**w, "_flags_src": w} for w in source]}]
+            items, _, _ = worker._review_places(
+                source, segments, [], None, {"review_missed": False}, {},
+                {"whisper": [], "other": []}, {}, merged_voice_spans=spans)
+            return items
+
+        margins = [0.9, 0.9, 0.01, 0.9, 0.9, 0.9, 0.9, 0.02, 0.9, 0.9]
+        for sim in (0.95, 0.51):
+            with self.subTest(sim=sim):
+                vec = fixture.np.array([sim, 0.0, (1 - sim ** 2) ** 0.5])
+                with mock.patch.dict(fixture.CLUSTER_VEC, {"S1": vec}):
+                    out = fixture.run_main(None)
+                self.addCleanup(out.cleanup)
+                self.assertAlmostEqual(out.captured["quality"]["match"]["Спикер 2"]["sim"], sim)
+                spans = out.captured["voice_ctx"]["merged_voice_spans"]
+                self.assertEqual(spans, {"Анна": [(20.0, 30.0)]})
+                plain, merged = review(None, margins), review(spans, margins)
+                self.assertEqual(len(merged), 2)
+                self.assertEqual([{k: v for k, v in it.items() if k not in ("merged_voice", "note")}
+                                  for it in merged], plain)
+                self.assertTrue(all(it["merged_voice"] for it in merged))
+                self.assertEqual(review(spans, [0.9] * 10), [], "уверенные слова группы ушли в разбор")
+        two = {"Анна": [(20.0, 23.0), (26.0, 30.0)]}
+        plain, merged = review(None, margins), review(two, margins)
+        self.assertEqual([it["t1"] for it in merged], [it["t1"] for it in plain])
+        self.assertEqual([bool(it.get("merged_voice")) for it in merged], [True, True])
+
     def test_context_does_not_split_a_card_across_original_intervals(self):
         def review(spans):
             source = [{"w": word, "s": start, "e": end, "spk": "Анна", "margin": margin}

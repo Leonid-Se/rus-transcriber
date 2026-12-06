@@ -23,12 +23,15 @@ import re
 
 PLAN_VERSION = 1
 
-PER_HOUR_MINUTES = 20        # минут разбора на час записи по умолчанию
-MIN_MINUTES = 5              # нижняя граница для коротких записей (решение 26.11.2026)
+# Решение 7 РАР-5.1 (01.12.2026): стартовый ориентир части работы, отведённой карточкам, — 10 минут на первый
+# час записи и 7 на каждый следующий, пропорционально длительности; не норма и не критерий полноты.
+FIRST_HOUR_MINUTES = 10
+NEXT_HOUR_MINUTES = 7
+MIN_MINUTES = 5              # нижняя граница предложения и ввода (решения 26.11.2026 и 7)
 LONG_GAP_SECONDS = 2.0       # место-пропуск от этой длины — «обязательно» и показывается всегда
 ROOT_PREFIX_SHARE = 0.6      # общее начало короче этой доли длины — корень другой (замер 5.0)
 
-# Доли первой порции, минут из 20: слова и пропуски, кто говорит, случайная проверка.
+# Доли первой порции (частей из 20): слова и пропуски, кто говорит, случайная проверка.
 SHARES = (("words", 13), ("speaker", 5), ("random", 2))
 
 LEVELS = ("required", "wanted", "optional")
@@ -447,12 +450,15 @@ def card_priority(item, context=None):
     return {"label": labels[level], "reason": reason}
 
 
-def budget_minutes(duration_seconds, per_hour=PER_HOUR_MINUTES, floor=MIN_MINUTES):
-    """Минуты разбора по длительности записи: per_hour на час, не меньше floor.
-    Длительность неизвестна или неверна — None: минуты не угадываются, их спрашивают у человека."""
+def recommended_minutes(duration_seconds):
+    """Предложение минут порции по длительности записи (решение 7): FIRST_HOUR_MINUTES за первый час,
+    NEXT_HOUR_MINUTES за каждый следующий, пропорционально, до целой минуты, не меньше MIN_MINUTES.
+    Длительность неизвестна или неверна — None: минуты не угадываются, их вводит человек (от MIN_MINUTES)."""
     if not _finite(duration_seconds) or duration_seconds <= 0:
         return None
-    return max(float(floor), per_hour * float(duration_seconds) / 3600.0)
+    hours = float(duration_seconds) / 3600.0
+    raw = FIRST_HOUR_MINUTES * min(hours, 1.0) + NEXT_HOUR_MINUTES * max(0.0, hours - 1.0)
+    return max(MIN_MINUTES, int(math.floor(raw + 0.5)))
 
 
 def _time_key(item):

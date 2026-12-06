@@ -90,7 +90,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.06.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.06.2"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -1212,7 +1212,8 @@ def _local_voice_tool():
 
 # ---------- пакет разбора: локальный и облачный режимы ----------
 @mcp.tool()
-def build_review_pack(job_id: str, items: list[dict] | None = None, rebuild: bool = False) -> str:
+def build_review_pack(job_id: str, items: list[dict] | None = None, rebuild: bool = False,
+                      minutes: float | str | None = None) -> str:
     """Собирает пакет разбора сомнительных мест: клипы (3,5 с до места, 1,5 с после) (mp3 моно 64 кбит/с).
     Manifest хранится в файле для legacy или в SQLite для SQLite-записи. Целиком запись никуда не уходит.
 
@@ -1238,9 +1239,16 @@ def build_review_pack(job_id: str, items: list[dict] | None = None, rebuild: boo
     ответы, которые применить не удалось (они уходят в прежнюю ревизию), undo_lost — сколько применённых
     ответов после пересборки нельзя будет отменить со страницы. Ответы облачной страницы, ещё не переданные
     import_answers, проверке не видны: после пересборки они будут отклонены как ответы на прежние вопросы —
-    сначала import_answers."""
+    сначала import_answers.
+
+    minutes — необязательный режим порции (без items): число минут от 5 или "recommended" (10 минут за первый
+    час записи, 7 за следующий; длительность неизвестна — отказ, спросите минуты у человека). Предложите
+    человеку рекомендуемое время и дайте его изменить. В порцию идут места по уровням в пределах минут, пропуски
+    от 2 с — все, даже сверх минут; ответ portion: placed, remaining_by_level, overlap_without_important_word,
+    pack (cards / shown / answers_applied), overflow_note, over_limit_note, next. Следующая порция — только после
+    ответов на прежнюю и «Применить». Минуты — оценка труда, а не полнота: не говорите, что запись проверена."""
     try:
-        return json.dumps(core.build_review_pack(job_id, items, rebuild), ensure_ascii=False, indent=1)
+        return json.dumps(core.build_review_pack(job_id, items, rebuild, minutes), ensure_ascii=False, indent=1)
     except (core.CoreError, storage.StorageError) as ex:      # состояние пакета пишется в запись
         return core.say_error(ex)
 

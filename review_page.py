@@ -116,6 +116,9 @@ def answers_payload(json_path):
     # По ним страница узнаёт, что карточки заменены или дописаны, и перечитывает manifest.json.
     store["pack_version"], store["pack_rev"] = man.get("version"), man.get("pack_rev", 0)
     store["transcript_mark"] = transcript_mark(json_path)
+    if man.get("portion"):
+        # РАР-5.1, решение 7: пакет собран порциями по минутам — счётчики объёма работы для строки над списком
+        store["portion"] = {**man["portion"], **P.pack_counters(json_path, man, store)}
     if "_expected_versions" in store:
         # SQLite (Х1): события карточек странице не нужны, а у таблицы событий нет предела 2000
         store.pop("interaction_events", None)

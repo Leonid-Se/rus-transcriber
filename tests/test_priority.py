@@ -410,12 +410,12 @@ class Plan(unittest.TestCase):
         self.assertGreater(len({tuple(v) for v in picks.values()}), 1)
 
     def test_short_recording_floor_and_unknown_duration(self):
-        self.assertEqual(P.budget_minutes(180), P.MIN_MINUTES)
+        self.assertEqual(P.recommended_minutes(180), P.MIN_MINUTES)
         self.assertEqual(P.MIN_MINUTES, 5)
-        self.assertEqual(P.budget_minutes(3600), 20)
-        self.assertEqual(P.budget_minutes(5400), 30)
+        self.assertEqual(P.recommended_minutes(3600), 10)
+        self.assertEqual(P.recommended_minutes(5400), 14)
         for unknown in (None, 0, -5, float("nan"), float("inf"), "600", True):
-            self.assertIsNone(P.budget_minutes(unknown), unknown)
+            self.assertIsNone(P.recommended_minutes(unknown), unknown)
         for bad in (None, 0, -1, float("nan"), "20"):
             with self.assertRaises(ValueError):
                 P.plan(mixed_places(), bad)

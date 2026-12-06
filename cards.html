@@ -118,6 +118,7 @@ audio{width:100%;height:36px}
       </div>
     </div>
     <div class="note" id="mode-note" hidden></div>
+    <p class="sub" id="portion-note" hidden></p>
     <div class="note plan" id="plan-list" hidden aria-live="polite"></div>
     <button class="btn" id="apply" type="button" hidden>Применить сохранённые ответы</button>
     <div class="note" id="apply-report" hidden aria-live="polite"></div>
@@ -147,8 +148,16 @@ audio{width:100%;height:36px}
   // на сессию страницы. Отказ «вопрос обновлён» — без предупреждения: карточку заменяют.
   const EVENTS_FAILED = "Часть отметок о просмотре и прослушивании не записана; на ответы это не влияет";
   let eventsFailed = 0;
+  // TR51-6: показ карточки меняет счётчик «показано» строки порции — одно перечитывание после серии показов
+  let portionReload = null;
+  const reloadPortionSoon = () => {
+    clearTimeout(portionReload);
+    portionReload = setTimeout(async () => { try { answers = await api.load(); render(); } catch (_) { /* строка обновится позже */ } }, 1500);
+  };
   const sendInteraction = (it, type) => {
-    if (api && api.event) api.event({id: it.id, version: man.version, rev: revOf(it), type, session: pageSession}).catch(e => {
+    if (api && api.event) api.event({id: it.id, version: man.version, rev: revOf(it), type, session: pageSession}).then(j => {
+      if (type === "card_visible" && man.portion && j && j.stored !== false) reloadPortionSoon();
+    }).catch(e => {
       if (e && e.message === STALE) return;
       if (++eventsFailed === 1) note(EVENTS_FAILED, "warn");
     });
@@ -502,7 +511,7 @@ audio{width:100%;height:36px}
           await reloadManifest(() => seq === loadSeq);
           if (seq !== loadSeq) return answers;
         }
-        man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; live = pick(Object.values(s.answers || {}));
+        man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; man.portion = s.portion; live = pick(Object.values(s.answers || {}));
         const merged = merge(); resolveLost(merged); return merged; },
       async answer(a) {
         return reloadAfter(this, await post("api/answer", a));
@@ -731,6 +740,15 @@ audio{width:100%;height:36px}
     if (note) { const w = document.createElement("span"); w.className = "m"; w.textContent = note; box.append(w); }
     if (hasConflict(it)) { const w = document.createElement("span"); w.className = "m conflict"; w.textContent = CONFLICT_TEXT; box.append(w); }
     return box;
+  }
+  // РАР-5.1, решение 7: пакет собран порциями по минутам — объём работы, а не проверка правильности стенограммы
+  function portionText(p) {
+    if (!p || !p.pack || !p.remaining_by_level) return "";
+    const r = p.remaining_by_level, k = p.pack;
+    return `Порция ${p.number} на ${p.minutes} мин. Открыто вне пакета: обязательно ${r.required}, желательно ${r.wanted}, `
+      + `по желанию ${r.optional}; одновременная речь без важного слова — ${p.overlap_without_important_word}. `
+      + `Карточек в пакете ${k.cards} (их мест открыто ${k.open}), показано ${k.shown}, применено ответов ${k.answers_applied}. `
+      + "Это объём работы, а не проверка правильности стенограммы.";
   }
   function priorityText(it) {
     return it.priority?.label && it.priority?.reason ? `Приоритет: ${it.priority.label}. ${it.priority.reason}` : "";
@@ -1265,6 +1283,8 @@ audio{width:100%;height:36px}
 
   function render() {
     if (!man) return;
+    const portionNote = $("portion-note");
+    if (portionNote) { const text = man.portion ? portionText(man.portion) : ""; portionNote.textContent = text; portionNote.hidden = !text; }
     const list = $("list");
     const done = man.items.filter(it => !needsAnswer(it)).length;
     $("count").textContent = `${done} / ${man.items.length}`;

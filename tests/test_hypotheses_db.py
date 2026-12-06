@@ -134,37 +134,12 @@ class HypothesesDbTests(unittest.TestCase):
             self.cleanup(recording_id="не-номер")
         self.assertEqual(len(stored(self.db)), 1)
 
-    def test_store_before_g1_gets_backup_then_empty_table(self):
+    def test_store_without_hypotheses_table_is_incompatible(self):
         with sqlite3.connect(self.db) as db:
             db.execute("DROP TABLE hypotheses")
         db.close()
-        store = storage.open_store(self.db)                  # база без таблицы — допустимая схема 4
-        try:
-            self.assertFalse(store.has_hypotheses())
-            self.assertEqual(store.hypotheses_summary(), {"runs": 0, "recordings": 0, "bytes": 0})
-            self.assertEqual(store.hypotheses_rows(), [])
-        finally:
-            store.close()
-        self.assertEqual(self.cleanup()["database"]["runs"], 0)
-        with mock.patch.object(storage.Store, "backup", side_effect=OSError("диск полон")):
-            with self.assertRaises(OSError):
-                self.put(1, self.rec_a)
-        store = storage.open_store(self.db)
-        try:
-            self.assertFalse(store.has_hypotheses())         # резерв не удался — таблицы нет
-        finally:
-            store.close()
-        self.put(1, self.rec_a)
-        backups = sorted((self.root / "db-backups").glob("state-before-hypotheses-*.sqlite3"))
-        self.assertEqual(len(backups), 1)
-        old = storage.open_snapshot_readonly(backups[0])     # резерв никто не пишет: чтение снимка, без следов
-        try:
-            self.assertFalse(old.has_hypotheses())           # резерв — база как была до таблицы
-        finally:
-            old.close()
-        self.put(2, self.rec_a)                              # таблица есть — второго резерва нет
-        self.assertEqual(len(list((self.root / "db-backups").glob("state-before-hypotheses-*"))), 1)
-        self.assertEqual(len(stored(self.db)), 2)
+        with self.assertRaises(storage.UnsupportedSchema):
+            storage.open_store(self.db)
 
     def test_backup_keeps_hypotheses_and_copy_check_sees_damage(self):
         """Свой резерв базы (backup_state, rt.py db-backup) содержит гипотезы вместе с записью."""

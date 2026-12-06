@@ -152,29 +152,15 @@ class RecoveryTests(unittest.TestCase):
             self.store.resolve_document_conflict(conflict["conflict_id"], uid(), self.ctx)
         self.assertEqual(target.stat().st_size, documents.MAX_CONFLICT_BYTES + 1)
 
-    def test_player_event_does_not_create_document_or_source_revision(self):
+    def test_player_event_does_not_create_document_or_snapshot_revision(self):
         self.create()
-        expected = {"source_revision": 1, "review_revision": 1}
         op = uid()
-        event = self.store.commit_player_event(self.rid, expected, op, self.ctx, "audio_ended")
-        self.assertEqual(event, self.store.commit_player_event(self.rid, expected, op, self.ctx, "audio_ended"))
-        self.assertEqual((event["source_revision"], event["review_revision"]), (1, 2))
+        payload = {"type": "audio_ended"}
+        event = self.store.append_review_event(self.rid, payload, op, self.ctx)
+        self.assertEqual(event, self.store.append_review_event(self.rid, payload, op, self.ctx))
+        self.assertEqual(event["review_revision"], 1)
         self.assertEqual(self.store.db.execute("SELECT count(*) FROM document_versions").fetchone()[0], 1)
-        saved = self.store.get_revision(self.rid, "review", 2)["payload"]["interaction_events"][0]
-        self.assertEqual(saved["event_type"], "audio_ended")
-        self.assertNotIn("human_verified", saved)
-
-    def test_heartbeat_does_not_grow_review_and_events_are_bounded(self):
-        review = dict(self.review, interaction_events=[{"event_type": "audio_play"}] * 2000)
-        self.store.create_recording_with_document(self.rid, "tag", self.transcript, review, self.op,
-                                                   self.ctx, root_id=self.root_id, generated_at="one")
-        versions = {"source_revision": 1, "review_revision": 1}
-        result = self.store.commit_player_event(self.rid, versions, uid(), self.ctx, "heartbeat")
-        self.assertEqual(result["review_revision"], 1)
-        result = self.store.commit_player_event(self.rid, versions, uid(), self.ctx, "audio_play")
-        saved = self.store.get_revision(self.rid, "review", result["review_revision"])["payload"]
-        self.assertEqual(len(saved["interaction_events"]), 2000)
-        self.assertEqual(saved["interaction_events_evicted"], 1)
+        self.assertEqual(self.store.review_events(self.rid), [payload])
 
     def test_edit_keeps_annotation_and_marks_stale(self):
         self.create()
@@ -591,8 +577,10 @@ finally:
                                      self.ctx, self.ctx, "synthetic")
         self.store.db.execute("UPDATE document_versions SET source_revision=1, md=?, json=?, "
                               "manifest=?, archive_manifest=?, hashes=? WHERE recording_id=? AND document_revision=2",
-                              (prepared["md"], prepared["json"], prepared["manifest"],
-                               prepared["archive_manifest"], json.dumps(prepared["hashes"]), self.rid))
+                              (*(storage.pack_field(prepared[field], max_raw_size=storage.MAX_FIELD_BYTES,
+                                                    max_blob_size=storage.MAX_FIELD_BLOB_BYTES)
+                                 for field in ("md", "json", "manifest", "archive_manifest")),
+                               json.dumps(prepared["hashes"]), self.rid))
         with self.assertRaises(storage.StorageError):
             storage.validate_copy(self.path)
 

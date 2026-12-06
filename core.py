@@ -59,8 +59,7 @@ def _cloud_require(store, audio_path, cloud_answer):
     except cloud_decisions.CloudRefusal as ex:
         raise CoreError(str(ex)) from None
     except (OSError, storage.StorageError) as ex:
-        raise CoreError("Ответ о документах в облачной папке не записан (резерв базы перед новой таблицей ответов "
-                        "или запись не удались): обработка не запущена.") from ex
+        raise CoreError("Ответ о документах в облачной папке не записан: обработка не запущена.") from ex
 
 
 def cloud_question(audio_path):

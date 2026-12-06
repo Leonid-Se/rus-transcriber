@@ -95,10 +95,13 @@ class ConspectContentStalenessTests(unittest.TestCase):
     # События, которые меняют номер ревизии разбора, но не содержание задания.
     def show_card(self, request):
         recording = self.recording(request)
-        head = recordings.recording_head(self.store, recording)
-        self.store.commit_player_event(
-            recording, {"source_revision": head["source_revision"], "review_revision": head["review_revision"]},
-            str(uuid.uuid4()), recordings.operation_context(self.store, "human"), "card_visible")
+        current_review = self.store.get_current(recording)
+        self.store.append_review_event(
+            recording, {"type": "audio_ended"}, str(uuid.uuid4()),
+            recordings.operation_context(self.store, "human"),
+            expected_versions={"source_revision": current_review["transcript"]["revision"],
+                               "review_revision": current_review["review"]["revision"]},
+            review={**current_review["review"]["payload"], "undo": {"review_pack": {"heard": {"": [[1, 2]]}}}})
 
     def build_pack(self, request):
         def change(_transcript, review):

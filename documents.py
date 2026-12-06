@@ -808,12 +808,10 @@ def _registry_gaps(store, root_id, seen, states):
                                 "WHERE root_id=? ORDER BY recording_id, document_revision",
                                 (root_id,)).fetchall():
         rid, revision = row["recording_id"], row["document_revision"]
-        saved = store.db.execute(
-            "SELECT json FROM document_versions WHERE recording_id=? AND document_revision=?",
-            (rid, revision)).fetchone()
         try:
-            paths = current_paths_from_document({"json": saved["json"]}, rid) if saved else current_paths(rid)
-        except storage.StorageError:
+            saved = store.get_document(rid, revision, fields=("json",))
+            paths = current_paths_from_document(saved, rid)
+        except (KeyError, storage.StorageError):
             paths = current_paths(rid)
         expected = list(paths.items())
         expected += [("archive_" + kind, path) for kind, path in archive_paths(rid, revision).items()]

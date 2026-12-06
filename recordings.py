@@ -5,11 +5,9 @@
 
 import copy
 import contextvars
-import errno
 import json
 import os
 import sqlite3
-import sys
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -400,10 +398,7 @@ def read_review_pack_state(document_path):
             "undo_snapshots": copy.deepcopy(pack.get("undo_snapshots") or {}),
             "application_events": copy.deepcopy(pack.get("application_events") or []),
             "application_events_dropped": pack.get("application_events_dropped", 0),
-            # события карточек: прежний список разбора (базы до переноса Х1у), потом таблица событий (Х1)
-            "interaction_events": (copy.deepcopy(review.get("interaction_events") or []) +
-                                   store.review_events(binding["recording_id"])),
-            "interaction_events_dropped": review.get("interaction_events_evicted", 0),
+            "interaction_events": store.review_events(binding["recording_id"]),
         }
     finally:
         store.close()
@@ -412,44 +407,12 @@ def read_review_pack_state(document_path):
 # Поля состояния пакета, изменение которых не меняет документ: пишутся ревизией разбора без пересборки документа.
 _EVENT_FIELDS = frozenset(("application_events", "application_events_dropped", "outcome_details", "heard"))
 # События карточек пишет только append_review_event (таблица событий, Х1): запись состояния пакета их не трогает.
-_INTERACTION_FIELDS = frozenset(("interaction_events", "interaction_events_dropped"))
-REVIEW_EVENTS_NOT_UPGRADED = ("база не обновлена: показы карточек и проигрывания не записываются, отметки "
-                              "«прослушано» записываются — не удалось сделать резерв базы перед обновлением")
-# Ф204-4: причина отказа резерва — категория без путей и без текста исключения (в тексте OSError есть пути)
-BACKUP_NO_SPACE = "нет места на диске"
-BACKUP_LOCKED = "файл занят другой программой или нет доступа"
-BACKUP_NO_LINKS = "том не поддерживает жёсткие ссылки"
-BACKUP_INVALID_COPY = "копия базы не прошла проверку: в базе есть расхождение, резерв без его исправления невозможен"
-_BACKUP_ADVICE = {BACKUP_NO_SPACE: "Освободите место на диске, затем закройте и снова откройте страницу карточек"}
-_BACKUP_RETRY = "Закройте и снова откройте страницу карточек, чтобы попробовать снова"
-_REVIEW_EVENTS_BACKUP_FAILED = {}   # ключ базы -> причина отказа; до конца процесса страницы резерв не пробуется
-_REVIEW_EVENTS_BACKUP_DONE = {}     # ключ базы -> готовый резерв (Ф204-3): повтор только создаёт таблицу
+_INTERACTION_FIELDS = frozenset(("interaction_events",))
 
 
-def backup_failure_reason(ex):
-    """Короткая причина отказа резерва для человека: нет места, файл занят, нет жёстких ссылок, проверка копии."""
-    if isinstance(ex, OSError):
-        code, win = ex.errno, getattr(ex, "winerror", None)
-        if code == errno.ENOSPC or win in (39, 112):
-            return BACKUP_NO_SPACE
-        if code in (errno.EXDEV, errno.EMLINK, getattr(errno, "ENOTSUP", None), getattr(errno, "EOPNOTSUPP", None)) \
-                or win in (1, 50, 1142):
-            return BACKUP_NO_LINKS
-        if code in (errno.EACCES, errno.EPERM) or win in (5, 32, 33):
-            return BACKUP_LOCKED
-        return f"ошибка файла ({type(ex).__name__})"
-    if isinstance(ex, sqlite3.Error):
-        if getattr(ex, "sqlite_errorcode", None) == getattr(sqlite3, "SQLITE_FULL", 13):
-            return BACKUP_NO_SPACE
-        return f"ошибка SQLite ({type(ex).__name__})"
-    if isinstance(ex, storage.StorageError):
-        return BACKUP_INVALID_COPY
-    return type(ex).__name__
-
-
-def review_events_warning(reason):
-    """Предупреждение страницы, когда резерв перед созданием таблицы событий не удался."""
-    return f"{REVIEW_EVENTS_NOT_UPGRADED}. Причина: {reason}. {_BACKUP_ADVICE.get(reason, _BACKUP_RETRY)}"
+def review_events_backup_dir(store):
+    """Папка резервов базы рядом с её файлом, в том числе для исправления привязок."""
+    return Path(store.path).parent / "db-backups"
 
 
 def _review_from_state(store, binding, state):
@@ -543,85 +506,11 @@ def write_review_pack_state(document_path, state):
         store.close()
 
 
-def review_events_backup_dir(store):
-    """Папка резервов базы: <папка данных>/db-backups рядом с базой."""
-    return Path(store.path).parent / "db-backups"
-
-
-def ensure_review_events(store):
-    """Страховка Х1 для базы, где обновление базы не прошло: резерв, потом пустая таблица событий.
-
-    Ничего не переносит, не переписывает и не удаляет: это делает только обновление базы (Х1у). True — таблица
-    есть. False — резерв не удался: таблица не создана, и до перезапуска процесса резерв больше не пробуем
-    (иначе полная копия базы на каждое событие); причина — в _REVIEW_EVENTS_BACKUP_FAILED и одной строкой в stderr
-    (журнал страницы). Занятость базы (Busy) — не отказ: следующее событие попробует снова. Резерв удался, а таблица
-    не создалась — следующее событие только создаёт таблицу, пока файл резерва на месте (Ф204-3)."""
-    if store.has_review_events():
-        return True
-    key = _review_events_key(store)
-    if key in _REVIEW_EVENTS_BACKUP_FAILED:
-        return False
-    done = _REVIEW_EVENTS_BACKUP_DONE.get(key)
-    if done is None or not done.is_file():
-        try:
-            folder = review_events_backup_dir(store)
-            folder.mkdir(exist_ok=True)
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            target = folder / f"state-before-review-events-{stamp}.sqlite3"
-            if target.exists():
-                target = folder / f"state-before-review-events-{stamp}-{uuid.uuid4().hex[:8]}.sqlite3"
-            store.backup(target, allow_damaged_copies=True)
-        except storage.Busy:
-            raise
-        except (OSError, storage.StorageError, sqlite3.Error) as ex:
-            reason = backup_failure_reason(ex)
-            _REVIEW_EVENTS_BACKUP_FAILED[key] = reason
-            # без путей и текста исключения: только категория и тип
-            print(f"[review-events] резерв базы перед обновлением не удался: {reason} ({type(ex).__name__})",
-                  file=sys.stderr, flush=True)
-            return False
-        _REVIEW_EVENTS_BACKUP_DONE[key] = target
-    store.create_review_events_table()
-    return True
-
-
-_HYPOTHESES_BACKUP_DONE = {}
-
-
-def ensure_hypotheses(store):
-    """Г-1: в базе, созданной до Г-1, — резерв базы в db-backups, потом пустая таблица гипотез моделей.
-
-    Ничего не переносит, не переписывает и не удаляет. Резерв не удался — исключение без создания таблицы:
-    гипотезы этого прогона не сохраняются (сбой виден в статусе задачи, hypotheses_error), следующий прогон
-    пробует снова. Резерв удался, а таблица не создалась — следующий вызов только создаёт таблицу."""
-    if store.has_hypotheses():
-        return
-    key = _review_events_key(store)
-    done = _HYPOTHESES_BACKUP_DONE.get(key)
-    if done is None or not done.is_file():
-        folder = review_events_backup_dir(store)
-        folder.mkdir(exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        target = folder / f"state-before-hypotheses-{stamp}.sqlite3"
-        if target.exists():
-            target = folder / f"state-before-hypotheses-{stamp}-{uuid.uuid4().hex[:8]}.sqlite3"
-        store.backup(target, allow_damaged_copies=True)
-        _HYPOTHESES_BACKUP_DONE[key] = target
-    store.create_hypotheses_table()
-
-
-def _review_events_key(store):
-    """Путь базы и её store_id: восстановленная на том же месте другая база не берёт чужой резерв."""
-    row = store.db.execute("SELECT store_id FROM store_meta").fetchone()
-    return os.path.normcase(str(store.path)), row[0] if row else None
-
-
 def append_review_event(document_path, event, state=None):
     """Записать событие карточки в таблицу событий (Х1): без ревизии разбора и без пересборки документа.
 
     state — состояние пакета, когда событие меняет прослушанные отрезки (heard): тогда в той же транзакции
-    пишется ревизия разбора. Если таблицы нет и резерв перед её созданием не удался — событие не записывается,
-    прослушанные отрезки записываются ревизией разбора, ответ несёт предупреждение. state=None — прослушанные отрезки не изменились."""
+    пишется ревизия разбора. state=None — прослушанные отрезки не изменились."""
     if answer_draft_for(document_path) is not None:
         raise RuntimeError("card events are not written inside an answer draft")
     store, binding = open_for_document(document_path)
@@ -635,11 +524,6 @@ def append_review_event(document_path, event, state=None):
                 raise ValueError("card event may change only heard spans")
             if not changed:
                 expected = review = None
-        if not ensure_review_events(store):
-            if review is not None:
-                store.commit_change(recording_id, expected, str(uuid.uuid4()), context, review=review)
-            reason = _REVIEW_EVENTS_BACKUP_FAILED.get(_review_events_key(store), "")
-            return {"stored": False, "warning": review_events_warning(reason), "heard_saved": review is not None}
         result = store.append_review_event(recording_id, event, str(uuid.uuid4()), context,
                                            expected_versions=expected, review=review)
         return {"stored": True, **result}
@@ -958,8 +842,7 @@ _WORKER_FIELDS = frozenset({
     "audio_sha256", "audio_available", "speakers", "speaker_names", "vocab_suggestions",
     "names_source", "names_confirmed", "segments", "quality", "edits",
     "review", "review_done", "questions", "answers", "conflicts",
-    "rejected", "applications", "undo", "interaction_events",
-    "interaction_events_evicted", "question_version", "speaker_labels",
+    "rejected", "applications", "undo", "question_version", "speaker_labels",
     "speaker_naming", "timing", "_timing", "group", "no_profile",
 })
 _TRANSCRIPT_FIELDS = (
@@ -970,8 +853,7 @@ _TRANSCRIPT_FIELDS = (
 )
 _REVIEW_FIELDS = (
     "review", "review_done", "questions", "answers", "conflicts", "rejected",
-    "applications", "undo", "interaction_events", "interaction_events_evicted",
-    "question_version",
+    "applications", "undo", "question_version",
 )
 _RUNTIME_METADATA = ("speaker_labels", "timing", "_timing", "group", "no_profile")
 

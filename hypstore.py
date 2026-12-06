@@ -8,8 +8,7 @@ ids.job_id и ids.recording_id; source_revision нет: запись расши�
 Путей к аудио и имён файлов нет. Удаление записи (когда оно появится) обязано удалить её гипотезы: внешний ключ
 таблицы не даёт удалить запись с гипотезами.
 
-Что пишет модуль: строку гипотез в базу (в базе до Г-1 — сначала резерв базы и пустая таблица,
-recordings.ensure_hypotheses) и два кэша в папке <папка данных>\\hypotheses — _artifacts.json (хэши файлов
+Что пишет модуль: строку гипотез в базу и два кэша в папке <папка данных>\\hypotheses — _artifacts.json (хэши файлов
 моделей, пересчёт только при смене размера или времени изменения) и _testbed.json (конфигурация компьютера,
 опрос через PowerShell долгий; пересчёт раз в сутки). Обезличенный testbed_id берётся тем же способом, что в
 тесте скорости (соль в <папка данных>\\bench\\testbed.json — создаётся, если её ещё нет).
@@ -295,7 +294,6 @@ def _store_path(store_path=None):
 def write_db(record, unit_id, run_id, recording_id, forbid=(), job_id=None, store_path=None):
     """Записать гипотезы прогона в базу записей, частью записи recording_id. Один раз на run_id.
     Перед записью — check_record: при строке, похожей на путь, или имени исходного аудио (forbid) записи нет.
-    В базе до Г-1 сначала резерв базы и пустая таблица (recordings.ensure_hypotheses).
     -> {"run_id", "recording_id", "size_bytes"}."""
     import recordings
     if not UNIT_RE.match(str(unit_id)) or not RUN_RE.match(f"{run_id}.json"):
@@ -307,7 +305,6 @@ def write_db(record, unit_id, run_id, recording_id, forbid=(), job_id=None, stor
         raise UnsafeRecord(f"запись гипотез не сохранена: {', '.join(sorted(set(problems)))}")
     store = recordings.open_store(_store_path(store_path))
     try:
-        recordings.ensure_hypotheses(store)
         return store.add_hypotheses(run_id, recording_id, unit_id, record, job_id=job_id,
                                     fmt=str(record.get("schema") or "hyp-2"))
     finally:

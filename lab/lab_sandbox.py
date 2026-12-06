@@ -135,21 +135,14 @@ TEXT_TIMING = ("asr_model", "asr_backend", "asr2_model", "asr3_model", "asr3_dev
                "asr3_pieces")
 
 
-def read_recordings(db):
-    """Записи из базы: [{recording_id, location, group, no_profile, tag, duration_sec, timing}].
-
-    Читается текущая ревизия стенограммы; из неё берутся только служебные сведения."""
-    rows = db.execute(
-        "SELECT r.recording_id AS rid, r.location AS location, t.payload AS payload "
-        "FROM recordings r JOIN transcript_revisions t "
-        "ON t.recording_id = r.recording_id AND t.revision = r.source_revision "
-        "ORDER BY r.location, r.recording_id").fetchall()
+def read_recordings(store):
+    """Записи из базы и служебные сведения из текущей ревизии стенограммы."""
+    rows = store.db.execute(
+        "SELECT recording_id AS rid, location, source_revision FROM recordings "
+        "ORDER BY location, recording_id").fetchall()
     out = []
     for row in rows:
-        try:
-            payload = json.loads(row["payload"])
-        except (TypeError, ValueError):
-            payload = {}
+        payload = store.get_revision(row["rid"], "transcript", row["source_revision"])["payload"]
         quality = payload.get("quality") if isinstance(payload.get("quality"), dict) else {}
         runtime = quality.get("runtime") if isinstance(quality.get("runtime"), dict) else {}
         timing = runtime.get("timing") if isinstance(runtime.get("timing"), dict) else {}
@@ -634,7 +627,7 @@ def prepare(sandbox, source_data, program_dir, voice_profiles, env=None, log=pri
         report, copy_method = copy_database(src_db, s / "source" / "state.sqlite3", s / "source" / "staging")
         store = storage.open_snapshot_readonly(s / "source" / "state.sqlite3")
         try:
-            recordings = read_recordings(store.db)
+            recordings = read_recordings(store)
         finally:
             store.close()
         audio_dirs = sorted({str(real(Path(r["location"]).parent)) for r in recordings})

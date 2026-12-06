@@ -811,20 +811,17 @@ def load_human(db_path, units, W):
     # неизменяемая». Копию делает Store.backup, служебных файлов рядом с ней нет.
     import lab_sandbox
     store = lab_sandbox._import_repo_module("storage").open_snapshot_readonly(db_path)
-    db = store.db
     try:
         out = {}
         for u in units:
             variants = []
             for rec in u.get("recordings") or []:
-                row = db.execute(
-                    "SELECT t.payload AS tp, v.payload AS rp FROM recordings r "
-                    "JOIN transcript_revisions t ON t.recording_id=r.recording_id AND t.revision=r.source_revision "
-                    "LEFT JOIN review_revisions v ON v.recording_id=r.recording_id AND v.revision=r.review_revision "
-                    "WHERE r.recording_id=?", (rec["recording_id"],)).fetchone()
-                if row is None:
+                try:
+                    current = store.get_current(rec["recording_id"])
+                except KeyError:
                     continue
-                variants.append(recording_decisions(_loads(row["tp"], {}) or {}, _loads(row["rp"], {}) or {}, W))
+                variants.append(recording_decisions(
+                    current["transcript"]["payload"], current["review"]["payload"], W))
             # варианты одной записи: одно и то же место, решённое в двух вариантах одинаково, —
             # одно решение; решённое по-разному — спорное, в сопоставление не идёт
             merged, dups = [], 0

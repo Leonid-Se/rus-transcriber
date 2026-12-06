@@ -1,10 +1,13 @@
 import copy
+import hashlib
+import json
 import os
 import sqlite3
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 import storage
 
@@ -54,6 +57,32 @@ class StorageTests(unittest.TestCase):
             self.store.create_recording(self.recording, "synthetic/tag1", text(), review(),
                                         self.op, new_ctx)
         self.assertEqual(self.store.list_revisions(self.recording, "transcript"), [1])
+
+    def test_v5_stores_compressed_payload_and_checks_summary(self):
+        self.create()
+        row = self.store.db.execute("SELECT payload, payload_hash, list_summary FROM review_revisions").fetchone()
+        raw = storage.unpack_field(row["payload"], max_raw_size=storage.MAX_FIELD_BYTES,
+                                   max_blob_size=storage.MAX_FIELD_BLOB_BYTES)
+        self.assertEqual(json.loads(raw), review())
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), row["payload_hash"])
+        summary = json.loads(row["list_summary"])
+        self.assertEqual(summary, {"summary_version": 1, "open": 1, "unresolved": 1, "total": 1})
+        summary.update(open=0)
+        self.store.db.execute("UPDATE review_revisions SET list_summary=?", (json.dumps(summary),))
+        with self.assertRaisesRegex(storage.StorageError, "summary mismatch"):
+            storage.validate_copy(self.path, live=True)
+
+    def test_limit_refusal_preserves_previous_revision_and_operation(self):
+        self.create()
+        operation = uid()
+        changed = {**text(), "title": "проба" * 256}
+        with mock.patch.object(storage, "MAX_FIELD_BYTES", 512):
+            with self.assertRaisesRegex(storage.StorageError, "512"):
+                self.store.commit_change(self.recording, {"source_revision": 1, "review_revision": 1}, operation,
+                                         self.ctx, transcript=changed, review=review())
+        self.assertEqual(self.store.get_current(self.recording)["transcript"]["payload"], text())
+        self.assertEqual(self.store.list_revisions(self.recording, "review"), [1])
+        self.assertIsNone(self.store.db.execute("SELECT 1 FROM operations WHERE operation_id=?", (operation,)).fetchone())
 
     def test_names_and_automatic_initiator(self):
         other = self.store.create_user("")
@@ -135,15 +164,17 @@ class StorageTests(unittest.TestCase):
         self.store.close()
         with self.assertRaises(FileExistsError):
             storage.initialize(self.path)
-        db = sqlite3.connect(self.path)
-        db.execute("UPDATE store_meta SET schema_version=999")
-        db.commit()
-        db.close()
-        with self.assertRaises(storage.UnsupportedSchema):
-            storage.open_store(self.path)
-        db = sqlite3.connect(self.path)
-        self.assertEqual(db.execute("SELECT schema_version FROM store_meta").fetchone()[0], 999)
-        db.close()
+        for version in (storage.SCHEMA_VERSION - 1, 999):
+            with self.subTest(version=version):
+                db = sqlite3.connect(self.path)
+                try:
+                    db.execute("UPDATE store_meta SET schema_version=?", (version,))
+                    db.commit()
+                    with self.assertRaisesRegex(storage.UnsupportedSchema, "Несовместимая схема"):
+                        storage.open_store(self.path)
+                    self.assertEqual(db.execute("SELECT schema_version FROM store_meta").fetchone()[0], version)
+                finally:
+                    db.close()
         self.store = storage.initialize(Path(self.temp.name) / "other.sqlite3")
 
     def test_corruption_detected_and_no_create_on_open(self):
@@ -159,8 +190,10 @@ class StorageTests(unittest.TestCase):
 
     def test_invalid_stored_json_is_a_storage_error(self):
         self.create()
-        self.store.db.execute("UPDATE transcript_revisions SET payload='{bad json' WHERE recording_id=?",
-                              (self.recording,))
+        raw = b"{bad json"
+        self.store.db.execute("UPDATE transcript_revisions SET payload=?, payload_hash=? WHERE recording_id=?",
+                              (storage.pack_field(raw, max_raw_size=1024, max_blob_size=1024),
+                               hashlib.sha256(raw).hexdigest(), self.recording))
         with self.assertRaises(storage.StorageError):
             self.store.get_revision(self.recording, "transcript", 1)
         with self.assertRaises(storage.StorageError):

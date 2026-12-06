@@ -360,10 +360,13 @@ class WorkflowTests(unittest.TestCase):
         current = self.store.get_current(recording)
         binding = recordings.document_binding(self.store, recording)
         # Новая ревизия без изменения содержания (показ карточки) отметку не снимает (РАР-7, этап 7.2).
-        head = recordings.recording_head(self.store, recording)
-        self.store.commit_player_event(
-            recording, {"source_revision": head["source_revision"], "review_revision": head["review_revision"]},
-            str(uuid.uuid4()), recordings.operation_context(self.store, "human"), "card_visible")
+        current_review = self.store.get_current(recording)
+        self.store.append_review_event(
+            recording, {"type": "audio_ended"}, str(uuid.uuid4()),
+            recordings.operation_context(self.store, "human"),
+            expected_versions={"source_revision": current_review["transcript"]["revision"],
+                               "review_revision": current_review["review"]["revision"]},
+            review={**current_review["review"]["payload"], "undo": {"review_pack": {"heard": {"": [[1, 2]]}}}})
         with mock.patch("recordings.open_store", side_effect=lambda: storage.open_store(dbpath)):
             shown = core.workflow_status(request)
         self.assertEqual(shown["readiness"]["human_verification"], "confirmed")

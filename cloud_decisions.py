@@ -23,9 +23,6 @@ SyncRootManager (cloudpaths, `account`); в ключе ответа она хр�
 import hashlib
 import os
 import re
-import sys
-import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 
 import cloudpaths
@@ -34,9 +31,6 @@ import cloudpaths
 # SyncRootManager приходит с общим именем «облако»: общий ключ разрешил бы чужое облако без вопроса (T276b-1)
 KNOWN_CLIENTS = frozenset(name for _part, name in cloudpaths._CLIENTS + cloudpaths._NAME_HINTS)
 HOW_HUMAN = ("dialog", "terminal", "screen")
-
-_BACKUP_DONE = {}
-
 
 class CloudQuestion(Exception):
     """Запуск не начат: нужен ответ человека. question — что спросить (в text пути нет, он в folder_path)."""
@@ -177,7 +171,6 @@ def require(store, audio_path, answer=None):
                 "не слово человека; при следующем запуске вопрос повторится."], state["folder"]
     if how not in HOW_HUMAN:
         raise CloudQuestion(state)
-    ensure_table(store)
     key = state["folder"] if scope == "folder" else state["client_key"]
     store.record_cloud_decision(scope, key, state["client"], state["basis"], how)
     return [], state["folder"]
@@ -213,26 +206,3 @@ def summary_lines(question, scope):
     return [question["text"], "", "Папка с аудио: " + str(question.get("folder_path") or question.get("folder")), "",
             f"Ответ «да»: класть документы записей рядом с аудио {target}; ответ запомнится, вопрос больше не "
             "появится. «Нет» — обработка не запускается, ничего не записывается."]
-
-
-def ensure_table(store):
-    """Таблица ответов в базе до БД-8б: резерв базы в db-backups, потом пустая таблица (образец ensure_hypotheses).
-
-    Ничего не переносит, не переписывает и не удаляет. Резерв не удался — исключение без создания таблицы: ответ не
-    записан, запуск не начат. Резерв удался, а таблица не создалась — следующий вызов только создаёт таблицу."""
-    if store.has_cloud_decisions():
-        return
-    import recordings
-    key = recordings._review_events_key(store)
-    done = _BACKUP_DONE.get(key)
-    if done is None or not done.is_file():
-        folder = recordings.review_events_backup_dir(store)
-        folder.mkdir(exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        target = folder / f"state-before-cloud-decisions-{stamp}.sqlite3"
-        if target.exists():
-            target = folder / f"state-before-cloud-decisions-{stamp}-{uuid.uuid4().hex[:8]}.sqlite3"
-        store.backup(target, allow_damaged_copies=True)
-        _BACKUP_DONE[key] = target
-        print("[cloud-decisions] перед таблицей ответов сделан резерв базы (db-backups)", file=sys.stderr, flush=True)
-    store.create_cloud_decisions_table()

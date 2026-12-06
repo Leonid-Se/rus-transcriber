@@ -32,32 +32,17 @@ _UPDATED_AT = ("MAX(COALESCE((SELECT o.created_at FROM transcript_revisions t JO
                "WHERE v.recording_id=r.recording_id AND v.revision=r.review_revision), ''))")
 
 
-def _json_flag(kind):
-    """Значение json_type как логическое: 'true'/'false' или None, если поля нет или оно не логическое."""
-    return {"true": True, "false": False}.get(kind)
-
-
 def _recording_row(store, recording_id):
-    """Строка списка записей: сводка без текста реплик, имён говорящих и путей. Поля стенограммы берутся из JSON
-    в самой базе (json_extract), стенограмма целиком в Python не разбирается и хэш снимка здесь не проверяется —
-    это делает открытие записи. Строку, которую не прочитать, помечает ошибкой, а не роняет весь список."""
-    import json
+    """Строка списка из сводок текущих ревизий; полные снимки проверяет открытие записи."""
     import re
     import sqlite3
     import storage
-    import transcript
     item = {"recording_id": recording_id}
     try:
         row = store.db.execute(
             "SELECT r.location, r.source_revision, r.review_revision, " + _UPDATED_AT + " AS updated_at, "
-            "json_extract(t.payload, '$.file') AS file, json_extract(t.payload, '$.title') AS title, "
-            "json_extract(t.payload, '$.recorded_at') AS recorded_at, "
-            "json_extract(t.payload, '$.duration') AS duration, "
-            "json_type(t.payload, '$.names_confirmed') AS names_confirmed, "
-            "json_type(t.payload, '$.quality.migration') AS migration, "
-            "json_extract(t.payload, '$.quality.migration.variant.tag') AS variant_tag, "
-            "json_type(t.payload, '$.quality.migration.variant.main') AS variant_main, "
-            "json_extract(v.payload, '$.review') AS review, t.revision AS has_text, v.revision AS has_review "
+            "t.list_summary AS text_summary, v.list_summary AS review_summary, "
+            "t.revision AS has_text, v.revision AS has_review "
             "FROM recordings r "
             "LEFT JOIN transcript_revisions t ON t.recording_id=r.recording_id AND t.revision=r.source_revision "
             "LEFT JOIN review_revisions v ON v.recording_id=r.recording_id AND v.revision=r.review_revision "
@@ -68,28 +53,16 @@ def _recording_row(store, recording_id):
             raise storage.StorageError("нет текущей ревизии текста")
         if row["has_review"] is None:
             raise storage.StorageError("нет текущей ревизии разбора")
-        source = row["file"] if isinstance(row["file"], str) and row["file"] else row["location"]
-        item.update(
-            name=re.split(r"[\\/]", source)[-1],    # только имя файла: папку и путь к аудио экран не показывает
-            title=row["title"] if isinstance(row["title"], str) else None,
-            recorded_at=row["recorded_at"] if isinstance(row["recorded_at"], str) else None,
-            duration=row["duration"] if isinstance(row["duration"], (str, int, float)) else None,
-            updated_at=row["updated_at"] or None,
-            source_revision=row["source_revision"], review_revision=row["review_revision"],
-            names_confirmed=_json_flag(row["names_confirmed"]))
-        if row["migration"] == "object":
-            item["origin"] = "migrated"
-            item["variant"] = {"tag": row["variant_tag"] if isinstance(row["variant_tag"], str) else None,
-                               "main": _json_flag(row["variant_main"])}
-        else:
-            item["origin"] = "program"
-            item["variant"] = None
-        places = json.loads(row["review"]) if isinstance(row["review"], str) else []
-        places = [place for place in places if isinstance(place, dict)] if isinstance(places, list) else []
-        # правило «открыто» и «не решено» — общее для программы (transcript.place_*), без своей копии
-        item["places"] = {"unresolved": sum(1 for place in places if transcript.place_unresolved(place)),
-                          "open": sum(1 for place in places if transcript.place_open(place)),
-                          "total": len(places)}
+        text = storage.read_list_summary(row["text_summary"], "transcript")
+        review = storage.read_list_summary(row["review_summary"], "review")
+        name = text["name"]
+        if name is None:
+            name = re.split(r"[\\/]", row["location"])[-1]
+        item.update(name=name, title=text["title"], recorded_at=text["recorded_at"],
+                    duration=text["duration"], updated_at=row["updated_at"] or None,
+                    source_revision=row["source_revision"], review_revision=row["review_revision"],
+                    names_confirmed=text["names_confirmed"], origin="program", variant=None,
+                    places={key: review[key] for key in ("unresolved", "open", "total")})
         outbox = store.db.execute(
             "SELECT state FROM document_outbox WHERE recording_id=? ORDER BY document_revision DESC LIMIT 1",
             (recording_id,)).fetchone()

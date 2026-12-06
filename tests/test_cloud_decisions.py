@@ -57,7 +57,6 @@ class Base(unittest.TestCase):
         for folder in (self.cloud_a, self.cloud_b, self.other):
             folder.mkdir(parents=True)
             (folder / "rec.wav").write_bytes(b"RIFF")
-        cloud_decisions._BACKUP_DONE.clear()
 
     def store(self):
         store = storage.open_store(self.db)
@@ -89,56 +88,16 @@ class Base(unittest.TestCase):
 
 
 class TableTests(Base):
-    def test_new_store_has_table_and_schema_stays_4(self):
+    def test_new_store_has_required_cloud_table(self):
         store = self.store()
-        self.assertTrue(store.has_cloud_decisions())
-        self.assertEqual(store.db.execute("SELECT schema_version FROM store_meta").fetchone()[0], 4)
+        self.assertEqual(self.count(store), 0)
+        self.assertEqual(store.db.execute("SELECT schema_version FROM store_meta").fetchone()[0], 5)
         self.assertIsNone(store.cloud_decision("folder", "x"))
 
-    def test_old_store_without_table_opens_reads_none_and_reader_does_not_write(self):
+    def test_store_without_cloud_table_is_incompatible(self):
         self.drop_table()
-        store = self.store()
-        self.assertFalse(store.has_cloud_decisions())
-        self.assertIsNone(store.cloud_decision("client", "onedrive"))
-        with self.assertRaises(storage.StorageError):
-            store.record_cloud_decision("folder", "x", "OneDrive", "registry", "dialog")
-        before = self.db.read_bytes()
-        reader = storage.open_store_readonly(self.db)
-        try:
-            self.assertFalse(reader.has_cloud_decisions())
-            self.assertIsNone(reader.cloud_decision("folder", "x"))
-        finally:
-            reader.close()
-        self.assertEqual(self.db.read_bytes(), before)
-
-    def test_old_store_gets_backup_then_empty_table_once(self):
-        self.drop_table()
-        store = self.store()
-        with mock.patch.object(storage.Store, "backup", side_effect=OSError("диск полон")):
-            with self.assertRaises(OSError):
-                cloud_decisions.ensure_table(store)
-        self.assertFalse(store.has_cloud_decisions())             # резерв не удался — таблицы нет
-        cloud_decisions.ensure_table(store)
-        self.assertTrue(store.has_cloud_decisions())
-        backups = sorted((self.db.parent / "db-backups").glob("state-before-cloud-decisions-*.sqlite3"))
-        self.assertEqual(len(backups), 1)
-        old = storage.open_snapshot_readonly(backups[0])
-        try:
-            self.assertFalse(old.has_cloud_decisions())           # резерв — база как была до таблицы
-        finally:
-            old.close()
-        cloud_decisions.ensure_table(store)
-        self.assertEqual(len(list((self.db.parent / "db-backups").glob("state-before-cloud-decisions-*"))), 1)
-
-    def test_table_created_but_backup_kept_on_retry_after_table_failure(self):
-        self.drop_table()
-        store = self.store()
-        with mock.patch.object(storage.Store, "create_cloud_decisions_table", side_effect=sqlite3.OperationalError):
-            with self.assertRaises(sqlite3.OperationalError):
-                cloud_decisions.ensure_table(store)
-        cloud_decisions.ensure_table(store)                        # повтор только создаёт таблицу
-        self.assertTrue(store.has_cloud_decisions())
-        self.assertEqual(len(list((self.db.parent / "db-backups").glob("state-before-cloud-decisions-*"))), 1)
+        with self.assertRaises(storage.UnsupportedSchema):
+            storage.open_store_readonly(self.db)
 
     def test_only_human_answers_are_stored(self):
         store = self.store()
@@ -458,15 +417,6 @@ class GateTests(Base):
             with self.assertRaises(cloud_decisions.CloudQuestion) as caught:
                 cloud_decisions.require(self.store(), self.cloud_a / "rec.wav")
         self.assertIn("если эта папка не синхронизируется", caught.exception.question["text"])
-
-    def test_first_answer_on_old_store_makes_backup_and_table(self):
-        self.drop_table()
-        store = self.store()
-        with self.clouds():
-            cloud_decisions.require(store, self.cloud_a / "rec.wav", self.ans("folder", "terminal", self.cloud_a))
-        self.assertTrue(store.has_cloud_decisions())
-        self.assertEqual(len(list((self.db.parent / "db-backups").glob("state-before-cloud-decisions-*"))), 1)
-
 
 class LinkTests(Base):
     """T276-4: аудио — ссылка; вопрос и ответ — о папке, где worker создаст документы (папка цели ссылки)."""

@@ -1255,9 +1255,9 @@ def _decide(folder, path, now, tz, config):
         _retry_rotation(folder, manifest, config)  # K-1 — после чтения базы и сверки store_id (X-1, X-2)
         future = live is not None and live > _now(now) + FUTURE_MARGIN   # T266-15: «без изменений» не верим
         deep = _days_between(status.get("content_checked_workday"), today) >= STALE_DAYS   # T266c-2
-        if live is None or (not future and not deep and newest is not None and
-                            newest.get("source_file") in (None, identity) and
-                            same_state(newest.get("summary"), summary(store.db))):
+        if (not future and not deep and newest is not None and
+                newest.get("source_file") in (None, identity) and
+                same_state(newest.get("summary"), summary(store.db))):
             # копии нет смысла снимать; вопрос о пределе и прежняя неудача остаются до ответа или удачного шага
             _mark_checked(folder, today, success=True, now=now, keep_question=True, keep_failure=True)
             return {"state": "unchanged"}
@@ -1265,7 +1265,7 @@ def _decide(folder, path, now, tz, config):
         free = shutil.disk_usage(folder.path).free
         if free < size + size // 10 + 64 * 2 ** 20:
             raise Failure("space")
-        name = f"state-{workday(_now(now) if future else live, tz)}.sqlite3"
+        name = f"state-{workday(_now(now) if live is None or future else live, tz)}.sqlite3"
         staged = folder.path / f"{name}.incomplete-{uuid.uuid4().hex}"
         try:
             store.snapshot_into(staged, timeout=STARTUP_SNAPSHOT_TIMEOUT)
@@ -1317,11 +1317,11 @@ def _finish(folder, plan, config, now, tz):
         finally:
             copy.close()
         moment = _utc(facts["last_write"])
-        future = moment > _now(now) + FUTURE_MARGIN     # T266-15: копия по дню снятия, порядок по времени снятия
-        if future:
+        future = moment is not None and moment > _now(now) + FUTURE_MARGIN
+        if moment is None or future:
             moment = _now(now)
         entry = {"name": f"state-{workday(moment, tz)}.sqlite3", "workday": workday(moment, tz),
-                 "last_write": facts["last_write"], "taken_at": _now(now).isoformat(),
+                 "last_write": facts["last_write"] or moment.isoformat(), "taken_at": _now(now).isoformat(),
                  "size": staged.stat().st_size, "sha256": _sha256(staged), "summary": facts,
                  "source_file": plan.get("identity"), "restore_verified": False}
         if damaged:

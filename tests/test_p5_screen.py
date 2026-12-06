@@ -63,6 +63,21 @@ class P5ServiceTests(unittest.TestCase):
     def tearDown(self):
         self.store.close()
 
+    def test_list_and_label_read_v5_summary(self):
+        ctx = recordings.operation_context(self.store, "model")
+        populated = {"file": "dir\\sample.wav", "title": "Проверка", "recorded_at": "2026-01-01",
+                     "duration": 12.5, "names_confirmed": False}
+        for payload, expected in ((populated, ("sample.wav", "Проверка", "2026-01-01", 12.5, False)),
+                                  ({}, ("audio.wav", None, None, None, None))):
+            with self.subTest(payload=payload):
+                rid = str(uuid.uuid4())
+                self.store.create_recording(rid, r"fallback\audio.wav", payload, {}, str(uuid.uuid4()), ctx)
+                row = core_screen._recording_row(self.store, rid)
+                self.assertEqual((row["name"], row["title"], row["recorded_at"], row["duration"],
+                                  row["names_confirmed"]), expected)
+                label = self.store.recording_label(rid)
+                self.assertEqual((label["file_name"], label["title"], label["recorded_at"]), expected[:3])
+
     def make_recording(self, count=2):
         layout = recordings.document_layout(self.source, "")
         layout["root"].mkdir()
@@ -331,7 +346,7 @@ class ScreenRecordingListTests(unittest.TestCase):
         self.assertEqual((listed["available"], listed["items"], listed["total"], listed["truncated"]),
                          (True, [], 0, False))
 
-    def test_rows_show_origin_variant_request_and_names(self):
+    def test_rows_show_v5_origin_request_and_names(self):
         program = self.make_recording("Встреча.wav", title="Планёрка", recorded_at="2026-11-01T10:00:00")
         self.make_recording("Старая.wav", quality={"migration": {"tool": "t", "variant": {"tag": "a", "main": True}}})
         self.make_recording("Старая-2.wav", quality={"migration": {"tool": "t", "variant": {"tag": "b", "main": False}}})
@@ -347,10 +362,8 @@ class ScreenRecordingListTests(unittest.TestCase):
         self.assertEqual(first["request"], {"request_id": request, "state": workflow.get(self.store, request)["state"]})
         self.assertIs(first["names_confirmed"], True)
         self.assertIsNone(first["error"])
-        self.assertEqual((rows["Старая.wav"]["origin"], rows["Старая.wav"]["variant"]),
-                         ("migrated", {"tag": "a", "main": True}))
-        self.assertEqual(rows["Старая-2.wav"]["variant"], {"tag": "b", "main": False})
-        self.assertEqual(rows["Старая-3.wav"]["variant"], {"tag": None, "main": None})
+        for row in rows.values():
+            self.assertEqual((row["origin"], row["variant"]), ("program", None))
         self.assertIsNone(rows["Старая.wav"]["request"])
 
     def test_places_are_counted_by_the_program_rule(self):
@@ -425,7 +438,7 @@ class ScreenRecordingListTests(unittest.TestCase):
         broken = self.make_recording("Сломана.wav")
         self.make_recording("Целая.wav")
         with self.store._transaction():
-            self.store.db.execute("UPDATE transcript_revisions SET payload='{' WHERE recording_id=?", (broken,))
+            self.store.db.execute("UPDATE transcript_revisions SET list_summary='{' WHERE recording_id=?", (broken,))
         rows = self.by_name()
         self.assertIn("сломана.wav", rows)    # имя — из пути в базе, он хранится в нижнем регистре
         self.assertTrue(rows["сломана.wav"]["error"].startswith("Запись не читается"))

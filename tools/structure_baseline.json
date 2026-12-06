@@ -62,7 +62,6 @@
   "bench.py -> worker._whisper_words": 1,
   "cloud_decisions.py -> cloudpaths._CLIENTS": 1,
   "cloud_decisions.py -> cloudpaths._NAME_HINTS": 1,
-  "cloud_decisions.py -> recordings._review_events_key": 1,
   "conspect.py -> jobslots._try_lock": 1,
   "conspect.py -> quotes._n": 3,
   "conspect.py -> workflow._closed_unheard": 1,

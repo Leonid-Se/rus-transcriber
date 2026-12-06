@@ -1255,7 +1255,7 @@ class BackendSelectionTests(unittest.TestCase):
                         try:
                             current = concurrent.get_current(result["recording_id"])
                             review = copy.deepcopy(current["review"]["payload"])
-                            review.setdefault("interaction_events", []).append({"type": "concurrent"})
+                            review["review_done"] = not review.get("review_done")
                             concurrent.commit_change(
                                 result["recording_id"],
                                 {"source_revision": current["transcript"]["revision"],
@@ -1345,7 +1345,7 @@ class BackendSelectionTests(unittest.TestCase):
                         report = original_apply(path, markdown)
                         current = store.get_current(rid)
                         review = copy.deepcopy(current["review"]["payload"])
-                        review.setdefault("interaction_events", []).append({"type": "concurrent"})
+                        review["review_done"] = not review.get("review_done")
                         store.commit_change(
                             rid, {"source_revision": current["transcript"]["revision"],
                                   "review_revision": current["review"]["revision"]},
@@ -1357,7 +1357,8 @@ class BackendSelectionTests(unittest.TestCase):
                             core_apply.apply_answers(jp, md)
                     concurrent = store.get_current(rid)
                     self.assertEqual(concurrent["transcript"]["payload"], before["transcript"]["payload"])
-                    self.assertEqual(concurrent["review"]["payload"]["interaction_events"][-1]["type"], "concurrent")
+                    self.assertEqual(concurrent["review"]["payload"]["review_done"],
+                                     not before["review"]["payload"].get("review_done"))
                     self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
                     result = core_apply.apply_answers(jp, md)
                     self.assertEqual(result["applied_from_answers"], 1)

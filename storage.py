@@ -1,4 +1,4 @@
-"""Изолированный прототип хранения П1а. Не подключён к рабочему приложению."""
+"""Хранилище записей, ревизий разбора, документов и свёрток в SQLite."""
 
 import hashlib
 import json
@@ -15,36 +15,37 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+REVIEW_EVENTS_COLUMNS = frozenset(("recording_id", "seq", "event_json", "review_revision", "origin",
+                                   "operation_id", "created_at"))
+HYPOTHESES_COLUMNS = frozenset(("run_id", "recording_id", "sound_id", "job_id", "format", "record_json",
+                                "size_bytes", "created_at"))
+CLOUD_DECISIONS_COLUMNS = frozenset(("scope", "key", "client", "decision", "basis", "how", "decided_at"))
+DOCUMENT_BLOB_FIELDS = ("md", "json", "manifest", "archive_manifest")
+
+
 TRANSCRIPT_FIELDS = frozenset(("file", "duration", "speakers", "speaker_names",
                                "names_source", "names_confirmed", "segments",
                                "quality", "edits", "vocab_suggestions", "title", "recorded_at", "recorded_timezone",
                                "container", "codec", "audio_sha256", "audio_available", "speaker_naming"))
 REVIEW_FIELDS = frozenset(("review", "review_done", "questions", "answers",
                            "conflicts", "rejected", "applications", "undo",
-                           "interaction_events", "interaction_events_evicted", "question_version"))
+                           "question_version"))
 ACTOR_KINDS = frozenset(("human", "model", "system", "unknown"))
 KEEP_ANNOTATION = object()
-MAX_INTERACTION_EVENTS = 2000
-# События карточек (показ, проигрывание, прослушивание места) — отдельная таблица только для добавления (Х1):
-# событие не создаёт ревизию разбора. Разбор прежнего формата хранит их списком interaction_events; такой список
-# только читается, новые события в него не пишутся. Таблицы нет в базе, созданной до Х1, — её создаёт шаг
-# обновления базы или страховка recordings.ensure_review_events (резерв, потом пустая таблица).
+# События карточек отдельны от ревизий разбора.
 REVIEW_EVENTS_DDL = """CREATE TABLE review_events (
             recording_id TEXT NOT NULL REFERENCES recordings(recording_id),
             seq INTEGER NOT NULL CHECK(seq >= 1),
             event_json TEXT NOT NULL,
             review_revision INTEGER NOT NULL CHECK(review_revision >= 1),
-            origin TEXT NOT NULL CHECK(origin IN ('page', 'migrated')),
+            origin TEXT NOT NULL CHECK(origin = 'page'),
             operation_id TEXT NOT NULL REFERENCES operations(operation_id),
             created_at TEXT NOT NULL,
             PRIMARY KEY(recording_id, seq))"""
-REVIEW_EVENTS_COLUMNS = frozenset(("recording_id", "seq", "event_json", "review_revision", "origin",
-                                   "operation_id", "created_at"))
 MAX_REVIEW_EVENT_BYTES = 16384
 # Гипотезы моделей (Г-1, РАР-4.2): запись hyp-2 одного прогона расшифровки — часть записи. Удалить запись, не
 # удалив её гипотезы, нельзя: внешний ключ (сторож будущего удаления записи, tests/test_hypotheses_db.py).
-# Таблицы нет в базе, созданной до Г-1, — её создаёт recordings.ensure_hypotheses (резерв, потом пустая таблица).
 # Машинные данные: операций и ревизий не создают; удаляются только очисткой гипотез после подтверждения человеком.
 HYPOTHESES_DDL = """CREATE TABLE hypotheses (
             run_id TEXT PRIMARY KEY,
@@ -56,12 +57,9 @@ HYPOTHESES_DDL = """CREATE TABLE hypotheses (
             size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
             created_at TEXT NOT NULL)"""
 HYPOTHESES_INDEX_DDL = "CREATE INDEX hypotheses_by_recording ON hypotheses(recording_id)"
-HYPOTHESES_COLUMNS = frozenset(("run_id", "recording_id", "sound_id", "job_id", "format", "record_json",
-                                "size_bytes", "created_at"))
 # Ответы человека «класть документы рядом с аудио в облачной папке» (БД-8б): за папкой с аудио (scope folder,
 # key — папка) или за всем облаком клиента (scope client, key — имя клиента). Хранится только «да»: ответ «нет»
-# не записывается, при следующем запуске вопрос повторится. Таблицы нет в базе, созданной до БД-8б, — её создаёт
-# cloud_decisions.ensure_table (резерв, потом пустая таблица); номер схемы тот же (4), старая версия её не читает.
+# не записывается, при следующем запуске вопрос повторится.
 CLOUD_DECISIONS_DDL = """CREATE TABLE cloud_decisions (
             scope TEXT NOT NULL CHECK(scope IN ('folder', 'client')),
             key TEXT NOT NULL CHECK(length(key) > 0),
@@ -71,7 +69,6 @@ CLOUD_DECISIONS_DDL = """CREATE TABLE cloud_decisions (
             how TEXT NOT NULL CHECK(how IN ('dialog', 'terminal', 'screen')),
             decided_at TEXT NOT NULL,
             PRIMARY KEY(scope, key))"""
-CLOUD_DECISIONS_COLUMNS = frozenset(("scope", "key", "client", "decision", "basis", "how", "decided_at"))
 HYPOTHESIS_RUN_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 HYPOTHESIS_SOUND_RE = re.compile(r"^[0-9a-f]{12}$")
 
@@ -90,10 +87,6 @@ class UnsupportedSchema(StorageError):
 
 class Busy(Conflict):
     pass
-
-
-class ReviewEventsMissing(StorageError):
-    """В базе нет таблицы событий карточек: база создана до Х1 и ещё не обновлена."""
 
 
 def _is_busy(exc):
@@ -251,6 +244,9 @@ def _hash_bytes(value):
 _FIELD_PREFIX = b"RTZ\x01\x01"
 _FIELD_HEADER_SIZE = len(_FIELD_PREFIX) + 8
 _FIELD_CHUNK_SIZE = 64 * 1024
+MAX_FIELD_BYTES = 256 * 1024**2
+MAX_FIELD_BLOB_BYTES = 257 * 1024**2
+
 
 
 def pack_field(raw, *, max_raw_size, max_blob_size, level=6):
@@ -310,6 +306,98 @@ def _loads(value):
         return json.loads(value)
     except (TypeError, ValueError) as exc:
         raise StorageError("invalid stored JSON") from exc
+
+
+def _pack(raw):
+    return pack_field(raw, max_raw_size=MAX_FIELD_BYTES, max_blob_size=MAX_FIELD_BLOB_BYTES)
+
+
+def _unpack(blob):
+    return unpack_field(blob, max_raw_size=MAX_FIELD_BYTES, max_blob_size=MAX_FIELD_BLOB_BYTES)
+
+
+def _bounded_blob(column):
+    """Ограничить поле до передачи результата SQLite в Python. Имя задаёт только код запроса."""
+    return (f"CASE WHEN typeof({column})='blob' AND length({column})<={MAX_FIELD_BLOB_BYTES} "
+            f"THEN {column} END")
+
+
+def _encode_snapshot(value):
+    raw = _json(value).encode("utf-8")
+    return _pack(raw), _hash_bytes(raw)
+
+
+def _encode_revisions(transcript, review):
+    text = (*_encode_snapshot(transcript), _json(_transcript_summary(transcript))) if transcript is not None else ()
+    places = (*_encode_snapshot(review), _json(_review_summary(review))) if review is not None else ()
+    return text, places
+
+
+def _decode_snapshot(blob, digest):
+    raw = _unpack(blob)
+    if _hash_bytes(raw) != digest:
+        raise StorageError("snapshot hash mismatch")
+    value = _loads(raw)
+    if not isinstance(value, dict):
+        raise StorageError("stored snapshot must be an object")
+    return value
+
+
+def _transcript_summary(payload):
+    file = payload.get("file")
+    title = payload.get("title")
+    recorded_at = payload.get("recorded_at")
+    duration = payload.get("duration")
+    confirmed = payload.get("names_confirmed")
+    return {"summary_version": 1,
+            "name": re.split(r"[\\/]", file)[-1] if isinstance(file, str) and file else None,
+            "title": title if isinstance(title, str) else None,
+            "recorded_at": recorded_at if isinstance(recorded_at, str) else None,
+            "duration": duration if type(duration) in (str, int, float) else None,
+            "names_confirmed": confirmed if type(confirmed) is bool else None}
+
+
+def _review_summary(payload):
+    # Правила v1 закреплены. Появление нового состояния требует новой версии сводки.
+    items = payload.get("review", [])
+    if not isinstance(items, list):
+        raise StorageError("stored review must be a list")
+    open_count = human_count = 0
+    for item in items:
+        if not isinstance(item, dict):
+            raise StorageError("stored review place must be an object")
+        status = item.get("status", "open")
+        open_count += status == "open"
+        human_count += status == "human"
+    return {"summary_version": 1, "total": len(items), "open": open_count,
+            "unresolved": open_count + human_count}
+
+
+def read_list_summary(value, kind):
+    summary = _loads(value)
+    if not isinstance(summary, dict) or type(summary.get("summary_version")) is not int:
+        raise StorageError("invalid recording list summary")
+    if summary["summary_version"] != 1:
+        raise UnsupportedSchema("unsupported recording list summary version")
+    if kind == "transcript":
+        fields = {"name": str, "title": str, "recorded_at": str,
+                  "duration": (str, int, float), "names_confirmed": bool}
+        if (summary.keys() != fields.keys() | {"summary_version"} or
+                any(summary[key] is not None and not isinstance(summary[key], expected_type)
+                    for key, expected_type in fields.items())):
+            raise StorageError("invalid transcript summary")
+    else:
+        if (summary.keys() != {"summary_version", "open", "unresolved", "total"} or
+                any(type(summary[key]) is not int for key in ("open", "unresolved", "total")) or
+                not 0 <= summary["open"] <= summary["unresolved"] <= summary["total"]):
+            raise StorageError("invalid review summary")
+    return summary
+
+
+def _check_list_summary(value, kind, expected):
+    summary = read_list_summary(value, kind)
+    if _json(summary) != _json(expected):
+        raise StorageError("recording list summary mismatch")
 
 
 def _hash_key(kind):
@@ -420,12 +508,6 @@ def _snapshot(value, fields):
             if item["id"] in ids:
                 raise ValueError("duplicate review id")
             ids.add(item["id"])
-        events = value.get("interaction_events", [])
-        evicted = value.get("interaction_events_evicted", 0)
-        if not isinstance(events, list) or len(events) > MAX_INTERACTION_EVENTS:
-            raise ValueError("too many interaction events")
-        if type(evicted) is not int or evicted < 0:
-            raise ValueError("invalid evicted count")
 
 
 def _validate_times(value, start_key, end_key):
@@ -601,15 +683,15 @@ def _initialize_at(path, initial_display_name=None):
             initiator_user_id TEXT REFERENCES local_users(user_id),
             installation_id TEXT REFERENCES installations(installation_id), created_at TEXT NOT NULL);
         CREATE TABLE transcript_revisions (recording_id TEXT NOT NULL REFERENCES recordings(recording_id),
-            revision INTEGER NOT NULL, parent_revision INTEGER, payload TEXT NOT NULL,
-            payload_hash TEXT NOT NULL, operation_id TEXT NOT NULL REFERENCES operations(operation_id),
+            revision INTEGER NOT NULL, parent_revision INTEGER, payload BLOB NOT NULL,
+            payload_hash TEXT NOT NULL, list_summary TEXT NOT NULL, operation_id TEXT NOT NULL REFERENCES operations(operation_id),
             restored_from INTEGER,
             PRIMARY KEY(recording_id, revision),
             FOREIGN KEY(recording_id, parent_revision) REFERENCES transcript_revisions(recording_id, revision),
             FOREIGN KEY(recording_id, restored_from) REFERENCES transcript_revisions(recording_id, revision));
         CREATE TABLE review_revisions (recording_id TEXT NOT NULL REFERENCES recordings(recording_id),
             revision INTEGER NOT NULL, parent_revision INTEGER, source_revision INTEGER NOT NULL,
-            payload TEXT NOT NULL, payload_hash TEXT NOT NULL,
+            payload BLOB NOT NULL, payload_hash TEXT NOT NULL, list_summary TEXT NOT NULL,
             operation_id TEXT NOT NULL REFERENCES operations(operation_id),
             restored_from INTEGER,
             PRIMARY KEY(recording_id, revision),
@@ -672,7 +754,7 @@ def _initialize_at(path, initial_display_name=None):
             conspect_id TEXT NOT NULL REFERENCES conspects(conspect_id),
             recording_id TEXT NOT NULL REFERENCES recordings(recording_id),
             revision INTEGER NOT NULL, parent_revision INTEGER, source_revision INTEGER NOT NULL,
-            payload TEXT NOT NULL, payload_hash TEXT NOT NULL, json BLOB NOT NULL, md BLOB NOT NULL,
+            payload BLOB NOT NULL, payload_hash TEXT NOT NULL, json BLOB NOT NULL, md BLOB NOT NULL,
             json_hash TEXT NOT NULL, md_hash TEXT NOT NULL,
             operation_id TEXT NOT NULL REFERENCES operations(operation_id),
             context_json TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -835,10 +917,6 @@ def _remove_unpublished(staged):
             pass
 
 
-def _has_table(db, name):
-    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
-
-
 def _check_schema(db):
     required = {"store_meta", "local_users", "installations", "recordings", "operations",
                 "transcript_revisions", "review_revisions", "document_versions", "allowed_roots",
@@ -846,8 +924,12 @@ def _check_schema(db):
                 "materialization_events", "conspects", "conspect_revisions", "conspect_outbox",
                 "conspect_file_locations", "conspect_conflicts", "workflow_requests",
                 "workflow_runs", "workflow_steps", "workflow_policy_versions", "workflow_assessments",
-                "workflow_verifications", "workflow_model_parts", "workflow_question_slots"}
+                "workflow_verifications", "workflow_model_parts", "workflow_question_slots",
+                "review_events", "hypotheses", "cloud_decisions"}
     try:
+        rows = db.execute("SELECT schema_version FROM store_meta").fetchall()
+        if len(rows) != 1 or rows[0][0] != SCHEMA_VERSION:
+            raise UnsupportedSchema(f"Несовместимая схема базы записей. Требуется схема v{SCHEMA_VERSION}.")
         names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not required <= names:
             raise UnsupportedSchema("required tables missing")
@@ -855,8 +937,8 @@ def _check_schema(db):
             "store_meta": {"store_id", "schema_version"},
             "recordings": {"recording_id", "source_revision", "review_revision"},
             "operations": {"operation_id", "context_json", "parameters_hash", "result_json"},
-            "transcript_revisions": {"recording_id", "revision", "payload", "payload_hash"},
-            "review_revisions": {"recording_id", "revision", "source_revision", "payload", "payload_hash"},
+            "transcript_revisions": {"recording_id", "revision", "payload", "payload_hash", "list_summary"},
+            "review_revisions": {"recording_id", "revision", "source_revision", "payload", "payload_hash", "list_summary"},
             "document_versions": {"recording_id", "document_revision", "source_revision", "review_revision",
                                   "md", "json", "manifest", "archive_manifest", "hashes"},
             "document_outbox": {"recording_id", "document_revision", "root_id", "state",
@@ -885,21 +967,20 @@ def _check_schema(db):
             "workflow_runs": {"run_id", "request_id", "kind", "state", "executor", "created_at", "updated_at"},
             "workflow_steps": {"step_id", "run_id", "kind", "state", "result_json", "created_at", "updated_at"},
         }
-        # таблица событий карточек необязательна: базы до Х1 её не имеют (номер схемы тот же, 4)
-        if "review_events" in names:
-            columns["review_events"] = REVIEW_EVENTS_COLUMNS
-        # таблица гипотез необязательна: базы до Г-1 её не имеют (номер схемы тот же, 4)
-        if "hypotheses" in names:
-            columns["hypotheses"] = HYPOTHESES_COLUMNS
-        # таблица ответов об облачных папках необязательна: базы до БД-8б её не имеют (номер схемы тот же, 4)
-        if "cloud_decisions" in names:
-            columns["cloud_decisions"] = CLOUD_DECISIONS_COLUMNS
+        columns.update(review_events=REVIEW_EVENTS_COLUMNS, hypotheses=HYPOTHESES_COLUMNS,
+                       cloud_decisions=CLOUD_DECISIONS_COLUMNS)
+        blob_columns = {
+            "transcript_revisions": ("payload",),
+            "review_revisions": ("payload",),
+            "document_versions": DOCUMENT_BLOB_FIELDS,
+            "conspect_revisions": ("payload", "json", "md"),
+        }
         for table, expected in columns.items():
-            if not expected <= {row[1] for row in db.execute(f"PRAGMA table_info({table})")}:
+            declared = {row[1]: row[2].upper() for row in db.execute(f"PRAGMA table_info({table})")}
+            if not expected <= declared.keys():
                 raise UnsupportedSchema("required columns missing")
-        rows = db.execute("SELECT schema_version FROM store_meta").fetchall()
-        if len(rows) != 1 or rows[0][0] != SCHEMA_VERSION:
-            raise UnsupportedSchema("unsupported schema")
+            if any(declared.get(field) != "BLOB" for field in blob_columns.get(table, ())):
+                raise UnsupportedSchema("unsupported field type")
     except sqlite3.DatabaseError as exc:
         if _is_busy(exc):
             raise Busy("database is busy") from exc
@@ -1004,12 +1085,10 @@ def validate_copy(path, *, allow_damaged_copies=False, live=False):
         if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise StorageError("foreign key check failed")
         checker = Store(db)
-        for table in ("transcript_revisions", "review_revisions"):
-            for row in db.execute(f"SELECT payload, payload_hash FROM {table}"):
-                payload = _loads(row["payload"])
-                if _hash(payload) != row["payload_hash"]:
-                    raise StorageError("snapshot hash mismatch")
-                checker._check_snapshot_refs(payload)
+        for kind in ("transcript", "review"):
+            for row in db.execute(f"SELECT recording_id, revision FROM {kind}_revisions"):
+                revision = checker.get_revision(row["recording_id"], kind, row["revision"])
+                checker._check_snapshot_refs(revision["payload"])
         for row in db.execute("SELECT conspect_id, revision FROM conspect_revisions"):
             checker.get_conspect(row["conspect_id"], row["revision"])
         for row in db.execute("SELECT * FROM operations"):
@@ -1019,45 +1098,39 @@ def validate_copy(path, *, allow_damaged_copies=False, live=False):
                     context["initiated_by"]["user_id"] != row["initiator_user_id"] or
                     context["origin_installation_id"] != row["installation_id"]):
                 raise StorageError("operation author reference mismatch")
-        if _has_table(db, "review_events"):
-            joined = 0
-            for row in db.execute("SELECT e.event_json, e.origin, o.kind AS operation_kind FROM review_events e "
-                                  "JOIN operations o ON o.operation_id=e.operation_id"):
-                joined += 1
-                if not isinstance(_loads(row["event_json"]), dict):
-                    raise StorageError("review event must be an object")
-                if row["origin"] == "page" and row["operation_kind"] != "review_event":
-                    raise StorageError("review event operation mismatch")
-            if joined != db.execute("SELECT count(*) FROM review_events").fetchone()[0]:
-                raise StorageError("review event without operation")
-        if _has_table(db, "hypotheses"):
-            for row in db.execute("SELECT record_json, size_bytes FROM hypotheses"):
-                if not isinstance(_loads(row["record_json"]), dict):
-                    raise StorageError("hypothesis record must be an object")
-                if len(row["record_json"].encode("utf-8")) != row["size_bytes"]:
-                    raise StorageError("hypothesis record size mismatch")
-        for row in db.execute("SELECT r.payload AS review, t.payload AS transcript FROM review_revisions r "
-                              "JOIN transcript_revisions t ON t.recording_id=r.recording_id "
-                              "AND t.revision=r.source_revision"):
-            validate_pair(_loads(row["transcript"]), _loads(row["review"]))
+        joined = 0
+        for row in db.execute("SELECT e.event_json, o.kind AS operation_kind FROM review_events e "
+                              "JOIN operations o ON o.operation_id=e.operation_id"):
+            joined += 1
+            if not isinstance(_loads(row["event_json"]), dict):
+                raise StorageError("review event must be an object")
+            if row["operation_kind"] != "review_event":
+                raise StorageError("review event operation mismatch")
+        if joined != db.execute("SELECT count(*) FROM review_events").fetchone()[0]:
+            raise StorageError("review event without operation")
+        for row in db.execute("SELECT record_json, size_bytes FROM hypotheses"):
+            if not isinstance(_loads(row["record_json"]), dict):
+                raise StorageError("hypothesis record must be an object")
+            if len(row["record_json"].encode("utf-8")) != row["size_bytes"]:
+                raise StorageError("hypothesis record size mismatch")
+        for row in db.execute("SELECT recording_id, source_revision, revision FROM review_revisions"):
+            review = checker.get_revision(row["recording_id"], "review", row["revision"])
+            source = checker.get_revision(row["recording_id"], "transcript", row["source_revision"])
+            validate_pair(source["payload"], review["payload"])
         for row in db.execute("SELECT r.source_revision, v.source_revision AS reviewed "
                               "FROM recordings r JOIN review_revisions v ON v.recording_id=r.recording_id "
                               "AND v.revision=r.review_revision"):
             if row["source_revision"] != row["reviewed"]:
                 raise StorageError("incompatible current revisions")
-        for row in db.execute("SELECT * FROM document_versions"):
-            reviewed = db.execute("SELECT source_revision, payload FROM review_revisions "
-                                  "WHERE recording_id=? AND revision=?",
-                                  (row["recording_id"], row["review_revision"])).fetchone()
-            source = db.execute("SELECT payload FROM transcript_revisions WHERE recording_id=? AND revision=?",
-                                (row["recording_id"], row["source_revision"])).fetchone()
-            if reviewed is None or source is None or reviewed["source_revision"] != row["source_revision"]:
+        for version in db.execute("SELECT recording_id, document_revision FROM document_versions"):
+            recording_id = version["recording_id"]
+            row = checker.get_document(recording_id, version["document_revision"])
+            reviewed = checker.get_revision(recording_id, "review", row["review_revision"])
+            source = checker.get_revision(recording_id, "transcript", row["source_revision"])
+            if reviewed["source_revision"] != row["source_revision"]:
                 raise StorageError("document has incompatible snapshots")
-            validate_pair(_loads(source["payload"]), _loads(reviewed["payload"]))
-            hashes = _loads(row["hashes"])
-            for key in ("md", "json", "manifest", "archive_manifest"):
-                if hashlib.sha256(row[key]).hexdigest() != hashes[key]:
-                    raise StorageError("document hash mismatch")
+            validate_pair(source["payload"], reviewed["payload"])
+            hashes = row["hashes"]
             passport = _loads(row["json"])["passport"]
             for key in ("recording_id", "document_revision", "source_revision", "review_revision"):
                 if passport[key] != row[key]:
@@ -1627,7 +1700,7 @@ class Store:
                          context["origin_installation_id"], _now()))
 
     def create_recording(self, recording_id, location, transcript, review, operation_id, context,
-                         *, _document_spec=None):
+                         *, _document_spec=None, _encoded_revisions=None):
         _uuid(recording_id)
         _uuid(operation_id)
         _context(context)
@@ -1639,6 +1712,7 @@ class Store:
         params = {"recording_id": recording_id, "location": location, "transcript": transcript,
                   "review": review, "context": context, "document_spec": _document_spec}
         digest = _hash(params)
+        text, places = _encoded_revisions or _encode_revisions(transcript, review)
         with self._transaction():
             replay = self._replay(operation_id, "create", digest)
             if replay is not None:
@@ -1652,14 +1726,16 @@ class Store:
             result = {"recording_id": recording_id, "source_revision": 1, "review_revision": 1}
             self._insert_operation(operation_id, "create", digest, context, result)
             self.db.execute("INSERT INTO recordings VALUES (?, ?, 1, 1)", (recording_id, location))
-            self.db.execute("INSERT INTO transcript_revisions VALUES (?, 1, NULL, ?, ?, ?, NULL)",
-                            (recording_id, _json(transcript), _hash(transcript), operation_id))
-            self.db.execute("INSERT INTO review_revisions VALUES (?, 1, NULL, 1, ?, ?, ?, NULL)",
-                            (recording_id, _json(review), _hash(review), operation_id))
+            self.db.execute("INSERT INTO transcript_revisions(recording_id, revision, payload, payload_hash, "
+                            "list_summary, operation_id) VALUES (?, 1, ?, ?, ?, ?)",
+                            (recording_id, *text, operation_id))
+            self.db.execute("INSERT INTO review_revisions(recording_id, revision, source_revision, payload, payload_hash, "
+                            "list_summary, operation_id) VALUES (?, 1, 1, ?, ?, ?, ?)",
+                            (recording_id, *places, operation_id))
             return result
 
     def commit_change(self, recording_id, expected_versions, operation_id, context,
-                      *, transcript=None, review=None, _restore_from=None, _document_spec=None):
+                      *, transcript=None, review=None, _restore_from=None, _document_spec=None, _encoded_revisions=None):
         _uuid(recording_id)
         _uuid(operation_id)
         _context(context)
@@ -1679,6 +1755,7 @@ class Store:
                   "context": context, "transcript": transcript, "review": review,
                   "restore_from": _restore_from, "document_spec": _document_spec}
         digest = _hash(params)
+        text, places = _encoded_revisions or _encode_revisions(transcript, review)
         with self._transaction():
             replay = self._replay(operation_id, "change", digest)
             if replay is not None:
@@ -1709,14 +1786,16 @@ class Store:
             result = {"recording_id": recording_id, "source_revision": source, "review_revision": rev}
             self._insert_operation(operation_id, "change", digest, context, result)
             if transcript is not None:
-                self.db.execute("INSERT INTO transcript_revisions VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                (recording_id, source, row["source_revision"], _json(transcript),
-                                 _hash(transcript), operation_id,
+                self.db.execute("INSERT INTO transcript_revisions(recording_id, revision, parent_revision, payload, "
+                                "payload_hash, list_summary, operation_id, restored_from) "
+                                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                                (recording_id, source, row["source_revision"], *text, operation_id,
                                  _restore_from[0] if _restore_from else None))
             if review is not None:
-                self.db.execute("INSERT INTO review_revisions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                                (recording_id, rev, row["review_revision"], source, _json(review),
-                                 _hash(review), operation_id,
+                self.db.execute("INSERT INTO review_revisions(recording_id, revision, parent_revision, source_revision, "
+                                "payload, payload_hash, list_summary, operation_id, restored_from) "
+                                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (recording_id, rev, row["review_revision"], source, *places, operation_id,
                                  _restore_from[1] if _restore_from else None))
             self.db.execute("UPDATE recordings SET source_revision=?, review_revision=? WHERE recording_id=?",
                             (source, rev, recording_id))
@@ -1732,8 +1811,15 @@ class Store:
                                   transcript=old_t["payload"], review=old_r["payload"],
                                   _restore_from=(source_revision, review_revision))
 
+    def _insert_document_version(self, recording_id, revision, source_revision, review_revision,
+                                 blobs, hashes, operation_id):
+        self.db.execute("INSERT INTO document_versions(recording_id, document_revision, source_revision, "
+                        "review_revision, md, json, manifest, archive_manifest, hashes, operation_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (recording_id, revision, source_revision, review_revision, *blobs, _json(hashes), operation_id))
+
     def _insert_prepared_document(self, recording_id, revision, source_revision, review_revision,
-                                  prepared, root_id, operation_id):
+                                  prepared, blobs, root_id, operation_id):
         latest = self.db.execute("SELECT COALESCE(MAX(document_revision), 0) FROM document_versions "
                                  "WHERE recording_id=?", (recording_id,)).fetchone()[0]
         if latest + 1 != revision:
@@ -1743,10 +1829,8 @@ class Store:
                                    "AND document_revision=?", (recording_id, revision - 1)).fetchone()
             if prev is None or prev["root_id"] != root_id:
                 raise Conflict("document generations require a single registered root")
-        self.db.execute("INSERT INTO document_versions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (recording_id, revision, source_revision, review_revision,
-                         prepared["md"], prepared["json"], prepared["manifest"],
-                         prepared["archive_manifest"], _json(prepared["hashes"]), operation_id))
+        self._insert_document_version(recording_id, revision, source_revision, review_revision,
+                                      blobs, prepared["hashes"], operation_id)
         self._enqueue_document(recording_id, revision, root_id, prepared["hashes"], prepared["paths"])
 
     def _enqueue_document(self, recording_id, revision, root_id, hashes, paths):
@@ -1798,13 +1882,16 @@ class Store:
             return self._document_result(operation_id, replay)
         prepared = documents.prepare(recording_id, 1, 1, 1, transcript, review, context, context, generated_at,
                                      document_paths=document_paths)
+        blobs = tuple(_pack(prepared[field]) for field in DOCUMENT_BLOB_FIELDS)
+        encoded_revisions = _encode_revisions(transcript, review)
         with self._transaction():
             replay = self._replay(operation_id, "create", digest)
             if replay is not None:
                 return self._document_result(operation_id, replay)
             result = self.create_recording(recording_id, location, transcript, review,
-                                           operation_id, context, _document_spec=spec)
-            self._insert_prepared_document(recording_id, 1, 1, 1, prepared, root_id, operation_id)
+                                           operation_id, context, _document_spec=spec,
+                                           _encoded_revisions=encoded_revisions)
+            self._insert_prepared_document(recording_id, 1, 1, 1, prepared, blobs, root_id, operation_id)
             return self._document_result(operation_id, result)
 
     def commit_change_with_document(self, recording_id, expected_versions, operation_id, context,
@@ -1849,6 +1936,8 @@ class Store:
                                      next_t, next_r, source_ctx, review_ctx, generated_at,
                                      source_content_context=content_ctx, annotation=annotation,
                                      document_paths=document_paths)
+        blobs = tuple(_pack(prepared[field]) for field in DOCUMENT_BLOB_FIELDS)
+        encoded_revisions = _encode_revisions(transcript, review)
         with self._transaction():
             replay = self._replay(operation_id, "change", digest)
             if replay is not None:
@@ -1858,9 +1947,9 @@ class Store:
                 self.get_revision(recording_id, "transcript", annotation["source_revision"])
             result = self.commit_change(recording_id, expected_versions, operation_id, context,
                                         transcript=transcript, review=review, _restore_from=_restore_from,
-                                        _document_spec=spec)
+                                        _document_spec=spec, _encoded_revisions=encoded_revisions)
             self._insert_prepared_document(recording_id, revision, source_rev, review_rev,
-                                           prepared, root_id, operation_id)
+                                           prepared, blobs, root_id, operation_id)
             return self._document_result(operation_id, result)
 
     def restore_with_document(self, recording_id, source_revision, review_revision, expected_versions,
@@ -1873,71 +1962,6 @@ class Store:
             recording_id, expected_versions, operation_id, context, transcript=old_t["payload"],
             review=old_r["payload"], root_id=root_id, generated_at=generated_at,
             _restore_from=(source_revision, review_revision))
-
-    def commit_player_event(self, recording_id, expected_versions, operation_id, context, event_type):
-        """Прототип П1: событие плеера списком в новой ревизии разбора (прежний формат).
-
-        Рабочий код его не вызывает: события карточек пишет append_review_event в таблицу событий (Х1).
-        Остаётся для испытаний, которым нужна ревизия разбора без изменения содержания."""
-        _uuid(recording_id)
-        _uuid(operation_id)
-        _context(context)
-        if event_type not in ("card_visible", "audio_play", "audio_ended", "heartbeat"):
-            raise ValueError("unsupported player event")
-        if (not isinstance(expected_versions, dict) or
-                set(expected_versions) != {"source_revision", "review_revision"} or
-                any(type(v) is not int or v < 1 for v in expected_versions.values())):
-            raise ValueError("expected source and review revisions required")
-        digest = _hash({"recording_id": recording_id, "expected_versions": expected_versions,
-                        "context": context, "event_type": event_type})
-        with self._transaction():
-            replay = self._replay(operation_id, "player_event", digest)
-            if replay is not None:
-                return replay
-            self._check_context_refs(context)
-            self._check_document_conflict(recording_id)
-            row = self.db.execute("SELECT source_revision, review_revision FROM recordings "
-                                  "WHERE recording_id=?", (recording_id,)).fetchone()
-            if row is None:
-                raise KeyError(recording_id)
-            if dict(row) != expected_versions:
-                raise Conflict("stale revisions")
-            if event_type == "heartbeat":
-                result = {"recording_id": recording_id, "source_revision": row["source_revision"],
-                          "review_revision": row["review_revision"]}
-                self._insert_operation(operation_id, "player_event", digest, context, result)
-                return result
-            transcript = self.get_revision(recording_id, "transcript", row["source_revision"])["payload"]
-            review = self.get_revision(recording_id, "review", row["review_revision"])["payload"]
-            events = review.setdefault("interaction_events", [])
-            if not isinstance(events, list):
-                raise ValueError("invalid interaction events")
-            events.append({"event_type": event_type, "context": context})
-            if len(events) > MAX_INTERACTION_EVENTS:
-                removed = len(events) - MAX_INTERACTION_EVENTS
-                del events[:removed]
-                review["interaction_events_evicted"] = review.get("interaction_events_evicted", 0) + removed
-            validate_pair(transcript, review)
-            result = {"recording_id": recording_id, "source_revision": row["source_revision"],
-                      "review_revision": row["review_revision"] + 1}
-            self._insert_operation(operation_id, "player_event", digest, context, result)
-            self.db.execute("INSERT INTO review_revisions VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
-                            (recording_id, result["review_revision"], row["review_revision"],
-                             row["source_revision"], _json(review), _hash(review), operation_id))
-            self.db.execute("UPDATE recordings SET review_revision=? WHERE recording_id=?",
-                            (result["review_revision"], recording_id))
-            return result
-
-    def has_review_events(self):
-        """Есть ли в базе таблица событий карточек (Х1)."""
-        return _has_table(self.db, "review_events")
-
-    def create_review_events_table(self):
-        """Создать пустую таблицу событий в базе до Х1. Ничего не переносит и не переписывает; резерв перед этим
-        делает вызывающий (recordings.ensure_review_events). Повторный вызов ничего не меняет."""
-        with self._transaction():
-            if not self.has_review_events():
-                self.db.execute(REVIEW_EVENTS_DDL)
 
     def append_review_event(self, recording_id, event, operation_id, context, *,
                             expected_versions=None, review=None):
@@ -1957,9 +1981,8 @@ class Store:
             raise ValueError("expected source and review revisions required")
         digest = _hash({"recording_id": recording_id, "event": event, "context": context,
                         "expected_versions": expected_versions, "review": review})
+        encoded_revisions = _encode_revisions(None, review)
         with self._transaction():
-            if not self.has_review_events():
-                raise ReviewEventsMissing("review events table missing")
             replay = self._replay(operation_id, "review_event", digest)
             if replay is not None:
                 return replay
@@ -1967,7 +1990,8 @@ class Store:
             if review is not None:
                 # ревизия разбора — своей операцией, ключ выводится из ключа события: повтор события её не удвоит
                 self.commit_change(recording_id, expected_versions,
-                                   str(uuid.uuid5(uuid.UUID(operation_id), "review-change")), context, review=review)
+                                   str(uuid.uuid5(uuid.UUID(operation_id), "review-change")), context, review=review,
+                                   _encoded_revisions=encoded_revisions)
             row = self.db.execute("SELECT review_revision FROM recordings WHERE recording_id=?",
                                   (recording_id,)).fetchone()
             if row is None:
@@ -1981,30 +2005,14 @@ class Store:
             return result
 
     def review_events(self, recording_id):
-        """События карточек записи из таблицы, по порядку записи; в базе до Х1 — пустой список."""
-        if not self.has_review_events():
-            return []
+        """События карточек записи из таблицы, по порядку записи."""
         return [_loads(row["event_json"]) for row in self.db.execute(
             "SELECT event_json FROM review_events WHERE recording_id=? ORDER BY seq", (recording_id,))]
 
-    def has_cloud_decisions(self):
-        """Есть ли в базе таблица ответов об облачных папках (БД-8б)."""
-        return _has_table(self.db, "cloud_decisions")
-
-    def create_cloud_decisions_table(self):
-        """Создать пустую таблицу ответов в базе до БД-8б. Ничего не переносит и не переписывает; резерв перед этим
-        делает вызывающий (cloud_decisions.ensure_table). Повторный вызов ничего не меняет."""
-        with self._transaction():
-            if not self.has_cloud_decisions():
-                self.db.execute(CLOUD_DECISIONS_DDL)
-
     def cloud_decision(self, scope, key):
-        """Сохранённый ответ {scope, key, client, decision, basis, how, decided_at} или None. Только чтение: в базе
-        без таблицы — None (так же у читателя без записи)."""
+        """Сохранённый ответ {scope, key, client, decision, basis, how, decided_at} или None."""
         if scope not in ("folder", "client") or not isinstance(key, str) or not key:
             raise ValueError("invalid cloud decision key")
-        if not self.has_cloud_decisions():
-            return None
         row = self.db.execute("SELECT scope, key, client, decision, basis, how, decided_at FROM cloud_decisions "
                               "WHERE scope=? AND key=?", (scope, key)).fetchone()
         return dict(row) if row is not None else None
@@ -2016,22 +2024,8 @@ class Store:
         if how not in ("dialog", "terminal", "screen"):
             raise ValueError("cloud decision must come from a human")
         with self._transaction():
-            if not self.has_cloud_decisions():
-                raise StorageError("cloud decisions table missing")
             self.db.execute("INSERT OR REPLACE INTO cloud_decisions VALUES (?, ?, ?, 'files', ?, ?, ?)",
                             (scope, key, str(client or ""), str(basis or ""), how, _now()))
-
-    def has_hypotheses(self):
-        """Есть ли в базе таблица гипотез моделей (Г-1)."""
-        return _has_table(self.db, "hypotheses")
-
-    def create_hypotheses_table(self):
-        """Создать пустую таблицу гипотез в базе до Г-1. Ничего не переносит и не переписывает; резерв перед этим
-        делает вызывающий (recordings.ensure_hypotheses). Повторный вызов ничего не меняет."""
-        with self._transaction():
-            if not self.has_hypotheses():
-                self.db.execute(HYPOTHESES_DDL)
-                self.db.execute(HYPOTHESES_INDEX_DDL)
 
     def add_hypotheses(self, run_id, recording_id, sound_id, record, *, job_id=None, fmt="hyp-2"):
         """Записать гипотезы одного прогона расшифровки записи. Один раз: повтор run_id — Conflict.
@@ -2049,8 +2043,6 @@ class Store:
         encoded = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
         size = len(encoded.encode("utf-8"))
         with self._transaction():
-            if not self.has_hypotheses():
-                raise StorageError("hypotheses table missing")
             if self.db.execute("SELECT 1 FROM recordings WHERE recording_id=?", (recording_id,)).fetchone() is None:
                 raise KeyError(recording_id)
             if self.db.execute("SELECT 1 FROM hypotheses WHERE run_id=?", (run_id,)).fetchone():
@@ -2078,10 +2070,8 @@ class Store:
 
     def hypotheses_summary(self, recording_id=None, sound_id=None, created_before=None):
         """Сколько гипотез подходит под отбор: {"runs", "recordings", "bytes"}. Та же выборка, что удаляет
-        delete_hypotheses: человек видит ровно то, что удалится. Без таблицы — нули."""
+        delete_hypotheses: человек видит ровно то, что удалится."""
         where, params = self._hypotheses_where(recording_id, sound_id, created_before)
-        if not self.has_hypotheses():
-            return {"runs": 0, "recordings": 0, "bytes": 0}
         row = self.db.execute("SELECT count(*), count(DISTINCT recording_id), COALESCE(sum(size_bytes), 0) "
                               "FROM hypotheses" + where, params).fetchone()
         return {"runs": row[0], "recordings": row[1], "bytes": row[2]}
@@ -2099,8 +2089,7 @@ class Store:
         return (summary, listed) if with_recordings else summary
 
     _RECORDING_LABEL_SQL = (
-        "r.location, json_extract(t.payload, '$.title') AS title, json_extract(t.payload, '$.file') AS file, "
-        "json_extract(t.payload, '$.recorded_at') AS recorded_at, "
+        "r.location, t.list_summary, "
         "(SELECT o.created_at FROM transcript_revisions f JOIN operations o USING(operation_id) "
         " WHERE f.recording_id=r.recording_id ORDER BY f.revision LIMIT 1) AS processed_at ")
     _RECORDING_LABEL_JOIN = (
@@ -2108,11 +2097,12 @@ class Store:
 
     @staticmethod
     def _recording_label(row):
-        source = row["file"] if isinstance(row["file"], str) and row["file"] else row["location"]
-        title = row["title"] if isinstance(row["title"], str) and row["title"].strip() else None
+        summary = read_list_summary(row["list_summary"], "transcript")
+        source = summary["name"]
+        title = summary["title"] if summary["title"] and summary["title"].strip() else None
         return {"title": title,
-                "file_name": re.split(r"[\\/]", source)[-1] if isinstance(source, str) else None,
-                "recorded_at": row["recorded_at"] if isinstance(row["recorded_at"], str) else None,
+                "file_name": source if source is not None else re.split(r"[\\/]", row["location"])[-1],
+                "recorded_at": summary["recorded_at"],
                 "processed_at": row["processed_at"]}
 
     def recording_label(self, recording_id):
@@ -2127,10 +2117,8 @@ class Store:
     def hypotheses_recordings(self, recording_id=None, sound_id=None, created_before=None):
         """Записи, у которых есть гипотезы под отбор (та же выборка, что hypotheses_summary), с подписью
         recording_label: [{"recording_id", "runs", "bytes", "title", "file_name", "recorded_at", "processed_at"}]
-        по времени обработки. Без таблицы — []."""
+        по времени обработки."""
         where, params = self._hypotheses_where(recording_id, sound_id, created_before)
-        if not self.has_hypotheses():
-            return []
         rows = self.db.execute(
             "SELECT h.recording_id, count(*) AS runs, COALESCE(sum(h.size_bytes), 0) AS bytes, "
             + self._RECORDING_LABEL_SQL + "FROM (SELECT * FROM hypotheses" + where + ") h "
@@ -2141,8 +2129,6 @@ class Store:
 
     def hypotheses_rows(self):
         """Все прогоны гипотез: [{"run_id", "recording_id", "sound_id", "record_json"}] по run_id (лаборатория)."""
-        if not self.has_hypotheses():
-            return []
         return [dict(row) for row in self.db.execute(
             "SELECT run_id, recording_id, sound_id, record_json FROM hypotheses ORDER BY run_id")]
 
@@ -2184,6 +2170,8 @@ class Store:
                   "json_relative": json_relative, "md_relative": md_relative, "root_id": root_id,
                   "context": context}
         digest = _hash(params)
+        encoded_payload = _encode_snapshot(payload)
+        json_blob, md_blob = _pack(json_bytes), _pack(md_bytes)
         with self._transaction():
             replay = self._replay(operation_id, "conspect", digest)
             if replay is not None:
@@ -2244,8 +2232,8 @@ class Store:
                 "INSERT INTO conspect_revisions(conspect_id,recording_id,revision,parent_revision,"
                 "source_revision,payload,payload_hash,json,md,json_hash,md_hash,operation_id,context_json,created_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (conspect_id, recording_id, revision, parent, source_revision, _json(payload), _hash(payload),
-                 json_bytes, md_bytes, _hash_bytes(json_bytes), _hash_bytes(md_bytes), operation_id,
+                (conspect_id, recording_id, revision, parent, source_revision, *encoded_payload,
+                 json_blob, md_blob, params["json_hash"], params["md_hash"], operation_id,
                  _json(context), _now()))
             previous = {}
             if parent is not None:
@@ -2272,16 +2260,19 @@ class Store:
         if head is None:
             raise KeyError(conspect_id)
         revision = head["current_revision"] if revision is None else revision
-        row = self.db.execute("SELECT * FROM conspect_revisions WHERE conspect_id=? AND revision=?",
+        blobs = ", ".join(f"{_bounded_blob(field)} AS {field}" for field in ("payload", "json", "md"))
+        row = self.db.execute("SELECT conspect_id, recording_id, revision, parent_revision, source_revision, "
+                              "payload_hash, json_hash, md_hash, operation_id, context_json, created_at, "
+                              + blobs + " FROM conspect_revisions WHERE conspect_id=? AND revision=?",
                               (conspect_id, revision)).fetchone()
         if row is None:
             raise KeyError((conspect_id, revision))
         result = dict(row)
         if result["recording_id"] != head["recording_id"]:
             raise StorageError("conspect recording mismatch")
-        result["payload"] = _loads(result["payload"])
-        if _hash(result["payload"]) != result["payload_hash"]:
-            raise StorageError("conspect payload hash mismatch")
+        result["payload"] = _decode_snapshot(result["payload"], result["payload_hash"])
+        for field in ("json", "md"):
+            result[field] = _unpack(result[field])
         if (_hash_bytes(result["json"]) != result["json_hash"] or
                 _hash_bytes(result["md"]) != result["md_hash"]):
             raise StorageError("conspect export hash mismatch")
@@ -2343,6 +2334,7 @@ class Store:
                                      document_paths=(documents.current_paths_from_document(
                                          self.get_document(recording_id, latest), recording_id)
                                          if latest else None))
+        blobs = tuple(_pack(prepared[field]) for field in DOCUMENT_BLOB_FIELDS)
         with self._transaction():
             replay = self._replay(operation_id, "document", digest)
             if replay is not None:
@@ -2363,10 +2355,8 @@ class Store:
                 raise Conflict("document revision changed")
             result = {"recording_id": recording_id, "document_revision": revision}
             self._insert_operation(operation_id, "document", digest, context, result)
-            self.db.execute("INSERT INTO document_versions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                            (recording_id, revision, source["revision"], review["revision"],
-                             prepared["md"], prepared["json"], prepared["manifest"],
-                             prepared["archive_manifest"], _json(prepared["hashes"]), operation_id))
+            self._insert_document_version(recording_id, revision, source["revision"], review["revision"],
+                                          blobs, prepared["hashes"], operation_id)
             if root_id is not None:
                 if revision > 1:
                     previous = self.db.execute(
@@ -2377,18 +2367,26 @@ class Store:
                 self._enqueue_document(recording_id, revision, root_id, prepared["hashes"], prepared["paths"])
             return result
 
-    def get_document(self, recording_id, document_revision):
-        """Прочитать сохранённые исходные байты без нового рендера."""
+    def get_document(self, recording_id, document_revision, *, fields=DOCUMENT_BLOB_FIELDS):
+        """Прочитать и проверить выбранные исходные поля документа без нового рендера."""
         _uuid(recording_id)
         if type(document_revision) is not int or document_revision < 1:
             raise ValueError("invalid document revision")
-        row = self.db.execute("SELECT * FROM document_versions WHERE recording_id=? AND document_revision=?",
+        if not fields or not set(fields) <= set(DOCUMENT_BLOB_FIELDS):
+            raise ValueError("invalid document fields")
+        blobs = ", ".join(f"{_bounded_blob(field)} AS {field}" for field in fields)
+        row = self.db.execute("SELECT recording_id, document_revision, source_revision, review_revision, "
+                              "operation_id, hashes, " + blobs +
+                              " FROM document_versions WHERE recording_id=? AND document_revision=?",
                               (recording_id, document_revision)).fetchone()
         if row is None:
             raise KeyError((recording_id, document_revision))
         result = dict(row)
         result["hashes"] = _loads(result["hashes"])
-        for field in ("md", "json", "manifest", "archive_manifest"):
+        if not isinstance(result["hashes"], dict) or result["hashes"].keys() != set(DOCUMENT_BLOB_FIELDS):
+            raise StorageError("invalid document hashes")
+        for field in fields:
+            result[field] = _unpack(result[field])
             if hashlib.sha256(result[field]).hexdigest() != result["hashes"][field]:
                 raise StorageError("document hash mismatch")
         return result
@@ -2398,15 +2396,18 @@ class Store:
         if kind not in ("transcript", "review") or type(revision) is not int or revision < 1:
             raise ValueError("invalid revision")
         table = "transcript_revisions" if kind == "transcript" else "review_revisions"
-        row = self.db.execute(f"SELECT r.*, o.context_json FROM {table} r "
+        source = "r.source_revision, " if kind == "review" else ""
+        row = self.db.execute(f"SELECT r.recording_id, r.revision, r.parent_revision, {source}"
+                              f"r.payload_hash, r.list_summary, r.operation_id, r.restored_from, "
+                              f"{_bounded_blob('r.payload')} AS payload, o.context_json FROM {table} r "
                               "JOIN operations o ON o.operation_id=r.operation_id "
                               "WHERE r.recording_id=? AND r.revision=?", (recording_id, revision)).fetchone()
         if row is None:
             raise KeyError((recording_id, kind, revision))
         result = dict(row)
-        result["payload"] = _loads(result["payload"])
-        if _hash(result["payload"]) != result["payload_hash"]:
-            raise StorageError("snapshot hash mismatch")
+        result["payload"] = _decode_snapshot(result["payload"], result["payload_hash"])
+        build_summary = _transcript_summary if kind == "transcript" else _review_summary
+        _check_list_summary(result.pop("list_summary"), kind, build_summary(result["payload"]))
         result["context"] = _loads(result.pop("context_json"))
         return result
 

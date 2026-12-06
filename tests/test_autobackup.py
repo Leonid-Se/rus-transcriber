@@ -467,6 +467,17 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(self.launch(local(monday + timedelta(days=1), 9, 0))["state"], "unchanged")
         self.assertEqual(len(self.names()), 1)
 
+    def test_empty_database_gets_first_backup_without_duplicate_next_day(self):
+        empty_path = self.base / "empty.sqlite3"
+        storage.initialize(empty_path).close()
+        monday = date(2030, 3, 4)
+        with mock.patch.object(paths, "STATE_DB", empty_path):
+            self.assertEqual(self.launch(local(monday, 12, 0))["state"], "added")
+            self.assertEqual(self.launch(local(monday + timedelta(days=1), 9, 0))["state"], "unchanged")
+        folder = autobackup.Folder(empty_path)
+        self.assertEqual([entry["name"] for entry in folder.load_manifest()["copies"]],
+                         ["state-2030-03-04.sqlite3"])
+
     def test_same_workday_later_write_replaces_copy(self):
         monday = date(2030, 3, 4)
         self.write(local(monday, 10, 0))

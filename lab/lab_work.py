@@ -47,14 +47,6 @@ def _repo(name):
     return lab_sandbox._import_repo_module(name)
 
 
-def _loads(text):
-    try:
-        value = json.loads(text) if text else None
-    except (TypeError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
 def _words_of(transcript):
     return sorted((w for seg in transcript.get("segments") or [] for w in seg.get("words") or []
                    if isinstance(w, dict)), key=lambda w: float(w.get("s", 0) or 0))
@@ -71,15 +63,15 @@ def read_recordings(db_path):
     стенограмма и текущий снимок разбора."""
     store = _repo("storage").open_snapshot_readonly(db_path)
     try:
-        rows = store.db.execute(
-            "SELECT r.recording_id AS rid, t1.payload AS first, t.payload AS cur, v.payload AS rev "
-            "FROM recordings r "
-            "JOIN transcript_revisions t1 ON t1.recording_id=r.recording_id AND t1.revision=1 "
-            "JOIN transcript_revisions t ON t.recording_id=r.recording_id AND t.revision=r.source_revision "
-            "LEFT JOIN review_revisions v ON v.recording_id=r.recording_id AND v.revision=r.review_revision "
-            "ORDER BY r.recording_id").fetchall()
-        return [{"recording_id": row["rid"], "first": _loads(row["first"]), "current": _loads(row["cur"]),
-                 "review": _loads(row["rev"])} for row in rows]
+        rows = store.db.execute("SELECT recording_id FROM recordings ORDER BY recording_id").fetchall()
+        records = []
+        for row in rows:
+            recording_id = row["recording_id"]
+            first = store.get_revision(recording_id, "transcript", 1)
+            current = store.get_current(recording_id)
+            records.append({"recording_id": recording_id, "first": first["payload"],
+                            "current": current["transcript"]["payload"], "review": current["review"]["payload"]})
+        return records
     finally:
         store.close()
 

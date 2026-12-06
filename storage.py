@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import time
 import uuid
+import zlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -245,6 +246,63 @@ def _hash(value):
 
 def _hash_bytes(value):
     return hashlib.sha256(value).hexdigest()
+
+
+_FIELD_PREFIX = b"RTZ\x01\x01"
+_FIELD_HEADER_SIZE = len(_FIELD_PREFIX) + 8
+_FIELD_CHUNK_SIZE = 64 * 1024
+
+
+def pack_field(raw, *, max_raw_size, max_blob_size, level=6):
+    """Упаковать байты поля. Предел BLOB включает заголовок."""
+    if not isinstance(raw, bytes):
+        raise StorageError("expected field bytes")
+    if len(raw) > max_raw_size:
+        raise StorageError(f"field size {len(raw)} exceeds limit {max_raw_size}")
+    try:
+        stream = zlib.compress(raw, level)
+    except zlib.error as exc:
+        raise StorageError("cannot compress field") from exc
+    size = _FIELD_HEADER_SIZE + len(stream)
+    if size > max_blob_size:
+        raise StorageError(f"compressed field size {size} exceeds limit {max_blob_size}")
+    return _FIELD_PREFIX + len(raw).to_bytes(8, "big") + stream
+
+
+def unpack_field(blob, *, max_raw_size, max_blob_size):
+    """Прочитать ровно один поток zlib с проверкой размеров и контрольной суммы."""
+    if not isinstance(blob, bytes):
+        raise StorageError("expected compressed field bytes")
+    if len(blob) > max_blob_size:
+        raise StorageError(f"compressed field size {len(blob)} exceeds limit {max_blob_size}")
+    if len(blob) < _FIELD_HEADER_SIZE or not blob.startswith(_FIELD_PREFIX):
+        raise StorageError("unsupported compressed field header")
+    raw_size = int.from_bytes(blob[len(_FIELD_PREFIX):_FIELD_HEADER_SIZE], "big")
+    if raw_size > max_raw_size:
+        raise StorageError(f"field size {raw_size} exceeds limit {max_raw_size}")
+
+    decoder = zlib.decompressobj()
+    source = memoryview(blob)
+    output = bytearray()
+    try:
+        for offset in range(_FIELD_HEADER_SIZE, len(blob), _FIELD_CHUNK_SIZE):
+            end = min(offset + _FIELD_CHUNK_SIZE, len(blob))
+            chunk = source[offset:end]
+            while chunk:
+                # Один дополнительный байт отличает точный размер от превышения.
+                output += decoder.decompress(chunk, min(_FIELD_CHUNK_SIZE, raw_size - len(output) + 1))
+                if len(output) > raw_size:
+                    raise StorageError("compressed field exceeds declared size")
+                if decoder.eof:
+                    if decoder.unused_data or end < len(blob):
+                        raise StorageError("trailing data after compressed field")
+                    break
+                chunk = decoder.unconsumed_tail
+    except zlib.error as exc:
+        raise StorageError("invalid compressed field stream") from exc
+    if not decoder.eof or len(output) != raw_size:
+        raise StorageError("incomplete compressed field or invalid size")
+    return bytes(output)
 
 
 def _loads(value):

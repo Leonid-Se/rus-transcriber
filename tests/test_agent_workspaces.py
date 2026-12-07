@@ -744,20 +744,33 @@ class HousekeepingTests(unittest.TestCase):
     def test_sweep_cli_does_not_wait_for_registry_lock(self):
         state = self.root / "registry"
         marker = state / "held.marker"
+        stop = self.root / "holder.stop"
+        # The holder leaves on its own when `stop` appears. kill() is not enough on Windows:
+        # a venv sys.executable is a redirector, and the real interpreter (its child holding
+        # the lock) would outlive the kill and keep registry.lock busy for the next tests.
         script = (
             "import importlib.util,sys,time\n"
             "from pathlib import Path\n"
             "spec=importlib.util.spec_from_file_location('aw', sys.argv[1])\n"
             "aw=importlib.util.module_from_spec(spec); spec.loader.exec_module(aw)\n"
+            "end=time.monotonic()+60\n"
             "with aw.registry_lock(Path(sys.argv[2])):\n"
             " Path(sys.argv[3]).write_text('held')\n"
-            " time.sleep(60)\n"
+            " while not Path(sys.argv[4]).exists() and time.monotonic()<end:\n"
+            "  time.sleep(0.05)\n"
         )
         holder = subprocess.Popen([sys.executable, "-B", "-c", script, str(Path(aw.__file__)),
-                                   str(state), str(marker)],
+                                   str(state), str(marker), str(stop)],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(holder.wait, 20)
-        self.addCleanup(holder.kill)
+
+        def release_holder():
+            stop.write_text("stop", encoding="utf-8")
+            try:
+                holder.wait(20)
+            except subprocess.TimeoutExpired:
+                holder.kill()
+                holder.wait(20)
+        self.addCleanup(release_holder)
         deadline = time.monotonic() + 10
         while not marker.exists() and time.monotonic() < deadline:
             time.sleep(0.05)

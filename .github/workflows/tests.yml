@@ -127,54 +127,48 @@ jobs:
           "scope=$scope" >> $env:GITHUB_OUTPUT
           Write-Output "Test scope: $scope"
           exit 0
-      # The program runs only on Python 3.13 with SQLite 3.54.1 (install.ps1 puts both into <program>\runtime), so the tests
-      # run on the same pair. The Python of the runner has an older sqlite3.dll: the next step replaces it with the pinned
-      # build. The pins repeat the table in install.ps1 and THIRD_PARTY_NOTICES.md (tests/test_install_runtime.py compares them).
-      - uses: actions/setup-python@v7
-        id: python
-        with:
-          python-version: "3.13"
-      # Пакеты заданы в этом файле, поэтому его хэш входит в ключ кэша.
       - name: Restore test dependencies
         id: deps
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/test-venv
-          key: test-venv-${{ runner.os }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('.github/workflows/tests.yml') }}
-      - name: Use the test environment
+          key: test-venv-${{ runner.os }}-${{ hashFiles('.github/workflows/tests.yml', 'runtime-versions.json', 'install-runtime.psm1') }}
+      - name: Use the private Windows runtime
+        id: environment
         shell: pwsh
         env:
           CACHE_HIT: ${{ steps.deps.outputs.cache-hit }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module ./install-runtime.psm1
+          $spec = Read-RuntimeSpec ./runtime-versions.json
+          $runtime = Join-Path $env:RUNNER_TEMP "test-runtime"
+          $downloads = Join-Path $env:RUNNER_TEMP "test-runtime-downloads"
+          [void](Initialize-PrivateRuntime $runtime $downloads $spec)
           $venv = Join-Path $env:RUNNER_TEMP "test-venv"
-          if ($env:CACHE_HIT -ne "true") {
-            python -m venv $venv
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $venvPython = Join-Path $venv "Scripts\python.exe"
+          $cacheValid = $false
+          if ($env:CACHE_HIT -eq "true") {
+            try {
+              Assert-NoInstallLinks $venvPython
+              Assert-NoInstallLinks (Join-Path $venv "pyvenv.cfg")
+              $cacheValid = (Get-VenvState $venv $runtime $spec.PythonVersion) -eq "ok" -and
+                  (Test-RuntimeOk $runtime $spec $venvPython)
+            } catch {
+              Write-Warning "Unable to verify cached test environment: $($_.Exception.Message)"
+            }
+            if (-not $cacheValid) {
+              Write-Warning "Cached test environment is unusable, building a fresh one."
+              $venv = Join-Path $env:RUNNER_TEMP "test-venv-fresh-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+              $venvPython = Join-Path $venv "Scripts\python.exe"
+            }
           }
-          Join-Path $venv "Scripts" >> $env:GITHUB_PATH
-      - name: Use the pinned SQLite 3.54.1
-        shell: pwsh
-        env:
-          SQLITE_VERSION: "3.54.1"
-          SQLITE_URL: "https://sqlite.org/2026/sqlite-dll-win-x64-3540100.zip"
-          SQLITE_ZIP_SHA256: "f436f53ad8f965af43f3817b42c99c0689e6787f6b7ace208fe38dab7ffc4971"
-          SQLITE_ZIP_SHA3_256: "c2d09c8babb9399277055c057c97a53f1ffd7c5f11d0c1f2118ffdfa39f2daa4"
-          SQLITE_DLL_SHA256: "4b59d3cded9dc1608544160f3b4b10ac974c6ac0d6ffc23064e5f4c8dbd05aea"
-        run: |
-          $zip = Join-Path $env:RUNNER_TEMP "sqlite-dll.zip"
-          Invoke-WebRequest -Uri $env:SQLITE_URL -OutFile $zip
-          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:SQLITE_ZIP_SHA256) { Write-Output "::error::sqlite-dll archive: SHA-256 mismatch"; exit 1 }
-          # SHA3-256 is not in Windows PowerShell and not on every runner image: python (hashlib) computes it
-          $sha3 = python -c "import hashlib,sys; print(hashlib.sha3_256(open(sys.argv[1],'rb').read()).hexdigest())" $zip
-          if ($sha3 -ne $env:SQLITE_ZIP_SHA3_256) { Write-Output "::error::sqlite-dll archive: SHA3-256 mismatch"; exit 1 }
-          $unpacked = Join-Path $env:RUNNER_TEMP "sqlite-dll"
-          Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force
-          $dll = Join-Path $unpacked "sqlite3.dll"
-          if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -ne $env:SQLITE_DLL_SHA256) { Write-Output "::error::sqlite3.dll: SHA-256 mismatch"; exit 1 }
-          $base = python -c "import sys; print(sys.base_prefix)"
-          Copy-Item -LiteralPath $dll -Destination (Join-Path $base "DLLs\sqlite3.dll") -Force
-          python -c "import sqlite3, sys; v = sqlite3.sqlite_version; print('Python', sys.version.split()[0], 'SQLite', v); sys.exit(0 if v == sys.argv[1] else 1)" $env:SQLITE_VERSION
-          if ($LASTEXITCODE -ne 0) { Write-Output "::error::SQLite in the test Python is not $env:SQLITE_VERSION"; exit 1 }
+          if (-not $cacheValid) {
+            Initialize-PrivateVenv $venv (Join-Path $runtime "python.exe") "missing"
+            if (-not (Test-RuntimeOk $runtime $spec $venvPython)) { throw "New test environment is invalid." }
+          }
+          "cache-valid=$($cacheValid.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          (Join-Path $venv "Scripts") >> $env:GITHUB_PATH
       - name: Prepare isolated Windows test directories
         shell: pwsh
         run: |
@@ -187,7 +181,7 @@ jobs:
           "TMP=$testTemp" >> $env:GITHUB_ENV
           "RUS_TRANSCRIBER_DATA=$testData" >> $env:GITHUB_ENV
       - name: Install lightweight test dependencies
-        if: steps.deps.outputs.cache-hit != 'true'
+        if: steps.environment.outputs.cache-valid != 'true'
         run: >-
           python -m pip install --disable-pip-version-check
           numpy==2.3.5
@@ -197,7 +191,7 @@ jobs:
           onnx-asr==0.12.0
           onnxruntime==1.32.0
       - name: Install CPU-only PyTorch
-        if: steps.deps.outputs.cache-hit != 'true'
+        if: steps.environment.outputs.cache-valid != 'true'
         run: >-
           python -m pip install --disable-pip-version-check
           torch==2.15.0

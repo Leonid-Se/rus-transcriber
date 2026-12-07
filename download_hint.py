@@ -90,7 +90,9 @@ def certificate_hint(ex) -> str:
 
 
 def _root(root=None) -> str:
-    return root or os.path.dirname(os.path.abspath(__file__))
+    from buildinfo import installation_root
+
+    return os.fspath(installation_root(Path(root) if root is not None else Path(__file__).resolve().parent))
 
 
 def manual_download_script(root=None) -> str:
@@ -131,6 +133,7 @@ def check_script(root=None) -> str:
     base = _root(root)
     dst = os.path.join(base, "cache", "gigaam")
     py = os.path.join(base, ".venv", "Scripts", "python.exe")
+    application = (Path(base) / "app" if (Path(base) / "app" / "paths.py").is_file() else Path(base))
     lines = ["# суммы файлов"]
     for name, md5 in expected_hashes(root).items():
         lines.append(

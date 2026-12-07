@@ -19,6 +19,8 @@ import re
 import unittest
 from pathlib import Path
 
+import buildinfo
+
 ROOT = Path(__file__).resolve().parent.parent
 SELF = Path(__file__).resolve()
 
@@ -57,6 +59,7 @@ ALLOWED = {
     "tests/test_cloud_decisions.py": "GetShortPathNameW (ctypes.WinDLL) в проверке ключа папки для имён 8.3, только Windows",
     "tests/test_download_hint.py": "путь .venv\\Scripts в ожидаемом тексте",
     "tests/test_move_data_guard.py": "поиск PowerShell для проверки tools/move_data.ps1 (пропускается без него)",
+    "tests/test_install_layout.py": "вызов Windows PowerShell для проверки удаления программы",
     "tests/test_install_uninstall.py": "поиск PowerShell для install.ps1",
     "tests/test_install_update.py": "поиск PowerShell для install.ps1",
     "tests/test_install_runtime.py": "поиск PowerShell и установки Python Windows для проверки частного runtime в install.ps1",
@@ -112,7 +115,7 @@ def shipped_files():
     Установщик заменяет целиком только tools и tests и не убирает корневые файлы, удалённые из репозитория,
     поэтому в установке бывают остатки прежних версий: их нет в поставке, и «новым кодом» они не считаются.
     """
-    info = ROOT / "build-info.json"
+    info = buildinfo.installation_root(ROOT) / "build-info.json"
     if not info.is_file():
         return None
     try:

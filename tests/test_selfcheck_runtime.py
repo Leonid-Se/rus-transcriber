@@ -1,5 +1,4 @@
 """Раздел runtime самопроверки: версии Python и SQLite, частный runtime программы, предупреждения (наблюдение за переходом)."""
-import os
 import sqlite3
 import sys
 import tempfile
@@ -11,6 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import selfcheck  # noqa: E402
 
 REAL_MINOR = tuple(sys.version_info[:2])
+SQLITE_DLL_PARTS = ("Library", "bin", "sqlite3.dll")
+SQLITE_DLL_HASH = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
 
 class RunRuntimeTests(unittest.TestCase):
@@ -19,10 +20,11 @@ class RunRuntimeTests(unittest.TestCase):
         self.addCleanup(self.home.cleanup)
         self.here = Path(self.home.name)
 
-    def run_runtime(self, minor=REAL_MINOR, sqlite_version=None, base_prefix=None):
+    def run_runtime(self, minor=REAL_MINOR, sqlite_version=None, base_prefix=None, loaded_dll=None):
+        expected = (minor, sqlite_version or sqlite3.sqlite_version, SQLITE_DLL_PARTS, SQLITE_DLL_HASH)
         with mock.patch.object(selfcheck, "HERE", self.here), \
-                mock.patch.object(selfcheck, "RUNTIME_PYTHON_MINOR", minor), \
-                mock.patch.object(selfcheck, "RUNTIME_SQLITE", sqlite_version or sqlite3.sqlite_version), \
+                mock.patch.object(selfcheck, "_runtime_expectations", return_value=expected), \
+                mock.patch.object(selfcheck, "_loaded_sqlite_dll", return_value=loaded_dll), \
                 mock.patch.object(sys, "base_prefix", base_prefix or sys.base_prefix):
             return selfcheck.run_runtime()
 
@@ -55,32 +57,44 @@ class RunRuntimeTests(unittest.TestCase):
         outside = self.run_runtime()
         self.assertFalse(outside["private_runtime"])
         self.assertEqual(len(outside["warnings"]), 1)           # .venv есть, а Python не из runtime
-        self.assertIn("для разового перехода обратитесь к владельцу проекта", outside["warnings"][0])
+        self.assertIn("не на частном Python", outside["warnings"][0])
 
     def test_clone_without_venv_does_not_warn_about_runtime(self):
         self.assertFalse(self.run_runtime()["private_runtime"])
         self.assertEqual(self.run_runtime()["warnings"], [])
 
-    def test_dll_hash_is_reported_when_the_file_exists(self):
+    def test_expected_loaded_dll_uses_the_manifest_path(self):
         runtime = self.here / "runtime"
-        (runtime / "DLLs").mkdir(parents=True)
-        (runtime / "DLLs" / "sqlite3.dll").write_bytes(b"abc")
-        r = self.run_runtime(base_prefix=str(runtime))
-        self.assertEqual(r["sqlite_dll_sha256"], "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
-        self.assertIsNone(self.run_runtime(base_prefix=str(self.here))["sqlite_dll_sha256"])
+        dll = runtime.joinpath(*SQLITE_DLL_PARTS)
+        dll.parent.mkdir(parents=True)
+        dll.write_bytes(b"abc")
+        r = self.run_runtime(base_prefix=str(runtime), loaded_dll=dll)
+        self.assertEqual(r["sqlite_dll_sha256"], SQLITE_DLL_HASH)
+        self.assertEqual(r["warnings"], [])
+        dll.write_bytes(b"changed")
+        r = self.run_runtime(base_prefix=str(runtime), loaded_dll=dll)
+        self.assertIn("Хэш загруженной SQLite не совпадает", r["warnings"][0])
 
+    def test_hash_of_a_file_that_was_not_loaded_is_not_reported(self):
+        runtime = self.here / "runtime"
+        dll = runtime.joinpath(*SQLITE_DLL_PARTS)
+        dll.parent.mkdir(parents=True)
+        dll.write_bytes(b"abc")
+        r = self.run_runtime(base_prefix=str(runtime), loaded_dll=self.here / "sqlite3.dll")
+        self.assertIsNone(r["sqlite_dll_sha256"])
+        self.assertIn("Загружена SQLite из неожиданного пути", r["warnings"][0])
 
 class RunSectionTests(unittest.TestCase):
     def test_runtime_section_is_added_and_warnings_do_not_change_ok(self):
-        with mock.patch.object(selfcheck, "RUNTIME_SQLITE", "0.0.1"):
+        with mock.patch.object(selfcheck, "_runtime_expectations", return_value=(REAL_MINOR, "0.0.1", SQLITE_DLL_PARTS, SQLITE_DLL_HASH)):
             r = selfcheck.run(tests=False, repo=False, morph=False, storage=False, database=False)
         self.assertTrue(r["ok"])
         self.assertTrue(r["runtime"]["warnings"])
         self.assertIn("runtime.warnings", r["summary"])
 
     def test_clean_runtime_leaves_summary_alone(self):
-        with mock.patch.object(selfcheck, "RUNTIME_SQLITE", sqlite3.sqlite_version), \
-                mock.patch.object(selfcheck, "RUNTIME_PYTHON_MINOR", REAL_MINOR), \
+        expected = (REAL_MINOR, sqlite3.sqlite_version, SQLITE_DLL_PARTS, SQLITE_DLL_HASH)
+        with mock.patch.object(selfcheck, "_runtime_expectations", return_value=expected), \
                 mock.patch.object(selfcheck, "HERE", Path(tempfile.gettempdir()) / "rt-no-such-program"):
             r = selfcheck.run(tests=False, repo=False, morph=False, storage=False, database=False)
         self.assertEqual(r["runtime"]["warnings"], [])

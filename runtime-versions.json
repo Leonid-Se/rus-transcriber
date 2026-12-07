@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "provider": "nuget",
+  "components": [
+    {
+      "name": "python",
+      "version": "3.13.17",
+      "url": "https://api.nuget.org/v3-flatcontainer/python/3.13.17/python.3.13.17.nupkg",
+      "hashes": {
+        "sha512": "0e667928bb4f19573c6cd88f65133b2e07b243a5c716f335b56aa66bb9ec6f82328256d22c3a29e23a0276ac5c6a6d786211feab524890ad1e56629196c6b29c"
+      }
+    },
+    {
+      "name": "sqlite",
+      "version": "3.54.1",
+      "url": "https://sqlite.org/2026/sqlite-dll-win-x64-3540100.zip",
+      "hashes": {
+        "sha256": "f436f53ad8f965af43f3817b42c99c0689e6787f6b7ace208fe38dab7ffc4971",
+        "sha3_256": "c2d09c8babb9399277055c057c97a53f1ffd7c5f11d0c1f2118ffdfa39f2daa4"
+      }
+    }
+  ],
+  "sqlite_dll": {
+    "path": "DLLs\\sqlite3.dll",
+    "sha256": "4b59d3cded9dc1608544160f3b4b10ac974c6ac0d6ffc23064e5f4c8dbd05aea"
+  }
+}

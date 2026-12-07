@@ -23,7 +23,7 @@ $tokens = $null; $errs = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errs)
 Check "installer parses" (-not $errs)
 $wanted = @("Get-ProgramProcesses", "Split-ProgramProcesses", "Get-ServerVersion", "Get-SourceState",
-            "Get-OnnxPlan", "Get-TokenMode", "Get-ExtraFilesMode", "Get-ExtraFilesAnswer")
+            "Get-OnnxPlan")
 $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) |
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
@@ -38,22 +38,6 @@ $p = Get-OnnxPlan @{ "onnxruntime-directml" = "1.20.0" } "1.24.1"
 Check "onnx: directml removed, openvino installed" (($p.remove -join ",") -eq "onnxruntime-directml" -and $p.reinstall)
 $p = Get-OnnxPlan @{ "onnxruntime-openvino" = "1.23.0" } "1.24.1"
 Check "onnx: wrong openvino version reinstalled" (-not $p.remove.Count -and $p.reinstall)
-
-# токен: без терминала и с -KeepSavedToken вопрос не задаётся
-Check "token: given" ((Get-TokenMode "hf_x" $false "" $false) -eq "given")
-Check "token: keep saved" ((Get-TokenMode "" $true "hf_saved" $false) -eq "saved")
-Check "token: keep without saved" ((Get-TokenMode "" $true "" $false) -eq "none")
-Check "token: no terminal keeps saved" ((Get-TokenMode "" $false "hf_saved" $true) -eq "saved")
-Check "token: terminal asks" ((Get-TokenMode "" $false "hf_saved" $false) -eq "ask")
-
-# лишние файлы в tools/tests/examples: без терминала не спрашиваем и не удаляем; пустой ответ — «оставить»
-Check "extra: no terminal shows and keeps" ((Get-ExtraFilesMode "" $true) -eq "Show")
-Check "extra: terminal asks" ((Get-ExtraFilesMode "" $false) -eq "Ask")
-Check "extra: explicit mode wins, any case" ((Get-ExtraFilesMode "delete" $true) -eq "Delete" -and (Get-ExtraFilesMode "KEEP" $false) -eq "Keep" -and (Get-ExtraFilesMode "Show" $false) -eq "Show")
-Check "extra: empty answer keeps" ((Get-ExtraFilesAnswer "") -eq "Keep" -and (Get-ExtraFilesAnswer "   ") -eq "Keep" -and (Get-ExtraFilesAnswer $null) -eq "Keep")
-Check "extra: n and other answers keep" ((Get-ExtraFilesAnswer "n") -eq "Keep" -and (Get-ExtraFilesAnswer "н") -eq "Keep" -and (Get-ExtraFilesAnswer "q") -eq "Keep")
-Check "extra: only the whole word y, yes, д, да deletes" ((Get-ExtraFilesAnswer "y") -eq "Delete" -and (Get-ExtraFilesAnswer "Y") -eq "Delete" -and (Get-ExtraFilesAnswer "yes") -eq "Delete" -and (Get-ExtraFilesAnswer "д") -eq "Delete" -and (Get-ExtraFilesAnswer "да") -eq "Delete" -and (Get-ExtraFilesAnswer " Да ") -eq "Delete")
-Check "extra: words that only start with y or д keep" ((Get-ExtraFilesAnswer "yellow") -eq "Keep" -and (Get-ExtraFilesAnswer "yep") -eq "Keep" -and (Get-ExtraFilesAnswer "дальше") -eq "Keep" -and (Get-ExtraFilesAnswer "действуй") -eq "Keep" -and (Get-ExtraFilesAnswer "y n") -eq "Keep")
 
 # процессы: задачи отделяются от сервера
 $s = Split-ProgramProcesses @([pscustomobject]@{ Name = "python.exe"; CommandLine = "python C:\p\worker.py job" },
@@ -74,10 +58,18 @@ $st = Get-SourceState $plain
 Check "source: folder without git is accepted" (-not $st.git -and $st.reviewed)
 $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
 function GitQuiet([string]$repo) { & git -C $repo -c user.name=synthetic -c user.email=synthetic@example.invalid -c core.hooksPath= -c commit.gpgsign=false -c core.autocrlf=false @args 2>&1 | Out-Null }
+function Copy-InstallSource([string]$destination) {
+    $sourceRoot = Split-Path $Script -Parent
+    foreach ($name in @("runtime-versions.json", "install-runtime.psm1")) {
+        Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination $destination
+    }
+    Copy-Item -LiteralPath $Script -Destination (Join-Path $destination "install.ps1")
+    Copy-Item -LiteralPath (Join-Path $vdir "server.py") -Destination $destination
+}
 function New-Repo([string]$name) {
     $r = Join-Path $base $name; New-Item -ItemType Directory $r | Out-Null
     & git init -q $r 2>&1 | Out-Null
-    Copy-Item $Script (Join-Path $r "install.ps1"); Copy-Item (Join-Path $vdir "server.py") (Join-Path $r "server.py")
+    Copy-InstallSource $r
     GitQuiet $r add -A; GitQuiet $r commit -q -m synthetic
     GitQuiet $r update-ref refs/remotes/origin/main HEAD
     return $r
@@ -101,19 +93,42 @@ if ($hasGit) {
 function New-Install([string]$tag) {
     # нелатинская папка: если проверки перед обновлением пройдены, шаг 1 остановит установку
     $t = Join-Path $base "программа-$tag"; $dd = Join-Path $base "data-$tag"
-    New-Item -ItemType Directory $t, $dd | Out-Null
-    Set-Content (Join-Path $t "server.py") 'VERSION = "2000.1.1.1"' -Encoding UTF8; Set-Content (Join-Path $t "core.py") "x"
+    New-Item -ItemType Directory $t, $dd, (Join-Path $t "app") | Out-Null
+    Set-Content (Join-Path $t "app\server.py") 'VERSION = "2000.1.1.1"' -Encoding UTF8
+    Set-Content (Join-Path $t "app\core.py") "x"
+    $passport = @{ schema = 1; layout = 1; target_dir = $t; data_dir = $dd } | ConvertTo-Json
+    [IO.File]::WriteAllText((Join-Path $t "build-info.json"), $passport)
     return @{ t = $t; dd = $dd }
 }
 $src = Join-Path $base "src"; New-Item -ItemType Directory $src | Out-Null
-Copy-Item $Script (Join-Path $src "install.ps1"); Copy-Item (Join-Path $vdir "server.py") (Join-Path $src "server.py")
+Copy-InstallSource $src
 function Run($inst, [string]$scriptPath, [string[]]$extra) {
     $a = @{ Target = $inst.t; DataDir = $inst.dd; SkipClaudeConfig = $true }
     foreach ($x in $extra) { $a[$x.TrimStart("-")] = $true }
     $o = "" | & $scriptPath @a *>&1 | Out-String
     return @{ code = $LASTEXITCODE; out = ($o -replace '\s+', '') }
 }
-function Untouched($inst) { ((Get-Content (Join-Path $inst.t "core.py") -Raw).Trim() -eq "x") -and -not (Test-Path (Join-Path $inst.t "install.ps1")) }
+function Untouched($inst) { ((Get-Content (Join-Path $inst.t "app\core.py") -Raw).Trim() -eq "x") -and -not (Test-Path (Join-Path $inst.t "install.ps1")) }
+
+# Защита источника, рабочих копий и данных, пока ещё не было ни одной записи.
+$guard = Join-Path $base "guard"
+$repoParent = Join-Path $base "guard-repo"
+New-Item -ItemType Directory -Path $guard, $repoParent | Out-Null
+[IO.File]::WriteAllText((Join-Path $repoParent ".git"), "gitdir: synthetic")
+$guardCases = @(
+    @{ name = "target inside data"; t = (Join-Path $guard "data\program"); dd = (Join-Path $guard "data"); reason = "пересекаются" },
+    @{ name = "data inside target"; t = (Join-Path $guard "program"); dd = (Join-Path $guard "program\data"); reason = "пересекаются" },
+    @{ name = "target inside source"; t = (Join-Path $src "program"); dd = (Join-Path $guard "data"); reason = "отдельноотисточника" },
+    @{ name = "data inside source"; t = (Join-Path $guard "program"); dd = (Join-Path $src "data"); reason = "отдельноотисточника" },
+    @{ name = "target inside worktree"; t = (Join-Path $repoParent "program"); dd = (Join-Path $guard "data"); reason = "рабочаякопияразработкиGit" },
+    @{ name = "data inside worktree"; t = (Join-Path $guard "program"); dd = (Join-Path $repoParent "data"); reason = "рабочаякопияразработкиGit" }
+)
+foreach ($case in $guardCases) {
+    $r = Run $case (Join-Path $src "install.ps1") @()
+    Check "guard: $($case.name) refused before creating directories" (
+        $r.code -eq 1 -and $r.out -match $case.reason -and $r.out -notmatch "Проверкаместа" -and
+        -not (Test-Path -LiteralPath $case.t) -and -not (Test-Path -LiteralPath $case.dd))
+}
 
 # J: идёт расшифровка — отказ до шага 1, даже с -AllowRunningServer
 $i = New-Install "j"
@@ -133,7 +148,7 @@ Check "K target untouched" (Untouched $i)
 
 # L: работает только сервер, -AllowRunningServer — проверки пройдены, дальше шаг 1
 $r = Run $i (Join-Path $src "install.ps1") @("-AllowRunningServer")
-Check "L server allowed: reaches step 1" ($r.out -match "Проверкаместа" -and $r.out -match "кириллица")
+Check "L server flag cannot bypass safety" ($r.code -eq 1 -and $r.out -match "AllowRunningServer" -and $r.out -notmatch "Проверкаместа")
 Check "L target untouched" (Untouched $i)
 $global:FakeProcs = @()
 

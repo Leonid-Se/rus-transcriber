@@ -94,6 +94,8 @@ def compare_to_main(sha, status):
 
 
 @unittest.skipUnless(BASH, "нужен bash (Git Bash на Windows)")
+# .github не входит в поставку: в установленной копии (selfcheck.py) проверять нечего
+@unittest.skipUnless((WORKFLOW.parents[2] / ".git").exists(), "нет Git-копии: .github не поставляется (установленная копия)")
 class HeadCheck(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

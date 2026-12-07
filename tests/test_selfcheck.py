@@ -3,6 +3,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import buildinfo
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -295,7 +297,7 @@ class ParallelSelfCheckTests(unittest.TestCase):
         self.assertEqual((result["ok"], result["ran"], result["error"]), (False, 0, "тесты не уложились в 12 мин (720 с)"))
 
     def test_installer_shows_launch_problems_and_the_fallback_note(self):
-        text = (Path(__file__).resolve().parent.parent / "install.ps1").read_text(encoding="utf-8-sig")
+        text = (buildinfo.installation_root(Path(__file__).resolve().parent.parent) / "install.ps1").read_text(encoding="utf-8-sig")
         step = text[text.index('Step "11/11"'):]
         self.assertIn("$t.run_problems", step)
         self.assertIn("$t.fallback", step)
@@ -343,14 +345,14 @@ class InstallerSelfCheckStepTests(unittest.TestCase):
     """Шаг 11 install.ps1: обещанный предел совпадает с selfcheck, причина без чисел показывается текстом."""
 
     def setUp(self):
-        self.text = (Path(__file__).resolve().parent.parent / "install.ps1").read_text(encoding="utf-8-sig")
+        self.text = (buildinfo.installation_root(Path(__file__).resolve().parent.parent) / "install.ps1").read_text(encoding="utf-8-sig")
 
     def test_installer_announces_the_same_limit_as_selfcheck(self):
         self.assertEqual(selfcheck.TESTS_TIMEOUT % 60, 0)
         minutes = selfcheck.TESTS_TIMEOUT // 60
         self.assertIn(f"предел — {minutes} мин. Окно не закрывайте", self.text)
         # объявление стоит до запуска selfcheck.py, иначе человек видит молчание
-        self.assertLess(self.text.index("Окно не закрывайте"), self.text.index('(Join-Path $Target "selfcheck.py")'))
+        self.assertLess(self.text.index("Окно не закрывайте"), self.text.index('(Join-Path $AppDir "selfcheck.py")'))
 
     def test_installer_shows_the_error_instead_of_empty_counts(self):
         step = self.text[self.text.index('Step "11/11"'):]

@@ -1,6 +1,6 @@
 """База записей установки: нет — создаётся штатно и выбирается; есть — проверяется чтением и выбирается.
 
-`recordings.prepare_installation_store` (`rt.py db-init`, команда печатается на шаге «База записей»). Всё на синтетике во
+`recordings.prepare_installation_store` (подготовка базы из MCP) и проверка db-init. Всё на синтетике во
 временной папке; настоящая папка данных не задевается.
 """
 import hashlib
@@ -12,6 +12,8 @@ import tempfile
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+
+import buildinfo
 from unittest import mock
 
 import paths
@@ -20,6 +22,15 @@ import settings
 import storage
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def db_init_command(*args):
+    """Команда rt.py db-init. В установленной копии рабочий вход rt.py сверяет папку данных с паспортом и
+    останавливается на папке песочницы (проверка запуска — test_buildinfo); здесь проверяется логика db-init."""
+    if buildinfo.installation_root(ROOT) == ROOT:
+        return [sys.executable, "-B", str(ROOT / "rt.py"), "db-init", *args]
+    return [sys.executable, "-B", "-c", "import sys; from install_database import db_init_cli; "
+            "sys.exit(db_init_cli(sys.argv[1], sys.argv[2:]))", str(ROOT), *args]
 
 
 def _digest(path):
@@ -300,32 +311,22 @@ class InstallationStoreEntryPointsTests(unittest.TestCase):
         import rt
         for ok, code in ((True, 0), (False, 1)):
             with self.subTest(ok=ok), \
-                    mock.patch.object(recordings, "prepare_installation_store",
-                                      return_value={"ok": ok, "case": "created", "message": "m"}) as prepare, \
+                    mock.patch("install_database.report_for", return_value={"ok": ok}) as check, \
                     mock.patch.object(rt, "out") as out:
                 self.assertEqual(rt.main(["db-init", "--check"]), code)
-                prepare.assert_called_once_with(check_only=True)
-                out.assert_called_once()
+                check.assert_called_once_with(paths.DATA_DIR)
+                out.assert_called_once_with({"ok": ok})
 
-    def test_rt_db_init_turns_errors_into_json(self):
-        import rt
-        with mock.patch.object(recordings, "prepare_installation_store", side_effect=ValueError("network paths")), \
-                mock.patch.object(rt, "out") as out:
-            self.assertEqual(rt.main(["db-init"]), 1)
-        report = out.call_args.args[0]
-        self.assertEqual((report["ok"], report["case"]), (False, "error"))
-        self.assertIn("network paths", report["message"])
-
-    def test_real_db_init_with_environment_creates_store(self):
+    def test_real_db_init_does_not_create_a_data_directory(self):
         with tempfile.TemporaryDirectory(prefix="install-store-rt-") as temp:
             data = Path(temp) / "data"
             env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=temp, TMP=temp,
                        PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-            run = subprocess.run([sys.executable, "-B", str(ROOT / "rt.py"), "db-init"], cwd=ROOT, env=env,
+            run = subprocess.run(db_init_command(), cwd=ROOT, env=env,
                                  capture_output=True, text=True, encoding="utf-8", timeout=120)
-            self.assertEqual(run.returncode, 0, run.stderr[-2000:])
-            self.assertEqual(json.loads(run.stdout)["case"], "created")
-            self.assertTrue((data / "state.sqlite3").is_file())
+            self.assertEqual(run.returncode, 1, run.stderr[-2000:])
+            self.assertEqual(json.loads(run.stdout)["case"], "error")
+            self.assertFalse(data.exists())
 
     def test_server_and_core_import_do_not_create_store(self):
         with tempfile.TemporaryDirectory(prefix="install-store-import-") as temp:
@@ -338,18 +339,12 @@ class InstallationStoreEntryPointsTests(unittest.TestCase):
             self.assertFalse((data / "state.sqlite3").exists())
             self.assertFalse((data / "config.json").exists())
 
-    def test_installer_only_prints_the_store_command(self):
-        text = (ROOT / "install.ps1").read_text(encoding="utf-8-sig")
-        packages, step, token = (text.index('Step "7/11"'), text.index('Step "8/11" "База записей"'),
-                                 text.index('Step "9/11" "Токен Hugging Face"'))
-        self.assertLess(packages, step)
-        self.assertLess(step, token)
-        body = text[step:token]
-        self.assertIn("Write-Host (\"  `$env:RUS_TRANSCRIBER_DATA='{0}'; & '{1}' '{2}\\rt.py' db-init\"", body)
-        install = text[text.index("# ================================ УСТАНОВКА"):]
-        self.assertNotIn('New-Item -ItemType Directory -Path $DataDir', install)
-        self.assertNotIn('import paths', install)
-        self.assertNotIn('"rt.py") db-init', install)
+    def test_installer_publishes_the_database_before_client_configuration(self):
+        text = (buildinfo.installation_root(ROOT) / "install.ps1").read_text(encoding="utf-8-sig")
+        packages, publish, client = (text.index('Step "7/11"'), text.index('Step "8/11"'), text.index('Step "9/11"'))
+        self.assertLess(packages, publish)
+        self.assertLess(publish, client)
+        self.assertIn("$publishTool @publishArgs", text[publish:client])
 
 
 if __name__ == "__main__":

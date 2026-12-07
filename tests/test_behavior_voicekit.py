@@ -196,6 +196,7 @@ class VoiceKitTests(unittest.TestCase):
         shutil.rmtree(outer)                                # только после успеха (T296-8)
 
     def _two_runs_with_learning(self):
+        import buildinfo
         import confirm
         import core
         w, box = self.world, sandboxed.root()
@@ -209,10 +210,12 @@ class VoiceKitTests(unittest.TestCase):
         self.assertEqual(w.run(two, "--names", "Анна,Борис", *G).quality["learned_from"], ["one.transcript.json"])
         self.assertTrue((w.data / "state.sqlite3").exists())
         self.assertTrue(w.profile_path().is_relative_to(w.data))
+        # проект — папка установки: в клоне это сама копия, в установленной — корень над app (cache, runtime)
+        program = buildinfo.installation_root(sandboxed.PROJECT)
         outside = sorted(f"{name}.{attr} = {value}" for name in program_modules()
                          for attr, value in list(vars(sys.modules[name]).items())
                          if isinstance(value, Path) and not value.is_relative_to(box)
-                         and not value.resolve().is_relative_to(sandboxed.PROJECT))
+                         and not value.resolve().is_relative_to(program))
         self.assertEqual(outside, [])                      # ни одного пути программы вне песочницы и проекта
 
     @in_sandbox

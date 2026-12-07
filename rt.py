@@ -23,9 +23,7 @@
     python rt.py legacy-anchor-repair [--recording ID] [--apply]
         # их ремонт: без --apply — план; --apply — подтверждение человека, резерв базы, ревизия от агента
     python rt.py db-backup НОВЫЙ-ФАЙЛ.sqlite3  # проверенная неактивная копия базы состояния
-    python rt.py db-init [--check]           # базы нет — создать и выбрать; есть — проверить чтением и выбрать;
-        # --check — только сказать, что будет; данные базы и настройки не меняет (рядом с базой может
-        # остаться пустой -wal/-shm от чтения — их убирает программа)
+    python rt.py db-init [--check]           # проверить существующую базу чтением
     python rt.py db-restore РЕЗЕРВ.sqlite3 [--dest ПУТЬ] [--root ID=ПУТЬ]
         # мастер восстановления: новые корни и установка, документы формируются заново,
         # прежняя база сохраняется рядом; спрашивает подтверждение на клавиатуре
@@ -49,6 +47,17 @@ import argparse
 import json
 import sys
 from pathlib import Path
+
+if __name__ == "__main__":
+    from buildinfo import verify_application_start
+
+    application = Path(__file__).resolve().parent
+    verify_application_start(application)
+    if sys.argv[1:2] == ["db-init"]:
+        from install_database import db_init_cli
+
+        sys.exit(db_init_cli(application, sys.argv[2:]))
+
 
 import core
 import confirm
@@ -425,14 +434,9 @@ def run(a):
         if warning:
             say("\n".join(warning))
     elif c == "db-init":
-        import recordings
-        import sqlite3
-        import storage
-        try:
-            report = recordings.prepare_installation_store(check_only=a.check)
-        except (OSError, ValueError, sqlite3.Error, storage.StorageError) as ex:      # причина, не трассировка
-            report = {"ok": False, "case": "error", "changed": [],
-                      "message": f"База записей не готова: {type(ex).__name__}: {ex}."}
+        from install_database import report_for
+
+        report = report_for(paths.DATA_DIR)
         out(report)
         return 0 if report["ok"] else 1
     elif c == "db-restore":

@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 HERE = Path(__file__).resolve().parent
 TESTS_TIMEOUT = 720            # 12 мин: предел, о котором пишет шаг 11 install.ps1 (решение владельца 24.11.2026)
@@ -294,37 +294,66 @@ def run_storage():
     return out
 
 
-# Программа работает на Python 3.13 с SQLite 3.54.1 из частного runtime (<папка программы>\runtime, ставит install.ps1;
-# значения повторяют таблицу $RuntimeSpec в install.ps1, их сверяет tests/test_install_runtime.py).
-RUNTIME_PYTHON_MINOR = (3, 13)
-RUNTIME_SQLITE = "3.54.1"
+def _runtime_expectations():
+    from buildinfo import installation_root
+
+    spec = json.loads((installation_root(HERE) / "runtime-versions.json").read_text(encoding="utf-8"))
+    versions = {component["name"]: component["version"] for component in spec["components"]}
+    python_minor = tuple(map(int, versions["python"].split(".")[:2]))
+    dll = spec["sqlite_dll"]
+    return python_minor, versions["sqlite"], PureWindowsPath(dll["path"]).parts, dll["sha256"]
+
+
+def _loaded_sqlite_dll():
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+    kernel.GetModuleHandleW.restype = ctypes.c_void_p
+    kernel.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+    kernel.GetModuleFileNameW.restype = ctypes.c_uint32
+    handle = kernel.GetModuleHandleW("sqlite3.dll")
+    if handle:
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = kernel.GetModuleFileNameW(handle, buffer, len(buffer))
+        if 0 < length < len(buffer):
+            return Path(buffer.value)
+    return None
 
 
 def run_runtime():
-    """Наблюдение за переходом на Python 3.13 и SQLite 3.54.1: версии Python и SQLite, исправлена ли в этой SQLite
-    ошибка WAL-reset, из частного runtime программы ли запущен Python. Только читает; предупреждения не меняют ok."""
+    """Версии среды, путь и хэш загруженной SQLite, предупреждения. Проверка только читает."""
     import hashlib
     import sqlite3
+    from buildinfo import installation_root
+
+    python_minor, expected_sqlite, dll_parts, expected_hash = _runtime_expectations()
     version = sqlite3.sqlite_version
+    expected_python = "%d.%d" % python_minor
     out = {"python": platform.python_version(), "sqlite": version, "wal_reset_fixed": wal_reset_fixed(version),
-           "expected": {"python": "%d.%d" % RUNTIME_PYTHON_MINOR, "sqlite": RUNTIME_SQLITE}, "warnings": []}
-    prefix = os.path.normcase(os.path.realpath(sys.base_prefix))
-    out["private_runtime"] = prefix == os.path.normcase(os.path.realpath(HERE / "runtime"))
-    dll = Path(sys.base_prefix) / "DLLs" / "sqlite3.dll"
-    try:
-        out["sqlite_dll_sha256"] = hashlib.sha256(dll.read_bytes()).hexdigest()
-    except OSError:
-        out["sqlite_dll_sha256"] = None
-    if tuple(sys.version_info[:2]) != RUNTIME_PYTHON_MINOR:
-        out["warnings"].append(
-            f"Python {out['python']}: программа рассчитана на Python {out['expected']['python']} из частного runtime.")
-    if version != RUNTIME_SQLITE:
-        out["warnings"].append(
-            f"SQLite {version}: программа рассчитана на {RUNTIME_SQLITE} из частного runtime.")
-    if not out["private_runtime"] and (HERE / ".venv").exists():
-        out["warnings"].append(
-            "окружение .venv построено не на частном Python программы (папка runtime); "
-            "для разового перехода обратитесь к владельцу проекта.")
+           "expected": {"python": expected_python, "sqlite": expected_sqlite}, "warnings": []}
+    prefix = Path(sys.base_prefix).resolve()
+    program = installation_root(HERE)
+    out["private_runtime"] = prefix == (program / "runtime").resolve()
+    out["sqlite_dll_sha256"] = None
+    if dll := _loaded_sqlite_dll():
+        try:
+            if dll.resolve() == prefix.joinpath(*dll_parts).resolve():
+                out["sqlite_dll_sha256"] = hashlib.sha256(dll.read_bytes()).hexdigest()
+                if out["private_runtime"] and out["sqlite_dll_sha256"] != expected_hash:
+                    out["warnings"].append("Хэш загруженной SQLite не совпадает с закреплённым.")
+            elif out["private_runtime"]:
+                out["warnings"].append("Загружена SQLite из неожиданного пути.")
+        except OSError:
+            pass
+    if tuple(sys.version_info[:2]) != python_minor:
+        out["warnings"].append(f"Python {out['python']}: ожидается Python {expected_python} из частного runtime.")
+    if version != expected_sqlite:
+        out["warnings"].append(f"SQLite {version}: ожидается SQLite {expected_sqlite} из частного runtime.")
+    if not out["private_runtime"] and (program / ".venv").exists():
+        out["warnings"].append("Окружение .venv построено не на частном Python программы (папка runtime).")
     return out
 
 

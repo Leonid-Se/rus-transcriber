@@ -39,6 +39,8 @@ REQUIRED_RUNTIME = {
 SANDBOX_MARKER = "rus-transcriber-acceptance.sandbox"
 
 
+@unittest.skipIf(buildinfo.installation_root(PROJECT) != PROJECT,
+                     "проверка исходной поставки, установленная копия сама себя не обновляет")
 class P6InstallUpdateTests(unittest.TestCase):
     """Папки создаются только во временной папке (TEMP): тест не зависит от конкретного компьютера."""
 
@@ -63,9 +65,9 @@ class P6InstallUpdateTests(unittest.TestCase):
     def assert_refused(self, result, *paths):
         self.assertNotEqual(result.returncode, 0, result.stdout.decode("utf-8", "replace"))
         for path in paths:
-            self.assertFalse((path / "server.py").exists(), path)
+            self.assertFalse((path / "app" / "server.py").exists(), path)
 
-    def run_copy_only_installer(self, *, enable_sandbox=True, target=None, data=None):
+    def run_copy_only_installer(self, *, enable_sandbox=True, target=None, data=None, path=None):
         executable = shutil.which("powershell.exe") or shutil.which("powershell")
         if not executable:
             self.skipTest("Windows PowerShell is unavailable")
@@ -74,6 +76,8 @@ class P6InstallUpdateTests(unittest.TestCase):
             env["RUS_TRANSCRIBER_ACCEPTANCE_SANDBOX"] = "1"
         else:
             env.pop("RUS_TRANSCRIBER_ACCEPTANCE_SANDBOX", None)
+        if path is not None:
+            env["PATH"] = path
         return subprocess.run(
             [executable, "-NoLogo", "-NoProfile", "-NonInteractive",
              "-ExecutionPolicy", "Bypass", "-File", str(INSTALLER),
@@ -103,22 +107,30 @@ class P6InstallUpdateTests(unittest.TestCase):
         self.assertEqual(installed.returncode, 0, installed.stdout.decode("utf-8", "replace")
                          + installed.stderr.decode("utf-8", "replace"))
 
-        self.assertTrue(REQUIRED_RUNTIME <= {p.name for p in self.target.iterdir()})
-        # step 4 really copied every top-level program file buildinfo lists, byte for byte
-        self.assertEqual(set(buildinfo.root_files(self.target)), package_files)
+        app = self.target / "app"
+        controls = set(buildinfo.INSTALL_ROOT_FILES)
+        self.assertTrue(REQUIRED_RUNTIME <= {p.name for p in app.iterdir()})
+        self.assertEqual(set(buildinfo.root_files(app)), package_files - controls)
         for name in package_files:
-            self.assertEqual((self.target / name).read_bytes(), (PROJECT / name).read_bytes(), name)
-        self.assertEqual(
-            (self.target / "answer_phrases.tsv").read_bytes(),
-            (PROJECT / "answer_phrases.tsv").read_bytes(),
-        )
+            installed = self.target if name in controls else app
+            self.assertEqual((installed / name).read_bytes(), (PROJECT / name).read_bytes(), name)
+        self.assertEqual((app / "answer_phrases.tsv").read_bytes(),
+                         (PROJECT / "answer_phrases.tsv").read_bytes())
         self.assertFalse((self.target / ".venv").exists())
         self.assertFalse((self.target / "cache").exists())
         self.assertEqual(hashlib.sha256(db_path.read_bytes()).hexdigest(), before)
         self.assertEqual(marker.read_text(encoding="utf-8"), "preserve")
-        installed_workflow = self.target / "workflow.py"
+        installed_workflow = app / "workflow.py"
         expected_workflow = (PROJECT / "workflow.py").read_bytes()
         installed_workflow.write_bytes(b"# stale sandbox copy\n")
+        refused_change = self.run_copy_only_installer()
+        self.assertNotEqual(refused_change.returncode, 0)
+        self.assertEqual(installed_workflow.read_bytes(), b"# stale sandbox copy\n")
+        # Clear only the stage that this synthetic test just created before refusal.
+        stage = self.target / "app.new"
+        if stage.exists():
+            shutil.rmtree(stage)
+        installed_workflow.write_bytes(expected_workflow)
         upgraded = self.run_copy_only_installer()
         self.assertEqual(upgraded.returncode, 0, upgraded.stdout.decode("utf-8", "replace")
                          + upgraded.stderr.decode("utf-8", "replace"))
@@ -129,6 +141,39 @@ class P6InstallUpdateTests(unittest.TestCase):
         self.assertEqual(reopened.db.execute(
             "SELECT schema_version FROM store_meta").fetchone()[0], storage.SCHEMA_VERSION)
         reopened.close()
+
+    def test_rerun_completes_app_new_after_interrupted_preparation(self):
+        """T349-1: подготовка app.new оборвалась посреди копирования; повтор того же установщика докопирует
+        app.new и завершает установку (раньше: «staged payload differs from source», код 1).
+        Обрыв воспроизводится в два шага: настоящий установщик пишет запись prepare-app и останавливается
+        до подготовки (python не найден), затем сама подготовка обрывается на середине копирования."""
+        no_python = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep)
+                                    if d and not (Path(d) / "python.exe").is_file() and not (Path(d) / "python").is_file())
+        stopped = self.run_copy_only_installer(path=no_python)
+        self.assertNotEqual(stopped.returncode, 0)
+        operation = json.loads((self.target / buildinfo.INSTALL_OPERATION).read_text(encoding="utf-8"))
+        self.assertEqual(operation["action"], "prepare-app")
+        copied = []
+
+        def interrupted_copy(src, dst):
+            if len(copied) == 5:
+                dst.write(src.read(7))                        # оборванная запись файла
+                raise OSError("synthetic interruption")
+            copied.append(src.name)
+            shutil.copyfileobj(src, dst)
+
+        with mock.patch.object(buildinfo.shutil, "copyfileobj", side_effect=interrupted_copy):
+            with self.assertRaises(OSError):
+                buildinfo.stage_application(PROJECT, self.target)
+        self.assertTrue((self.target / "app.new").is_dir())
+        self.assertFalse((self.target / "app").exists())
+        resumed = self.run_copy_only_installer()
+        self.assertEqual(resumed.returncode, 0, resumed.stdout.decode("utf-8", "replace")
+                         + resumed.stderr.decode("utf-8", "replace"))
+        self.assertFalse((self.target / "app.new").exists())
+        self.assertFalse((self.target / buildinfo.INSTALL_OPERATION).exists())
+        self.assertEqual(buildinfo.delivery_hashes(self.target / "app", include=buildinfo.application_file_hashes(PROJECT)),
+                         buildinfo.application_file_hashes(PROJECT))
 
     def test_copy_only_refuses_data_outside_marked_sandbox(self):
         data = self.unmarked_dir() / "data"

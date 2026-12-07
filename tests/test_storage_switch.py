@@ -16,12 +16,22 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
+import buildinfo
 import paths
 import recordings
 import settings
 import storage
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def db_init_command(*args):
+    """Команда rt.py db-init. В установленной копии рабочий вход rt.py сверяет папку данных с паспортом и
+    останавливается на папке песочницы (проверка запуска — test_buildinfo); здесь проверяется логика db-init."""
+    if buildinfo.installation_root(ROOT) == ROOT:
+        return [sys.executable, "-B", str(ROOT / "rt.py"), "db-init", *args]
+    return [sys.executable, "-B", "-c", "import sys; from install_database import db_init_cli; "
+            "sys.exit(db_init_cli(sys.argv[1], sys.argv[2:]))", str(ROOT), *args]
 
 
 class Isolated(unittest.TestCase):
@@ -112,44 +122,35 @@ class LegacyFilesHintWithoutDatabaseTests(Isolated):
         self.assertFalse(self.db.exists())
 
 
-class InstallerOnEmptyDataDirTests(unittest.TestCase):
-    """Как зовёт install.ps1: `rt.py db-init` отдельным процессом в пустой папке данных без config.json."""
-
+class DbInitCommandTests(unittest.TestCase):
     def run_db_init(self, data, temp, *args):
         env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=temp, TMP=temp,
                    PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-        return subprocess.run([sys.executable, "-B", str(ROOT / "rt.py"), "db-init", *args], cwd=ROOT, env=env,
+        return subprocess.run(db_init_command(*args), cwd=ROOT, env=env,
                               capture_output=True, text=True, encoding="utf-8", timeout=120)
 
-    def test_installer_on_empty_data_dir_creates_store_and_writes_key(self):
+    def test_both_forms_refuse_missing_database_without_creating_data(self):
         with tempfile.TemporaryDirectory(prefix="storage-switch-rt-") as temp:
             data = Path(temp) / "data"
-            run = self.run_db_init(data, temp)
-            self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
-            report = json.loads(run.stdout)
-            self.assertEqual((report["case"], report["ok"], report["recording_backend"]), ("created", True, "sqlite"))
-            self.assertIn("программа не читает", report["message"])     # S281-1: новая база — про старые файлы
-            self.assertTrue((data / "state.sqlite3").is_file())
-            # ключ записан явно, хотя совпадает с умолчанием: по нему следующий db-init узнает потерю базы
-            self.assertEqual(json.loads((data / "config.json").read_text(encoding="utf-8"))["recording_backend"],
-                             "sqlite")
-            (data / "state.sqlite3").rename(data / "lost.sqlite3")
-            for name in ("state.sqlite3-wal", "state.sqlite3-shm"):
-                (data / name).unlink(missing_ok=True)
-            run = self.run_db_init(data, temp)
-            self.assertEqual(run.returncode, 1, run.stderr[-2000:])
-            self.assertEqual(json.loads(run.stdout)["case"], "error")
-            self.assertFalse((data / "state.sqlite3").exists())
+            for args in ((), ("--check",)):
+                with self.subTest(args=args):
+                    run = self.run_db_init(data, temp, *args)
+                    self.assertEqual(run.returncode, 1, run.stderr[-2000:])
+                    self.assertEqual(json.loads(run.stdout)["case"], "error")
+                    self.assertFalse(data.exists())
 
-    def test_installer_check_on_empty_data_dir_says_created(self):
+    def test_existing_database_is_checked_and_preserved(self):
         with tempfile.TemporaryDirectory(prefix="storage-switch-rt-") as temp:
             data = Path(temp) / "data"
+            from install_database import create_store
+
+            database = create_store(data)
+            before = database.read_bytes()
             run = self.run_db_init(data, temp, "--check")
-            self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr[-2000:])
-            report = json.loads(run.stdout)
-            self.assertEqual(report["case"], "created")
-            self.assertIn("программа не читает", report["message"])
-            self.assertFalse((data / "state.sqlite3").exists())
+            self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+            self.assertEqual(json.loads(run.stdout)["case"], "ready")
+            self.assertFalse((data / "config.json").exists())
+            self.assertEqual(database.read_bytes(), before)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,12 @@ from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
 
+if __name__ == "__main__":
+    from buildinfo import verify_application_start
+
+    verify_application_start(Path(__file__).resolve().parent)
+
+
 import numpy as np
 
 for _s in (sys.stdout, sys.stderr):  # Windows: лог в файл иначе пишется в cp1251 и падает на «→», «×»

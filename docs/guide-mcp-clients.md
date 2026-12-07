@@ -13,7 +13,7 @@
   "mcpServers": {
     "rus-transcriber": {
       "command": "C:\\Users\\<вы>\\AppData\\Local\\rus-transcriber\\.venv\\Scripts\\python.exe",
-      "args": ["C:\\Users\\<вы>\\AppData\\Local\\rus-transcriber\\server.py"],
+      "args": ["C:\\Users\\<вы>\\AppData\\Local\\rus-transcriber\\app\\server.py"],
       "env": {"HF_TOKEN": "hf_…", "RUS_TRANSCRIBER_DATA": "C:\\Users\\<вы>\\AppData\\Roaming\\rus-transcriber-data"}
     }
   }

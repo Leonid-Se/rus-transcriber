@@ -4,7 +4,6 @@
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -12,6 +11,8 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+
+import buildinfo
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = Path(sys.base_prefix)
@@ -29,11 +30,20 @@ def _shell():
 
 
 def _spec_values():
-    """Закреплённая таблица из install.ps1 (имя -> строка)."""
-    text = (ROOT / "install.ps1").read_text(encoding="utf-8-sig")
-    block = text[text.index("$RuntimeSpec = @{"):]
-    block = block[:block.index("\n}")]
-    return dict(re.findall(r'^\s*(\w+)\s*=\s*"([^"]*)"\s*$', block, re.M))
+    manifest = json.loads((buildinfo.installation_root(ROOT) / "runtime-versions.json").read_text(encoding="utf-8"))
+    components = {component["name"]: component for component in manifest["components"]}
+    python = components["python"]
+    sqlite = components["sqlite"]
+    return {
+        "PythonVersion": python["version"],
+        "PythonUrl": python["url"],
+        "PythonSha512": python["hashes"]["sha512"],
+        "SqliteVersion": sqlite["version"],
+        "SqliteUrl": sqlite["url"],
+        "SqliteZipSha256": sqlite["hashes"]["sha256"],
+        "SqliteZipSha3": sqlite["hashes"]["sha3_256"],
+        "SqliteDllSha256": manifest["sqlite_dll"]["sha256"],
+    }
 
 
 def _layout_ok():
@@ -94,7 +104,7 @@ class InstallRuntimeHarnessTests(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
             result = subprocess.run(
                 [_shell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                 str(ROOT / "tests" / "install_runtime_harness.ps1"), "-Script", str(ROOT / "install.ps1"),
+                 str(ROOT / "tests" / "install_runtime_harness.ps1"), "-Script", str(buildinfo.installation_root(ROOT) / "install.ps1"),
                  "-Fixtures", fx],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=900, env=env)
@@ -115,7 +125,7 @@ class PinnedValuesTests(unittest.TestCase):
             # Установленная копия: файл мог остаться от прежних установок (папка была рабочей копией) и не
             # обновляться; сверять его с новыми значениями можно, только если он входит в поставку (build-info.json)
             try:
-                shipped = set(json.loads((ROOT / "build-info.json").read_text(encoding="utf-8"))["files"])
+                shipped = set(json.loads((buildinfo.installation_root(ROOT) / "build-info.json").read_text(encoding="utf-8"))["files"])
             except (OSError, ValueError, KeyError, TypeError):
                 shipped = set()
             if name not in shipped or not path.exists():
@@ -132,12 +142,14 @@ class PinnedValuesTests(unittest.TestCase):
         for key in ("PythonVersion", "PythonSha512", "SqliteVersion", "SqliteZipSha256", "SqliteZipSha3", "SqliteDllSha256"):
             self.assertIn(self.spec[key], notices, key)
 
-    def test_ci_uses_the_same_sqlite(self):
+    def test_ci_reads_the_shared_runtime_spec_and_checks_cached_venv(self):
         workflow = self.read_repo_file(".github/workflows/tests.yml")
-        for key in ("SqliteVersion", "SqliteUrl", "SqliteZipSha256", "SqliteZipSha3", "SqliteDllSha256"):
-            self.assertIn(self.spec[key], workflow, key)
-        minor = ".".join(self.spec["PythonVersion"].split(".")[:2])
-        self.assertIn('python-version: "%s"' % minor, workflow)
+        windows = workflow[workflow.index("name: Restore test dependencies"):workflow.index("name: Prepare isolated Windows test directories")]
+        self.assertIn("Import-Module ./install-runtime.psm1", windows)
+        self.assertIn("Read-RuntimeSpec ./runtime-versions.json", windows)
+        self.assertIn("hashFiles('.github/workflows/tests.yml', 'runtime-versions.json', 'install-runtime.psm1')", windows)
+        self.assertIn("Get-VenvState $venv $runtime", windows)
+        self.assertIn("Test-RuntimeOk $runtime $spec $venvPython", windows)
 
     def test_development_docs_describe_the_runtime_report(self):
         doc = self.read_repo_file("docs/development-and-installation.md")
@@ -149,7 +161,7 @@ class InstallerOrderTests(unittest.TestCase):
     """Связывает проверяемые отдельно помощники с точками вызова в установщике."""
 
     def setUp(self):
-        self.text = (ROOT / "install.ps1").read_text(encoding="utf-8-sig")
+        self.text = (buildinfo.installation_root(ROOT) / "install.ps1").read_text(encoding="utf-8-sig")
 
     def at(self, needle, start=0):
         i = self.text.find(needle, start)
@@ -166,18 +178,11 @@ class InstallerOrderTests(unittest.TestCase):
         fail = self.text[self.at('function Fail'):self.at('function Check')]
         self.assertIn('exit 1', fail)
 
-    def test_stray_claude_config_is_removed_only_after_the_runtime_is_ready(self):
-        """T303-110/112: файл настроек в корне Claude-Data трогается после отказов и после подготовки runtime."""
-        call = "Remove-StrayClaudeConfig (Join-Path $env:LOCALAPPDATA"
-        self.assertEqual(self.text.count(call), 1)
-        self.assertEqual(self.text.count("Claude-Data\claude_desktop_config.json"), 1)     # только этот вызов
-        at = self.text.index(call)
-        self.assertGreater(at, self.text.index("$venvState = Get-InstallEnvironment $Target $RuntimeSpec"))
-        prepared = self.at('catch { Fail "Не удалось подготовить частный Python', self.at('Step "3/11"'))
-        self.assertGreater(at, prepared)
-        self.assertLess(at, self.at('Step "4/11"'))
-        self.assertIn("if (-not $AcceptanceCopyOnly) { " + call, self.text)
-        self.assertNotIn("Remove-Item $stray", self.text)
+    def test_install_does_not_remove_stray_config_or_full_backups(self):
+        self.assertNotIn("Remove-StrayClaudeConfig", self.text)
+        self.assertNotIn("Claude-Data\\claude_desktop_config.json", self.text)
+        publish = self.at('Step "8/11"')
+        self.assertLess(publish, self.at('Select-ClaudeConfig', self.at('Step "9/11"')))
 
     def test_runtime_is_ready_before_copying_and_venv_is_ready_before_pip(self):
         build = self.at('Initialize-PrivateRuntime $runtimeDir $runtimeDownloads $RuntimeSpec', self.at('Step "3/11"'))
@@ -187,7 +192,8 @@ class InstallerOrderTests(unittest.TestCase):
         self.assertNotIn('pip freeze', self.text)
 
     def test_the_sqlite_unpack_folder_is_unique_and_only_ours_is_removed(self):
-        block = self.text[self.at("function Build-PrivateRuntime"):self.at("function Get-VenvState")]
+        module = (buildinfo.installation_root(ROOT) / "install-runtime.psm1").read_text(encoding="utf-8-sig")
+        block = module[module.index("function Build-PrivateRuntime"):module.index("function Get-VenvState")]
         self.assertIn("NewGuid", block[block.index("$sqlTmp ="):block.index("$sqlTmp =") + 200])
         # перед распаковкой папка не удаляется (её имя уникально), убирается только своя — после распаковки и при ошибке
         self.assertLess(block.index("Expand-ZipEntries $sqlZip $sqlTmp"), block.index("Remove-DirNoFollow $sqlTmp"))

@@ -15,18 +15,30 @@ New-Item -ItemType Directory $base | Out-Null
 $tokens = $null; $errs = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errs)
 Check "installer parses" (-not $errs)
-$wanted = @("WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
-            "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
-            "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv", "Test-OnlyOurServer",
-            "Remove-StrayClaudeConfig")
-$defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) |
+$wanted = @("Read-RuntimeSpec", "WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
+            "Get-RuntimeIdentity", "Read-VerifiedRuntimeIdentity", "Save-RuntimeInstallReport", "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
+            "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv",
+            "Get-ReservedRuntimePath", "Save-PreviousRuntimePair", "Restore-PreviousRuntimePair", "Remove-InterruptedEnvironment")
+$moduleFile = Join-Path (Split-Path $Script -Parent) "install-runtime.psm1"
+$moduleAst = [Management.Automation.Language.Parser]::ParseFile($moduleFile, [ref]$tokens, [ref]$errs)
+Check "runtime module parses" (-not $errs)
+$defs = @(@($ast, $moduleAst) | ForEach-Object { $_.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $true) } |
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
-$specStmt = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$RuntimeSpec' }, $true))
-Check "runtime spec found" ($specStmt.Count -eq 1)
-$RealSpec = $null
-if ($specStmt.Count -eq 1) { $RealSpec = Invoke-Expression ($specStmt[0].Right.Extent.Text) }
+$manifest = Join-Path (Split-Path $Script -Parent) "runtime-versions.json"
+$RealSpec = Read-RuntimeSpec $manifest
+Check "runtime spec found" ($null -ne $RealSpec)
+$badManifest = Join-Path $base "bad-spec.json"
+$originalManifest = Get-Content -LiteralPath $manifest -Raw -Encoding UTF8
+foreach ($bad in @(
+    $originalManifest.Replace('"schema": 1', '"schema": 99'),
+    $originalManifest.Replace('"name": "python"', '"name": "unknown"'),
+    $originalManifest.Replace('"sha512":', '"missing":'),
+    $originalManifest.Replace('DLLs\\sqlite3.dll', '..\\sqlite3.dll'))) {
+    WriteUtf8NoBom $badManifest $bad
+    Check "runtime spec rejects invalid identity or path" (Throws { Read-RuntimeSpec $badManifest })
+}
 
 # ---------- закреплённые значения: формат, источники, согласованность ----------
 if ($RealSpec) {
@@ -65,10 +77,15 @@ Check "download: locked file stays intact, temporary download removed" ((Test-Fi
 
 # ---------- безопасная распаковка ----------
 Add-Type -AssemblyName System.IO.Compression
-function New-TestZip([string]$Path, [string[]]$Names) {
+function New-TestZip([string]$Path, [string[]]$Names, [hashtable]$Attributes = @{}) {
     $fs = [IO.File]::Create($Path); $za = New-Object IO.Compression.ZipArchive($fs, [IO.Compression.ZipArchiveMode]::Create)
     foreach ($n in $Names) {
-        $e = $za.CreateEntry($n); $w = New-Object IO.StreamWriter($e.Open()); $w.Write("x " + $n); $w.Dispose()
+        $e = $za.CreateEntry($n)
+        if ($Attributes.ContainsKey($n)) { $e.ExternalAttributes = $Attributes[$n] }
+        if ($n.EndsWith('/')) { continue }
+        $w = New-Object IO.StreamWriter($e.Open())
+        $w.Write("x " + $n)
+        $w.Dispose()
     }
     $za.Dispose(); $fs.Dispose()
 }
@@ -82,24 +99,87 @@ foreach ($bad in @("tools/../../evil.txt", "tools/..\..\evil2.txt", "tools//abs.
     $zb = Join-Path $base "bad.zip"; Remove-Item $zb -Force -ErrorAction SilentlyContinue
     New-TestZip $zb @("tools/fine.txt", $bad)
     $xb = Join-Path $base ("xb" + [guid]::NewGuid().ToString("N").Substring(0, 6))
-    Check "unzip: refuses unsafe name $bad" (Throws { Expand-ZipEntries $zb $xb "tools/" })
+    Check "unzip: refuses unsafe name $bad before extracting anything" (
+        (Throws { Expand-ZipEntries $zb $xb "tools/" }) -and -not (Test-Path -LiteralPath $xb))
 }
 Check "unzip: nothing written outside the destination" (-not (Test-Path (Join-Path $base "evil.txt")) -and -not (Test-Path (Join-Path $base "evil2.txt")) -and -not (Test-Path "C:\evil3.txt"))
+
+$unsafeArchives = @(
+    @{ name = "unix symlink outside prefix"; entries = @("tools/fine.txt", "other/link"); attrs = @{ "other/link" = (0xA000 -shl 16) } },
+    @{ name = "Windows reparse point"; entries = @("tools/fine.txt", "tools/link"); attrs = @{ "tools/link" = 0x400 } },
+    @{ name = "duplicate target"; entries = @("tools/File.txt", "tools/file.txt"); attrs = @{} },
+    @{ name = "file where a directory is needed"; entries = @("tools/pkg", "tools/pkg/file.txt"); attrs = @{} }
+)
+foreach ($case in $unsafeArchives) {
+    $id = [guid]::NewGuid().ToString("N")
+    $zip = Join-Path $base "$id.zip"
+    $target = Join-Path $base $id
+    New-TestZip $zip $case.entries $case.attrs
+    Check "unzip: refuses $($case.name) before extracting anything" (
+        (Throws { Expand-ZipEntries $zip $target "tools/" }) -and -not (Test-Path -LiteralPath $target))
+}
+$existing = Join-Path $base "existing"
+New-Item -ItemType Directory -Path $existing | Out-Null
+$existingFile = Join-Path $existing "python.exe"
+[IO.File]::WriteAllText($existingFile, "existing")
+Check "unzip: refuses to overwrite an existing file" (
+    (Throws { Expand-ZipEntries $z1 $existing "tools/" }) -and
+    [IO.File]::ReadAllText($existingFile) -eq "existing" -and
+    -not (Test-Path -LiteralPath (Join-Path $existing "DLLs")))
 
 # ---------- что видит Python ----------
 $fix = Get-Content (Join-Path $Fixtures "spec.json") -Raw -Encoding UTF8 | ConvertFrom-Json
 $pyReal = [string]$fix.python_exe
-$facts = Get-RuntimeFacts $pyReal
+$facts = Get-RuntimeFacts $pyReal $RealSpec.SqliteDllPath
 Check "facts: real python answers (version, 64 bit, sqlite, own dll)" ($facts -and $facts.python -match '^\d+\.\d+\.\d+$' -and [int]$facts.bits -eq 64 -and $facts.sqlite -and [bool]$facts.dll_ok)
-Check "facts: missing python gives null" ($null -eq (Get-RuntimeFacts (Join-Path $base "none\python.exe")))
+Check "facts: missing python gives null" ($null -eq (Get-RuntimeFacts (Join-Path $base "none\python.exe") $RealSpec.SqliteDllPath))
 $fake = Join-Path $base "fake\python.exe"; New-Item -ItemType Directory (Split-Path $fake) | Out-Null; Set-Content $fake "not an exe"
-Check "facts: file that is not python gives null" ($null -eq (Get-RuntimeFacts $fake))
+Check "facts: file that is not python gives null" ($null -eq (Get-RuntimeFacts $fake $RealSpec.SqliteDllPath))
+
+# ---------- паспорт: идентичность проверяется до попытки запуска Python ----------
+$identityDir = Join-Path $base "identity"
+New-Item -ItemType Directory -Path $identityDir | Out-Null
+$identityPath = Join-Path $identityDir "runtime-info.json"
+Check "identity: missing passport is refused" (-not (Read-VerifiedRuntimeIdentity $identityDir $RealSpec))
+$identity = Get-RuntimeIdentity $RealSpec
+WriteUtf8NoBom $identityPath ($identity | ConvertTo-Json)
+Check "identity: exact identity is accepted" ([bool](Read-VerifiedRuntimeIdentity $identityDir $RealSpec))
+Save-RuntimeInstallReport $identityDir $RealSpec ([pscustomobject]@{ selfcheck_ok = $true })
+$reported = Read-VerifiedRuntimeIdentity $identityDir $RealSpec
+Check "identity: report preserves the passport and leaves no temporary file" (
+    $reported.last_install.selfcheck_ok -eq $true -and @(Get-ChildItem -LiteralPath $identityDir -Force).Count -eq 1)
+$locked = [IO.File]::Open($identityPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try {
+    $oldReport = [IO.File]::ReadAllText($identityPath)
+    Check "identity: failure to replace preserves the existing passport" (
+        (Throws { Save-RuntimeInstallReport $identityDir $RealSpec ([pscustomobject]@{ selfcheck_ok = $false }) }) -and
+        [IO.File]::ReadAllText($identityPath) -ceq $oldReport -and
+        @(Get-ChildItem -LiteralPath $identityDir -Force).Count -eq 1)
+} finally { $locked.Dispose() }
+foreach ($key in @("provider", "sqlite_zip_sha3_256", "python_package_sha512", "sqlite_dll_path", "schema")) {
+    $changed = $identity[$key]
+    $identity[$key] = "unknown"
+    WriteUtf8NoBom $identityPath ($identity | ConvertTo-Json)
+    Check "identity: changed $key is refused" (-not (Read-VerifiedRuntimeIdentity $identityDir $RealSpec))
+    $identity[$key] = $changed
+}
+$identity["provider"] = @("nuget")
+WriteUtf8NoBom $identityPath ($identity | ConvertTo-Json)
+Check "identity: array instead of string is refused" (-not (Read-VerifiedRuntimeIdentity $identityDir $RealSpec))
+$identity["provider"] = $RealSpec.Provider
+$identity.Remove("sqlite_zip_sha3_256")
+WriteUtf8NoBom $identityPath ($identity | ConvertTo-Json)
+Check "identity: missing hash is refused" (-not (Read-VerifiedRuntimeIdentity $identityDir $RealSpec))
+WriteUtf8NoBom $identityPath "{"
+Check "identity: damaged JSON is refused" (-not (Read-VerifiedRuntimeIdentity $identityDir $RealSpec))
 
 # ---------- сборка runtime из файлов fixtures (file://) ----------
 $spec = @{
+    Provider = "nuget"
     PythonVersion = [string]$fix.python_version; PythonUrl = [string]$fix.python_url; PythonSha512 = [string]$fix.python_sha512
     SqliteVersion = [string]$fix.sqlite_version; SqliteUrl = [string]$fix.sqlite_url; SqliteZipSha256 = [string]$fix.sqlite_zip_sha256
     SqliteZipSha3 = [string]$fix.sqlite_zip_sha3; SqliteDllSha256 = [string]$fix.sqlite_dll_sha256
+    SqliteDllPath = $RealSpec.SqliteDllPath
 }
 function Copy-Spec($s, $over) { $c = @{}; foreach ($k in $s.Keys) { $c[$k] = $s[$k] }; foreach ($k in $over.Keys) { $c[$k] = $over[$k] }; return $c }
 $rt = Join-Path $base "rt1"; $dl = Join-Path $base "dl1"
@@ -135,6 +215,7 @@ Check "build: an existing runtime.new is refused and not touched" ((Throws { Bui
 function New-FakeVenv([string]$Dir, [string]$PyHome, [string]$Ver, [bool]$WithPython = $true) {
     New-Item -ItemType Directory (Join-Path $Dir "Scripts") -Force | Out-Null
     if ($WithPython) { Set-Content (Join-Path $Dir "Scripts\python.exe") "x" }
+    New-Item -ItemType Directory (Join-Path $Dir "Lib\site-packages\pip") -Force | Out-Null
     Set-Content (Join-Path $Dir "pyvenv.cfg") ("home = $PyHome`r`ninclude-system-site-packages = false`r`nversion = $Ver`r`n") -Encoding UTF8
 }
 $runtime = Join-Path $base "prog\runtime"
@@ -150,6 +231,8 @@ $v4 = Join-Path $base "v4"; New-FakeVenv $v4 $runtime "3.13.17" $false
 Check "venv: no python.exe in it is foreign" ((Get-VenvState $v4 $runtime "3.13.17") -eq "foreign")
 $v5 = Join-Path $base "v5"; New-Item -ItemType Directory $v5 | Out-Null
 Check "venv: folder without pyvenv.cfg is foreign" ((Get-VenvState $v5 $runtime "3.13.17") -eq "foreign")
+$v6 = Join-Path $base "v6"; New-FakeVenv $v6 $runtime "3.13.17"; Remove-Item -LiteralPath (Join-Path $v6 "Lib") -Recurse
+Check "venv: interrupted before ensurepip (no pip) is foreign" ((Get-VenvState $v6 $runtime "3.13.17") -eq "foreign")
 
 # ---------- чистая установка и обновление (помощники, без запуска install.ps1) ----------
 $program = Join-Path $base "program"
@@ -186,7 +269,7 @@ Check "clean: no .venv yet" ($state -eq "missing")
 try {
     $created = Initialize-PrivateRuntime $runtime $download $spec
     Initialize-PrivateVenv $venv $runtimePy $state
-    $facts = Get-RuntimeFacts "$venv\Scripts\python.exe"
+    $facts = Get-RuntimeFacts "$venv\Scripts\python.exe" $spec.SqliteDllPath
     Check "clean: installed Python and SQLite match, and .venv uses the private runtime" ($created -and
         -not (Test-Path "$runtime.new") -and (Get-InstallEnvironment $program $spec) -eq "ok" -and
         $facts.python -eq $spec.PythonVersion -and $facts.sqlite -eq $spec.SqliteVersion -and $facts.dll_ok)
@@ -229,64 +312,51 @@ Check "cache: the runtime build refuses and leaves the foreign file and no half-
 $existingDest = Join-Path $dl3 "taken.bin"; [IO.File]::WriteAllBytes($existingDest, [byte[]](1, 2))
 Check "cache: the downloader itself never overwrites an existing file" ((Throws { Get-WebFile $uri $existingDest }) -and (Get-Item $existingDest).Length -eq 2 -and -not (Get-ChildItem $dl3 -Filter "taken.bin.part-*"))
 
-# T303-110: прежний «лишний» файл настроек убирается только с записью этой программы; чужие серверы и ключи, нечитаемые файлы
-# и копии с чужими записями остаются. Вызывается настоящая функция из install.ps1.
-function New-StrayCase([string]$Folder, [string]$Main, [hashtable]$Copies) {
-    New-Item -ItemType Directory $Folder -Force | Out-Null
-    $f = Join-Path $Folder "claude_desktop_config.json"
-    [IO.File]::WriteAllText($f, $Main)
-    foreach ($k in $Copies.Keys) { [IO.File]::WriteAllText("$f.bak-$k", $Copies[$k]) }
-    return $f
-}
-$ours = '{"mcpServers":{"rus-transcriber":{"command":"x"}}}'
-$other = '{"mcpServers":{"rus-transcriber":{"command":"x"},"notes":{"command":"y"}}}'
-$f1 = New-StrayCase (Join-Path $base "stray1") $ours @{ a = $ours; b = $other; c = "не JSON"; d = '{"mcpServers":{}}'; e = '{"mcpServers":null}'; f = '{"mcpServers":{"rus-transcriber":{}, "x":{}}}' }
-Remove-StrayClaudeConfig $f1 "rus-transcriber"
-Check "stray: a file with only this program's entry is removed" (-not (Test-Path $f1))
-Check "stray: its copies with only this program's entry are removed" (-not (Test-Path "$f1.bak-a"))
-Check "stray: copies with other servers, empty or null mcpServers, or unreadable ones stay" ((Test-Path "$f1.bak-b") -and (Test-Path "$f1.bak-c") -and (Test-Path "$f1.bak-d") -and (Test-Path "$f1.bak-e") -and (Test-Path "$f1.bak-f"))
-$f5 = New-StrayCase (Join-Path $base "stray5") '{"mcpServers":{}}' @{ a = $ours }
-Remove-StrayClaudeConfig $f5 "rus-transcriber"
-$f6 = New-StrayCase (Join-Path $base "stray6") '{"mcpServers":null}' @{ a = $ours }
-Remove-StrayClaudeConfig $f6 "rus-transcriber"
-Check "stray: a file with empty or null mcpServers stays with its copies (no entry of this program)" ((Test-Path $f5) -and (Test-Path "$f5.bak-a") -and (Test-Path $f6) -and (Test-Path "$f6.bak-a"))
-$f7 = New-StrayCase (Join-Path $base "stray7") '{"mcpServers":{"Rus-Transcriber":{"command":"x"}}}' @{}
-Remove-StrayClaudeConfig $f7 "rus-transcriber"
-Check "stray: an entry of another name (even another letter case) is not this program's" (Test-Path $f7)
-$f2 = New-StrayCase (Join-Path $base "stray2") $other @{ a = $ours }
-Remove-StrayClaudeConfig $f2 "rus-transcriber"
-Check "stray: a file with another server stays with its copies" ((Test-Path $f2) -and (Test-Path "$f2.bak-a") -and ([IO.File]::ReadAllText($f2) -eq $other))
-$f3 = New-StrayCase (Join-Path $base "stray3") '{"mcpServers":{"rus-transcriber":{"command":"x"}},"theme":"dark"}' @{ a = $ours }
-Remove-StrayClaudeConfig $f3 "rus-transcriber"
-Check "stray: a file with another top-level key stays with its copies" ((Test-Path $f3) -and (Test-Path "$f3.bak-a"))
-$f4 = New-StrayCase (Join-Path $base "stray4") "{ сломанный" @{ a = $ours }
-Remove-StrayClaudeConfig $f4 "rus-transcriber"
-Check "stray: an unreadable file stays with its copies" ((Test-Path $f4) -and (Test-Path "$f4.bak-a"))
-Remove-StrayClaudeConfig (Join-Path $base "stray-none\claude_desktop_config.json") "rus-transcriber"
-Check "stray: no file, nothing happens" $true
+# Два разных состава среды проверяются без запуска подставных исполняемых файлов.
+$pair = Join-Path $base "pair"
+$pairRuntime = Join-Path $pair "runtime"
+$pairVenv = Join-Path $pair ".venv"
+New-Item -ItemType Directory -Path $pair, $pairRuntime, $pairVenv | Out-Null
+[IO.File]::WriteAllText((Join-Path $pairRuntime "version.txt"), "A")
+[IO.File]::WriteAllText((Join-Path $pairVenv "version.txt"), "A")
+[IO.File]::WriteAllText((Join-Path $pair "environment-files.json"), "A")
+$reserveName = "environment.previous-" + [Guid]::NewGuid().ToString("N")
+Save-PreviousRuntimePair $pair $reserveName
+Check "pair: old runtime and venv moved out together before the new build" (
+    -not (Test-Path -LiteralPath $pairRuntime) -and -not (Test-Path -LiteralPath $pairVenv) -and
+    -not (Test-Path -LiteralPath (Join-Path $pair "environment-files.json")))
+New-Item -ItemType Directory -Path $pairRuntime, $pairVenv | Out-Null
+[IO.File]::WriteAllText((Join-Path $pairRuntime "version.txt"), "B")
+[IO.File]::WriteAllText((Join-Path $pairVenv "version.txt"), "B")
+[IO.File]::WriteAllText((Join-Path $pair "environment-files.json"), "B")
+Restore-PreviousRuntimePair $pair $reserveName
+Check "pair: rollback restores both old components and inventory to exact original paths" (
+    [IO.File]::ReadAllText((Join-Path $pairRuntime "version.txt")) -eq "A" -and
+    [IO.File]::ReadAllText((Join-Path $pairVenv "version.txt")) -eq "A" -and
+    [IO.File]::ReadAllText((Join-Path $pair "environment-files.json")) -eq "A")
+$interrupted = @(Get-ChildItem -LiteralPath $pair -Directory -Filter "environment.interrupted-*")
+Check "pair: interrupted new files are preserved" (
+    $interrupted.Count -eq 1 -and [IO.File]::ReadAllText((Join-Path $interrupted[0].FullName "runtime\version.txt")) -eq "B")
 
-# T303-112: настоящий фрагмент шага 3 из install.ps1 (подготовка runtime, затем уборка файла настроек): отказ из-за чужого
-# файла загрузок с другим хэшем не удаляет файл настроек и копии, успешная подготовка удаляет только запись этой программы.
-$installText = [IO.File]::ReadAllText($Script, [Text.Encoding]::UTF8)
-$bs = $installText.IndexOf('    Write-Host "  runtime: $runtimeDir'); $be = $installText.IndexOf('Step "4/11"')
-Check "step 3 block found" ($bs -gt 0 -and $be -gt $bs)
-$step3 = "if (`$true) {`n" + $installText.Substring($bs, $be - $bs)
-function Invoke-Step3([hashtable]$Spec, [string]$Local, [string]$Program, [string]$Downloads) {
-    $savedLocal = $env:LOCALAPPDATA; $env:LOCALAPPDATA = $Local
-    function Fail($m) { throw "FAIL: $m" }
-    $AcceptanceCopyOnly = $false; $Name = "rus-transcriber"; $RuntimeSpec = $Spec; $runtimeBuilt = $false
-    $runtimeDir = Join-Path $Program "runtime"; $runtimeDownloads = $Downloads
-    try { Invoke-Expression $step3; return "ok" } catch { return $_.Exception.Message } finally { $env:LOCALAPPDATA = $savedLocal }
+# T349-7: остатки прерванного запуска той же операции убираются и строятся заново
+$left = Join-Path $base "interrupted"
+foreach ($case in @("clean-partial", "clean-nopip", "clean-ok", "update-partial")) {
+    if (Test-Path -LiteralPath $left) { [IO.Directory]::Delete($left, $true) }
+    $leftRuntime = Join-Path $left "runtime"
+    $leftVenv = Join-Path $left ".venv"
+    New-Item -ItemType Directory -Path (Join-Path $left "runtime.new\Lib"), (Join-Path $leftVenv "Scripts"), $leftRuntime | Out-Null
+    [IO.File]::WriteAllText((Join-Path $left "runtime.new\Lib\part.py"), "partial")
+    [IO.File]::WriteAllText((Join-Path $leftVenv "Scripts\python.exe"), "launcher")
+    if ($case -cin @("clean-ok", "clean-nopip")) {
+        [IO.File]::WriteAllText((Join-Path $leftVenv "pyvenv.cfg"), "home = $leftRuntime`nversion = $($RealSpec.PythonVersion)`n")
+    }
+    if ($case -eq "clean-ok") { New-Item -ItemType Directory (Join-Path $leftVenv "Lib\site-packages\pip") | Out-Null }
+    Remove-InterruptedEnvironment $left ($case -ne "update-partial") $RealSpec
+    Check "interrupted ${case}: runtime.new of the open operation is removed" (-not (Test-Path -LiteralPath (Join-Path $left "runtime.new")))
+    Check "interrupted ${case}: .venv is removed only when half-built on a clean installation" (
+        (Test-Path -LiteralPath (Join-Path $leftVenv "Scripts\python.exe")) -eq ($case -cnotin @("clean-partial", "clean-nopip")))
+    Check "interrupted ${case}: runtime stays" (Test-Path -LiteralPath $leftRuntime)
 }
-$local1 = Join-Path $base "local1"; $cfg1 = New-StrayCase (Join-Path $local1 "Claude-Data") $ours @{ a = $ours; b = $other }
-$dl4 = Join-Path $base "dl4"; New-Item -ItemType Directory $dl4 | Out-Null
-$foreignPkg = Join-Path $dl4 "python.$($spec.PythonVersion).nupkg"; [IO.File]::WriteAllBytes($foreignPkg, [byte[]](4, 4, 4))
-$out1 = Invoke-Step3 $spec $local1 (Join-Path $base "prog1") $dl4
-Check "step 3: a foreign archive with another hash stops the installer" ($out1 -match "^FAIL:" -and $out1 -match "не заменяет")
-Check "step 3: after that refusal the settings file and all its copies are still there" ((Test-Path $cfg1) -and (Test-Path "$cfg1.bak-a") -and (Test-Path "$cfg1.bak-b") -and ((Get-Item $foreignPkg).Length -eq 3))
-$out2 = Invoke-Step3 $spec $local1 (Join-Path $base "prog2") (Join-Path $base "dl5")
-Check "step 3: with a good archive the runtime is built" ($out2 -eq "ok" -and (Test-Path (Join-Path $base "prog2\runtime\python.exe")))
-Check "step 3: then the file with only this program's entry and its same copy go, a copy with another server stays" (-not (Test-Path $cfg1) -and -not (Test-Path "$cfg1.bak-a") -and (Test-Path "$cfg1.bak-b"))
 
 $results | Format-Table -AutoSize | Out-String -Width 200
 if ($global:Diag) { $global:Diag }

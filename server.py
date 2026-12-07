@@ -13,6 +13,12 @@ import time
 import uuid
 from pathlib import Path
 
+if __name__ == "__main__":
+    from buildinfo import verify_application_start
+
+    verify_application_start(Path(__file__).resolve().parent)
+
+
 try:  # MCP SDK 2.x
     from mcp.server.mcpserver import MCPServer as FastMCP
 except ImportError:  # MCP SDK 1.x
@@ -90,7 +96,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.06.2"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.07.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():

@@ -147,6 +147,8 @@ class GitAndCommandLineTests(Synthetic):
         self.assertEqual(set(out.read_text(encoding="utf-8").split()), set(st.test_modules(self.root / "tests")))
 
 
+# .github не входит в поставку: в установленной копии (selfcheck.py) сверять с tests.yml нечего
+@unittest.skipUnless((REAL_ROOT / ".git").exists(), "нет Git-копии: .github не поставляется (установленная копия)")
 class RealSuiteTests(unittest.TestCase):
     def test_core_and_document_modules_exist_in_the_suite(self):
         real = set(st.test_modules(REAL_ROOT / "tests"))

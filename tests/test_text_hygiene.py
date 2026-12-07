@@ -36,11 +36,11 @@ def encoding_problems(root, files):
         except UnicodeDecodeError:
             problems.append(f"{rel}: текст не в UTF-8")
             continue
-        ps1 = rel.lower().endswith(".ps1")
-        if ps1 and not data.startswith(BOM):
+        powershell = rel.lower().endswith((".ps1", ".psm1"))
+        if powershell and not data.startswith(BOM):
             problems.append(f"{rel}: у файла PowerShell нет BOM (Windows PowerShell 5.1 прочтёт кириллицу как ANSI)")
-        if not ps1 and data.startswith(BOM):
-            problems.append(f"{rel}: лишний BOM (BOM нужен только файлам .ps1)")
+        if not powershell and data.startswith(BOM):
+            problems.append(f"{rel}: лишний BOM (BOM нужен только скриптам и модулям PowerShell)")
         if b"\r" in data:
             problems.append(f"{rel}: есть символ CR — нужны переносы строк LF")
     return problems
@@ -130,15 +130,17 @@ class CheckerFindsProblems(unittest.TestCase):
             root = Path(d)
             (root / "ok.md").write_bytes("текст\n".encode("utf-8"))
             (root / "ok.ps1").write_bytes(BOM + "Write-Host 'привет'\n".encode("utf-8"))
+            (root / "ok.psm1").write_bytes((root / "ok.ps1").read_bytes())
+            (root / "nobom.psm1").write_bytes(b"function Test-Encoding {}\n")
             (root / "crlf.md").write_bytes(b"line\r\n")
             (root / "bom.py").write_bytes(BOM + b"x = 1\n")
             (root / "nobom.ps1").write_bytes(b"Write-Host 1\n")
             (root / "cp1251.txt").write_bytes("текст".encode("cp1251"))
             (root / "image.bin").write_bytes(b"\x89PNG\0\r\n")
-            files = ["ok.md", "ok.ps1", "crlf.md", "bom.py", "nobom.ps1", "cp1251.txt", "image.bin"]
+            files = ["ok.md", "ok.ps1", "ok.psm1", "nobom.psm1", "crlf.md", "bom.py", "nobom.ps1", "cp1251.txt", "image.bin"]
             problems = encoding_problems(root, files)
         found = sorted(p.split(":", 1)[0] for p in problems)
-        self.assertEqual(found, ["bom.py", "cp1251.txt", "crlf.md", "nobom.ps1"])
+        self.assertEqual(found, ["bom.py", "cp1251.txt", "crlf.md", "nobom.ps1", "nobom.psm1"])
 
     def test_link_problems(self):
         with tempfile.TemporaryDirectory() as d:

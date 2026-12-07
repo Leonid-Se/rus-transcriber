@@ -600,10 +600,11 @@ def conspect_for_document(document_path, name):
         store.close()
 
 
-def materialize_conspects(store, recording_id, *, conspect_id=None):
+def materialize_conspects(store, recording_id, *, conspect_id=None, retry_revision=None):
     """Записать очередь свёрток записи. Повреждённая копия останавливает только свою свёртку.
 
     conspect_id — чья это операция: отказ бросается лишь за неё, без него — за любую свёртку записи.
+    retry_revision — явный повтор для одной свёртки, включая проверку уже выгруженных файлов.
     """
     import conspect
     binding = document_binding(store, recording_id)
@@ -618,7 +619,18 @@ def materialize_conspects(store, recording_id, *, conspect_id=None):
             except Exception as ex:   # журнал есть, а восстановить по нему нельзя: правка файлов, битый или чужой журнал
                 text = str(ex) if isinstance(ex, ValueError) and _JOURNAL_PHRASE in str(ex) else _JOURNAL_STOPPED
                 raise JournalStop(text) from ex
-            completed, damaged = _materialize_conspects_locked(store, recording_id)
+            if retry_revision is not None:
+                saved = store.get_conspect(conspect_id)
+                if (saved["recording_id"], saved["root_id"], saved["revision"]) != (
+                    recording_id, binding["root_id"], retry_revision
+                ):
+                    raise storage.Conflict("Папка или ревизия свёртки изменилась. Повторите выгрузку.")
+            completed, damaged = _materialize_conspects_locked(
+                store, recording_id, conspect_id if retry_revision is not None else None)
+            if (retry_revision is not None and conspect_id not in damaged
+                    and conspect_unsynced(store, conspect_id, retry_revision, completed) is None):
+                documents.publish_conspect_copy(root, [
+                    (saved["json_relative"], saved["json"]), (saved["md_relative"], saved["md"])])
     for ident, exc in damaged.items():
         if conspect_id in (None, ident):
             raise exc
@@ -730,15 +742,15 @@ def refresh_conspects(store, recording_id, document_path):
     return report
 
 
-def _materialize_conspects_locked(store, recording_id):
+def _materialize_conspects_locked(store, recording_id, only_conspect_id=None):
     import conspect
     completed, damaged = [], {}
     rows = store.db.execute(
         "SELECT o.conspect_id, o.revision, o.root_id, o.expected_previous_hashes, "
         "r.path AS root_path, c.json_relative, c.md_relative "
         "FROM conspect_outbox o JOIN conspects c USING(conspect_id) "
-        "JOIN allowed_roots r USING(root_id) WHERE c.recording_id=? AND o.state='pending' "
-        "ORDER BY c.name, o.revision", (recording_id,)).fetchall()
+        "JOIN allowed_roots r USING(root_id) WHERE c.recording_id=? AND o.state='pending' AND (? IS NULL OR c.conspect_id=?) "
+        "ORDER BY c.name, o.revision", (recording_id, only_conspect_id, only_conspect_id)).fetchall()
     for row in rows:
         if row["conspect_id"] in damaged:
             continue    # следующая ревизия не обгоняет остановленную
@@ -819,6 +831,19 @@ def transcript_document(payload):
     return transcript
 
 
+def audio_file(store, recording_id):
+    """Полный путь к аудио записи по её месту аудио или None (в снимке хранится только имя файла)."""
+    audio = store.db.execute(
+        "SELECT r.audio_relative, a.path, a.path_spelling FROM recordings r "
+        "JOIN audio_places a ON a.place_id=r.audio_root_id "
+        "WHERE r.recording_id=? AND (SELECT locked FROM restore_guard WHERE id=1)=0", (recording_id,)).fetchone()
+    if audio is None:
+        return None
+    if os.path.normcase(audio["path_spelling"]) != audio["path"]:
+        raise storage.StorageError("audio place path spelling does not match registered path")
+    return str(Path(audio["path_spelling"]).joinpath(*documents.relative_parts(audio["audio_relative"])))
+
+
 def load_recording(store, recording_id):
     """Прочитать текущую согласованную пару и ссылки документов без job-файла."""
     current = store.get_current(recording_id)
@@ -828,6 +853,9 @@ def load_recording(store, recording_id):
             "recording_id": recording_id,
             "source_revision": current["transcript"]["revision"],
             "review_revision": current["review"]["revision"]}
+    audio = audio_file(store, recording_id)
+    if audio is not None:
+        data["file"] = audio
     binding = document_binding(store, recording_id)
     data.update(document_revision=binding["document_revision"],
                 document_sync=document_sync_state(store, recording_id, binding["document_revision"]),
@@ -876,7 +904,7 @@ def prepare_new_layout(store, root_path, document_paths):
         raise ValueError("invalid document paths")
     normalized = {}
     for kind, relative in document_paths.items():
-        parts = documents._relative_parts(relative)
+        parts = documents.relative_parts(relative)
         normalized[kind] = Path(*parts).as_posix()
     if len(set(normalized.values())) != 3:
         raise ValueError("document paths must be distinct")
@@ -925,16 +953,20 @@ def snapshots_from_worker(data, recording_id=None):
 
 
 def commit_worker_result(store, data, location, root_id, context, *,
-                         recording_id, operation_id, generated_at, document_paths=None):
+                         recording_id, operation_id, generated_at, document_paths=None, portable_audio=False):
     """Атомарно сохранить новую пару снимков и поставить документы в outbox.
 
     Store, корень и контекст должны быть подготовлены вызывающим слоем явно.
     Публикация файлов выполняется отдельно через documents.materialize_pending.
     """
     recording_id, transcript, review = snapshots_from_worker(data, recording_id)
+    audio_path = Path(location).resolve() if portable_audio else None
+    if audio_path is not None:
+        transcript["file"] = audio_path.name
     result = store.create_recording_with_document(
         recording_id, normalize_location(location), transcript, review, operation_id, context,
         root_id=root_id, generated_at=generated_at, document_paths=document_paths,
+        audio_path=audio_path,
     )
     return {"recording_id": recording_id, **result}
 
@@ -956,6 +988,9 @@ def commit_recording_data(store, recording_id, data, expected_versions, operatio
         candidate.pop(key, None)
     _, transcript, review = snapshots_from_worker(candidate, recording_id)
     current = store.get_current(recording_id)
+    audio = store.db.execute("SELECT audio_relative FROM recordings WHERE recording_id=?", (recording_id,)).fetchone()
+    if audio is not None and audio["audio_relative"] is not None:
+        transcript["file"] = Path(audio["audio_relative"]).name
     transcript_changed = transcript != current["transcript"]["payload"]
     review_changed = review != current["review"]["payload"]
     if not transcript_changed and not review_changed:

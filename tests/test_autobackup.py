@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
@@ -89,18 +90,24 @@ class SnapshotTimeoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source.sqlite3"
             staged = Path(tmp) / "staged.sqlite3"
-            with closing(sqlite3.connect(source)) as writer, closing(sqlite3.connect(source, timeout=0.05)) as reader:
+            with closing(sqlite3.connect(source, check_same_thread=False)) as writer, \
+                    closing(sqlite3.connect(source, timeout=0.05)) as reader:
                 writer.execute("CREATE TABLE sample (value INTEGER)")
                 writer.execute("INSERT INTO sample VALUES (17)")
                 writer.commit()
                 reader.row_factory = sqlite3.Row
                 store = storage.Store(reader)
                 writer.execute("BEGIN EXCLUSIVE")
+                # При регрессии дедлайна снять блокировку, чтобы тест упал, а не завис.
+                release_lock = threading.Timer(5, writer.rollback)
+                release_lock.start()
                 try:
-                    with self.assertRaisesRegex(storage.Conflict, "deadline exceeded"):
+                    with self.assertRaisesRegex(storage.SnapshotTimeout, "deadline exceeded"):
                         store.snapshot_into(staged, timeout=0.1)
                     self.assertFalse(staged.exists())
                 finally:
+                    release_lock.cancel()
+                    release_lock.join()
                     writer.rollback()
                 store.snapshot_into(staged, timeout=2)
                 with closing(sqlite3.connect(staged)) as snapshot:
@@ -435,6 +442,14 @@ class DailyTests(unittest.TestCase):
 
     def files(self):
         return sorted(p.name for p in self.folder.path.iterdir() if p.is_file())
+
+    def test_snapshot_timeout_has_its_own_status(self):
+        now = local(date(2030, 3, 4), 12)
+        with mock.patch.object(storage.Store, "snapshot_into", side_effect=storage.SnapshotTimeout):
+            self.assertEqual(self.launch(now), {"state": "failed", "kind": "snapshot_timeout"})
+        self.assertEqual(self.folder.load_status()["last_failure"]["kind"], "snapshot_timeout")
+        lines = autobackup.self_check_report(self.main, now=now, tz=TZ)["lines"]
+        self.assertIn("истекло время ожидания копии базы", " ".join(lines))
 
     def test_first_launch_of_workday_dates_copy_by_last_write(self):
         monday = date(2030, 3, 4)
@@ -1784,6 +1799,50 @@ class DailyTests(unittest.TestCase):
     def copy_hashes(self, folder=None):
         folder = folder or self.folder.path
         return {p.name: autobackup._sha256(p) for p in folder.iterdir() if autobackup.NAME_RE.match(p.name)}
+
+    def test_interrupted_publication_reports_unlisted_file_and_preserves_its_bytes(self):
+        day = date(2030, 3, 4)
+        self.write(local(day, 9))
+        self.assertEqual(self.launch(local(day, 10))["state"], "added")
+        manifest = self.manifest()
+        entry = manifest["copies"][0]
+        entry["pending"] = True
+        self.folder.save_manifest(manifest)
+        target = self.folder.path / entry["name"]
+        bytes_outside_manifest = b"synthetic different file"
+        target.write_bytes(bytes_outside_manifest)
+        autobackup.recover(self.folder, manifest, local(day, 11))
+        self.assertEqual(self.manifest()["copies"], [])
+        self.assertEqual(target.read_bytes(), bytes_outside_manifest)
+        lines = autobackup.status_view(self.main, now=local(day, 11), tz=TZ)["lines"]
+        self.assertTrue(any("файлы с именами копий вне описи (1)" in line for line in lines), lines)
+        manifest["previous"] = [entry]
+        self.assertIsNone(autobackup.stray_copies_line(self.folder, manifest))
+
+    def test_recreated_base_is_noticed_and_backed_up_on_the_same_workday(self):
+        day = date(2030, 3, 4)
+        self.write(local(day, 9))
+        self.assertEqual(self.launch(local(day, 10))["state"], "added")
+        before = self.copy_hashes()
+        self.recreate_base()
+        self.write(local(day, 11))
+        self.assertEqual(self.launch(local(day, 12)), {"state": "failed", "kind": "other_base"})
+        self.assertEqual(self.copy_hashes(), before)
+        with mock.patch.object(autobackup, "start_daily", return_value={"state": "started"}):
+            autobackup.answer("new_base")
+        self.assertEqual(self.launch(local(day, 13))["state"], "added")
+        previous = self.folder.path / self.manifest()["previous"][0]["folder"]
+        self.assertEqual(self.copy_hashes(previous), before)
+
+    def test_missing_history_keeps_the_first_of_twenty_one_copies(self):
+        start = date(2030, 3, 4)
+        entries = [{"name": f"state-{start + timedelta(days=n)}.sqlite3"} for n in range(21)]
+        manifest = {"copies": entries.copy(), "thin_pointer": 1}
+        with mock.patch("sys.stderr"):
+            for entry in entries:
+                autobackup._note_missing(manifest, entry, local(start, 12))
+        self.assertEqual([entry["name"] for entry in manifest["missing"]],
+                         [entry["name"] for entry in entries])
 
     def test_recreated_base_does_not_push_out_copies_of_the_previous_one(self):
         """M-1: база пересоздана (другой store_id) — её копии не встают в одну ротацию с прежними: ни одна прежняя

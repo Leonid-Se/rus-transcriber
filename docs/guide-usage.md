@@ -93,6 +93,10 @@ OpenAI `gpt-6-luna` без открытого чата, **только при я
   `find_recording_results`, `read_recording_result`, `recording_history`, `read_recording_revision`,
   `restore_recording_revision`, `sync_recording_documents`, `list_document_conflicts`, `resolve_document_conflict`,
   `list_conspect_conflicts`, `resolve_conspect_conflict`, `request_review_answer_verification`, `backup_state`;
+- выгрузка сохранённой свёртки: `export_saved_conspect` — повторить штатные файлы рядом с аудио или записать
+  копию сохранённой ревизии в другую папку на локальном несъёмном диске; другая папка и запасная
+  `conspect-exports` в папке данных — только после подтверждения человека (подробнее — `docs/guide-data.md`,
+  «Выгрузка сохранённой свёртки»);
 - записи, перенесённые раньше из старых файлов: у части сомнительных мест перенос мог привязать карточку не к тем
   словам — к соседним, если человек до переноса вставлял или удалял слова в реплике, или без последнего слова места.
   «Применить» (и новый ответ поверх внесённого) и решения агента такие ответы не вносят и оставляют место человеку:

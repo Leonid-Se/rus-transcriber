@@ -9,7 +9,7 @@ import re
 import stat
 import uuid
 from contextlib import ExitStack, contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import storage
 
@@ -119,15 +119,16 @@ def checked_root(path):
     return root.resolve(strict=True)
 
 
-def _relative_parts(relative):
-    path = Path(relative)
-    if path.is_absolute() or not path.parts or any(x in ("..", ".", "") for x in path.parts):
+def relative_parts(relative):
+    # Проверяем Windows-якоря и разделители одинаково на любой машине.
+    path = PureWindowsPath(relative)
+    if path.anchor or not path.parts or any(part == ".." or ":" in part or "\0" in part for part in path.parts):
         raise ValueError("invalid relative path")
     return path.parts
 
 
 def _target(root, relative):
-    parts = _relative_parts(relative)
+    parts = relative_parts(relative)
     current = root
     for part in parts[:-1]:
         current = current / part
@@ -148,7 +149,7 @@ def _target(root, relative):
 
 def _read_only_target(root, relative):
     """Разрешить цель без создания каталогов; вернуть путь и признак существования."""
-    parts = _relative_parts(relative)
+    parts = relative_parts(relative)
     current = root
     for part in parts[:-1]:
         current = current / part
@@ -229,6 +230,22 @@ def _write_atomic(target, data, *, immutable=False, conflict_kind=None):
     finally:
         if temp.exists():
             temp.unlink()
+
+
+def publish_conspect_copy(root, files):
+    """Опубликовать байты сохранённой пары. При повторе дописать отсутствующий файл."""
+    root = checked_root(root)
+    for name, body in files:
+        target, exists = _read_only_target(root, name)
+        if exists and _file_hash(target) != _digest(body):
+            raise storage.Conflict(f"Файл «{name}» уже занят или изменён. Выберите другую папку.")
+    for name, body in files:
+        target, exists = _read_only_target(checked_root(root), name)
+        if not exists or _file_hash(target) != _digest(body):
+            try:
+                _write_atomic(target, body, immutable=True)
+            except _FileConflict as exc:
+                raise storage.Conflict(f"Файл «{name}» уже занят или изменён. Выберите другую папку.") from exc
 
 
 def _record_conflict(store, root_id, rid, revision, exc):
@@ -1082,7 +1099,7 @@ def current_paths_from_document(document, recording_id):
     checked = {}
     for kind, relative in paths.items():
         try:
-            parts = _relative_parts(relative)
+            parts = relative_parts(relative)
         except (TypeError, ValueError) as exc:
             raise storage.StorageError("invalid stored document paths") from exc
         checked[kind] = Path(*parts).as_posix()
@@ -1130,7 +1147,7 @@ def prepare(recording_id, source_revision, review_revision, document_revision,
     paths = current_paths(recording_id) if document_paths is None else document_paths
     if not isinstance(paths, dict) or set(paths) != {"md", "json", "manifest"}:
         raise ValueError("invalid document paths")
-    paths = {kind: Path(*_relative_parts(value)).as_posix() for kind, value in paths.items()}
+    paths = {kind: Path(*relative_parts(value)).as_posix() for kind, value in paths.items()}
     if len(set(paths.values())) != len(paths):
         raise ValueError("document paths must be distinct")
     archives = archive_paths(recording_id, document_revision)

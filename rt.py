@@ -142,6 +142,10 @@ def ask(prompt):
         raise core.CoreError("ввод прерван; восстановление не выполнено")
 
 
+AUDIO_NOT_COPIED = ("Аудиофайлы мастер не копирует: положите их в новое место аудио под прежними именами, "
+                    "иначе прослушивание и карточки этих записей не найдут звук.")
+
+
 def cmd_db_restore(a):
     """Мастер: резерв → новые корни и установка → проверка → файлы → замена базы."""
     info = core.inspect_backup(a.backup)
@@ -157,15 +161,23 @@ def cmd_db_restore(a):
         if not root_id.strip() or not path.strip():
             raise core.CoreError("формат --root: ID_корня=ПУТЬ")
         mapping[root_id.strip()] = path.strip()
+    audio = {root["root_id"] for root in info["roots"] if root.get("kind") == "audio"}
+    if audio:
+        say(f"Мест аудио в резерве: {len(audio)}. Укажите папки, где лежат или будут лежать аудиофайлы. "
+            + AUDIO_NOT_COPIED)
     for root in info["roots"]:
         if root["root_id"] in mapping:
             continue
         default = root["path"] + "-restored"
-        answer = ask(f"Новый путь для корня «{root['path']}» (Enter — {default}): ")
+        what = "места аудио" if root["root_id"] in audio else "корня документов"
+        answer = ask(f"Новый путь для {what} «{root['path']}» (Enter — {default}): ")
         mapping[root["root_id"]] = answer or default
     for root_id, path in mapping.items():
         if not Path(path).is_dir():
-            if ask(f"Папка «{path}» не существует; создать для восстановленных документов? "
+            if root_id in audio:
+                say(f"Папка «{path}» для места аудио будет пустой. " + AUDIO_NOT_COPIED)
+            purpose = "места аудио" if root_id in audio else "восстановленных документов"
+            if ask(f"Папка «{path}» не существует; создать для {purpose}? "
                    f"[да/нет]: ").lower() in ("да", "д", "y", "yes"):
                 Path(path).mkdir(parents=True, exist_ok=True)
             else:
@@ -184,6 +196,7 @@ def cmd_db_restore(a):
     lines = [f"Резерв: {a.backup}", f"Восстановленная база: {destination}",
              f"Корни документов: " + "; ".join(f"{k} → {v}" for k, v in mapping.items()),
              "Документы будут сформированы в новых корнях из сохранённых байтов.",
+             *([AUDIO_NOT_COPIED] if audio else []),
              "Прежняя база (если есть) будет сохранена рядом, из резерва ничего не удаляется.",
              *info["warning"]]
 
@@ -291,6 +304,12 @@ def build():
     rp = sub.add_parser("review-page"); rp.add_argument("job"); rp.add_argument("--port", type=int, default=8765)
     ra = sub.add_parser("review-apply"); ra.add_argument("job")
     cc = sub.add_parser("conspect-confirm"); cc.add_argument("job"); cc.add_argument("--name", default="конспект")
+    ce = sub.add_parser("conspect-export", help="Выгрузить сохранённую свёртку")
+    ce.add_argument("ident", help="ID свёртки или ID записи, если задано --name")
+    ce.add_argument("--name")
+    ce.add_argument("--dest", help="другая существующая папка на локальном несъёмном диске "
+                    "(запись после подтверждения человека)")
+    ce.add_argument("--revision", type=int)
     cp = sub.add_parser("conspect-candidates"); cp.add_argument("job"); cp.add_argument("text_file")
     cs = sub.add_parser("conspect-select"); cs.add_argument("job"); cs.add_argument("text_file"); cs.add_argument("selection_file"); cs.add_argument("--name", default="конспект")
     ro = sub.add_parser("reopen"); ro.add_argument("job"); ro.add_argument("ids")
@@ -491,6 +510,18 @@ def run(a):
                      f"Ревизия источника: {snapshot['source_revision']}",
                      "Подтвердите только после самостоятельной проверки смысла и цитат."],
                      lambda: core.confirm_conspect_analysis(snapshot))
+    elif c == "conspect-export":
+        import conspect_export
+        try:
+            plan = conspect_export.prepare(a.ident, a.dest, revision=a.revision, name=a.name)
+            if plan.get("state") == "synced":
+                out(plan)
+                return 0
+            return gated("Выгрузка свёртки", conspect_export.confirmation_lines(plan),
+                         lambda: conspect_export.publish(plan))
+        except (KeyError, ValueError, OSError) as exc:
+            say(f"Ошибка: {core.say_error(exc)}")
+            return 1
     elif c == "conspect-candidates":
         out(core.preview_conspect_candidates(a.job, Path(a.text_file).read_text(encoding="utf-8-sig")))
     elif c == "conspect-select":

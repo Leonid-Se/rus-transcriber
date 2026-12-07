@@ -15,6 +15,15 @@ def uid():
     return str(uuid.uuid4())
 
 
+class RelativePathTests(unittest.TestCase):
+    def test_portable_relative_path_preserves_case_and_rejects_anchors(self):
+        self.assertEqual(documents.relative_parts(r"Записи\Итог.md"), ("Записи", "Итог.md"))
+        for path in ("/root/a", r"\root\a", "C:relative.md", r"C:\absolute.md",
+                     r"\\server\share\a", r"dir\..\a", "folder/a.md:stream", "a\0b"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                documents.relative_parts(path)
+
+
 class DocumentTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="p1b-", dir=os.environ["TEMP"])

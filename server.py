@@ -96,7 +96,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.07.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.07.2"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -833,6 +833,25 @@ def conspect_render(job_id: str, name: str = "конспект", include_markdow
         return json.dumps(rep, ensure_ascii=False, indent=1)
     except (storage.StorageError, ValueError, OSError) as ex:
         return f"Ошибка: {core.say_error(ex)}"
+
+
+@mcp.tool()
+async def export_saved_conspect(ident: str, destination: str = "", revision: int | None = None,
+                                 name: str | None = None) -> str:
+    """Выгрузить сохранённую свёртку. ident — ID свёртки, а при указанном name — ID записи.
+    Пустое destination — штатная папка рядом с аудио.
+    Другая папка — любая существующая на локальном несъёмном диске, кроме папок программы, рабочих копий,
+    резервов и служебных каталогов данных. Для неё и для запасной подпапки данных требуется отдельное
+    подтверждение человека. Отказ без новой просьбы не повторять."""
+    import conspect_export
+    try:
+        plan = await asyncio.to_thread(conspect_export.prepare, ident, destination, revision=revision, name=name)
+        if plan.get("state") == "synced":
+            return json.dumps(plan, ensure_ascii=False, indent=1)
+    except (OSError, ValueError, KeyError, storage.StorageError) as exc:
+        return f"Ошибка: {core.say_error(exc)}"
+    return await _gated("Выгрузка свёртки", plan, lambda: conspect_export.confirmation_lines(plan),
+                        lambda: conspect_export.publish(plan), require_human=True)
 
 
 @mcp.tool()

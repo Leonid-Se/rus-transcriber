@@ -81,6 +81,10 @@ class Conflict(StorageError):
     pass
 
 
+class SnapshotTimeout(Conflict):
+    pass
+
+
 class UnsupportedSchema(StorageError):
     pass
 
@@ -672,7 +676,9 @@ def _initialize_at(path, initial_display_name=None):
             current_user_id TEXT NOT NULL REFERENCES local_users(user_id),
             active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)));
         CREATE TABLE recordings (recording_id TEXT PRIMARY KEY, location TEXT NOT NULL,
+            audio_root_id TEXT REFERENCES audio_places(place_id), audio_relative TEXT,
             source_revision INTEGER NOT NULL, review_revision INTEGER NOT NULL,
+            CHECK((audio_root_id IS NULL) = (audio_relative IS NULL)),
             FOREIGN KEY(recording_id, source_revision)
                 REFERENCES transcript_revisions(recording_id, revision) DEFERRABLE INITIALLY DEFERRED,
             FOREIGN KEY(recording_id, review_revision)
@@ -708,10 +714,13 @@ def _initialize_at(path, initial_display_name=None):
             PRIMARY KEY(recording_id, document_revision),
             FOREIGN KEY(recording_id, source_revision) REFERENCES transcript_revisions(recording_id, revision),
             FOREIGN KEY(recording_id, review_revision) REFERENCES review_revisions(recording_id, revision));
+        CREATE TABLE audio_places (
+            place_id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, path_spelling TEXT NOT NULL);
         CREATE TABLE allowed_roots (
-            root_id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE,
+            root_id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, path_spelling TEXT NOT NULL,
             requires_remap INTEGER NOT NULL DEFAULT 0 CHECK(requires_remap IN (0,1)),
-            role TEXT NOT NULL DEFAULT 'documents');
+            role TEXT NOT NULL DEFAULT 'documents', audio_place_id TEXT REFERENCES audio_places(place_id),
+            place_relative TEXT, CHECK((audio_place_id IS NULL) = (place_relative IS NULL)));
         CREATE TABLE restore_guard (id INTEGER PRIMARY KEY CHECK(id=1),
             locked INTEGER NOT NULL CHECK(locked IN (0,1)));
         INSERT INTO restore_guard VALUES (1, 0);
@@ -935,7 +944,10 @@ def _check_schema(db):
             raise UnsupportedSchema("required tables missing")
         columns = {
             "store_meta": {"store_id", "schema_version"},
-            "recordings": {"recording_id", "source_revision", "review_revision"},
+            "recordings": {"recording_id", "location", "audio_root_id", "audio_relative", "source_revision", "review_revision"},
+            "audio_places": {"place_id", "path", "path_spelling"},
+            "allowed_roots": {"root_id", "path", "path_spelling", "requires_remap", "role",
+                              "audio_place_id", "place_relative"},
             "operations": {"operation_id", "context_json", "parameters_hash", "result_json"},
             "transcript_revisions": {"recording_id", "revision", "payload", "payload_hash", "list_summary"},
             "review_revisions": {"recording_id", "revision", "source_revision", "payload", "payload_hash", "list_summary"},
@@ -1372,7 +1384,7 @@ class Store:
 
                     def check_deadline(status, _remaining, _total):
                         if status != sqlite3.SQLITE_DONE and time.monotonic() >= deadline:
-                            raise Conflict("SQLite backup deadline exceeded")
+                            raise SnapshotTimeout("SQLite backup deadline exceeded")
 
                     self.db.backup(target, pages=256, progress=check_deadline, sleep=0.05)
             finally:
@@ -1381,6 +1393,14 @@ class Store:
             _remove_unpublished(staged)
             raise
 
+    def restore_locations(self):
+        """Места аудио и те корни документов, у которых нет места аудио."""
+        return [dict(row) for row in self.db.execute(
+            "SELECT place_id AS root_id, path_spelling AS path, 'audio' AS kind, "
+            "(SELECT locked FROM restore_guard WHERE id=1) AS requires_remap FROM audio_places "
+            "UNION ALL SELECT root_id, path_spelling, 'documents', requires_remap FROM allowed_roots "
+            "WHERE audio_place_id IS NULL ORDER BY path")]
+
     def rebind_restored_copy(self, root_mapping, installation_id, user_id):
         """Явно переназначить все корни и новую установку в подготовленной копии."""
         import documents
@@ -1388,11 +1408,34 @@ class Store:
         _uuid(user_id)
         if not isinstance(root_mapping, dict):
             raise ValueError("complete root mapping required")
-        existing = self.db.execute("SELECT root_id, path FROM allowed_roots").fetchall()
-        if set(root_mapping) != {row["root_id"] for row in existing}:
+        existing = self.db.execute("SELECT root_id, path, path_spelling, audio_place_id, place_relative "
+                                   "FROM allowed_roots").fetchall()
+        locations = self.restore_locations()
+        if set(root_mapping) != {row["root_id"] for row in locations}:
             raise ValueError("all roots must be remapped")
-        paths = {key: os.path.normcase(str(documents.checked_root(value)))
-                 for key, value in root_mapping.items()}
+        mapped = {key: documents.checked_root(value) for key, value in root_mapping.items()}
+        audio_paths = {row["root_id"]: os.path.normcase(str(mapped[row["root_id"]])) for row in locations
+                       if row["kind"] == "audio"}
+        if len(set(audio_paths.values())) != len(audio_paths) or any(
+                path == row["path"] and row["place_id"] != place_id
+                for row in self.db.execute("SELECT place_id, path FROM audio_places")
+                for place_id, path in audio_paths.items()):
+            raise ValueError("audio places must map to distinct folders")
+        spelling = {}
+        for row in existing:
+            root_id, place_id = row["root_id"], row["audio_place_id"]
+            relative = row["place_relative"]
+            if place_id is None:
+                spelling[root_id] = str(mapped[root_id])
+                continue
+            parts = documents.relative_parts(relative)
+            if len(parts) != 1 or not parts[0].endswith(".rus-transcriber"):
+                raise ValueError("invalid document folder at audio place")
+            child = mapped[place_id] / parts[0]
+            if os.path.lexists(child):
+                documents.checked_root(child)
+            spelling[root_id] = str(child)
+        paths = {key: os.path.normcase(value) for key, value in spelling.items()}
         def overlaps(a, b):
             try:
                 shared = os.path.commonpath((a, b))
@@ -1402,11 +1445,17 @@ class Store:
         values = list(paths.values())
         if any(overlaps(a, b) for i, a in enumerate(values) for b in values[i + 1:]):
             raise ValueError("restored roots overlap")
-        old_roots = [row["path"] for row in existing]
-        for new in paths.values():
-            for old in old_roots:
-                if overlaps(new, old):
-                    raise ValueError("old and new roots must not overlap")
+        # Место аудио на тот же путь — обычная работа (аудио уже там): его папка документов сопоставляется сама себе.
+        # Отказ — только вложению разных путей.
+        same = {row["root_id"] for row in existing
+                if row["audio_place_id"] is not None and paths[row["root_id"]] == row["path"]}
+        for root_id, new in paths.items():
+            for row in existing:
+                if not (row["root_id"] == root_id and root_id in same) and overlaps(new, row["path"]):
+                    raise ValueError(
+                        f"новая папка «{spelling[root_id]}» и прежняя «{row['path_spelling']}» совпадают или вложены "
+                        "одна в другую. Для места аудио можно указать ту же папку, где аудио лежит сейчас; "
+                        "иначе выберите папку вне прежних мест")
         with self._transaction():
             if not self.db.execute("SELECT locked FROM restore_guard WHERE id=1").fetchone()[0]:
                 raise Conflict("store is not an inactive restore")
@@ -1416,8 +1465,18 @@ class Store:
             if not self.db.execute("SELECT 1 FROM local_users WHERE user_id=?", (user_id,)).fetchone():
                 raise ValueError("unknown user")
             for root_id, path in paths.items():
-                self.db.execute("UPDATE allowed_roots SET path=?, requires_remap=0 WHERE root_id=?",
-                                (path, root_id))
+                self.db.execute("UPDATE allowed_roots SET path=?, path_spelling=?, requires_remap=0 WHERE root_id=?",
+                                (path, spelling[root_id], root_id))
+                if root_id in same:
+                    # S356-1: файлы записанных ревизий уже на месте, их подтверждения верны; в очередь — только
+                    # недописанное, иначе старая ревизия встретит на диске последнюю и даст ложный конфликт
+                    for table in ("document_outbox", "conspect_outbox"):
+                        self.db.execute(f"UPDATE {table} SET state='pending', error_code=NULL "
+                                        "WHERE root_id=? AND state NOT IN ('conflict', 'synced')", (root_id,))
+                    continue
+                for table in ("document_outbox", "conspect_outbox"):
+                    self.db.execute(f"UPDATE {table} SET state='pending', error_code=NULL "
+                                    "WHERE root_id=? AND state!='conflict'", (root_id,))
                 for location in self.db.execute("SELECT relative_path FROM file_locations WHERE root_id=?",
                                                 (root_id,)).fetchall():
                     canonical = os.path.normcase(os.path.abspath(os.path.join(path, location["relative_path"])))
@@ -1432,10 +1491,22 @@ class Store:
                         "UPDATE conspect_file_locations SET canonical_path=?, confirmed_revision=NULL, "
                         "confirmed_hash=NULL, generation=0 WHERE root_id=? AND relative_path=?",
                         (canonical, root_id, location["relative_path"]))
-            self.db.execute("UPDATE document_outbox SET state='pending', error_code=NULL WHERE state!='conflict'")
-            self.db.execute("UPDATE conspect_outbox SET state='pending', error_code=NULL WHERE state!='conflict'")
+            for row in locations:
+                if row["kind"] != "audio":
+                    continue
+                place_id = row["root_id"]
+                place = mapped[place_id]
+                self.db.execute("UPDATE audio_places SET path=?, path_spelling=? WHERE place_id=?",
+                                (os.path.normcase(str(place)), str(place), place_id))
+                for audio in self.db.execute("SELECT recording_id, audio_relative FROM recordings WHERE audio_root_id=?",
+                                             (place_id,)).fetchall():
+                    parts = documents.relative_parts(audio["audio_relative"])
+                    location = os.path.normcase(str(place.joinpath(*parts)))
+                    self.db.execute("UPDATE recordings SET location=? WHERE recording_id=?",
+                                    (location, audio["recording_id"]))
             self.db.execute("INSERT INTO installations VALUES (?, ?, 1)", (installation_id, user_id))
             self.db.execute("UPDATE restore_guard SET locked=0 WHERE id=1")
+        return spelling
 
     @contextmanager
     def _transaction(self):
@@ -1518,8 +1589,8 @@ class Store:
                     continue
                 if shared in (normalized, registered):
                     raise Conflict("root overlaps an existing root")
-            self.db.execute("INSERT INTO allowed_roots(root_id, path) VALUES (?, ?)",
-                            (root_id, normalized))
+            self.db.execute("INSERT INTO allowed_roots(root_id, path, path_spelling) VALUES (?, ?, ?)",
+                            (root_id, normalized, str(root)))
         return root_id
 
     def get_or_register_root(self, path):
@@ -1725,7 +1796,37 @@ class Store:
                 raise Conflict("recording already exists")
             result = {"recording_id": recording_id, "source_revision": 1, "review_revision": 1}
             self._insert_operation(operation_id, "create", digest, context, result)
-            self.db.execute("INSERT INTO recordings VALUES (?, ?, 1, 1)", (recording_id, location))
+            audio_root_id = audio_relative = None
+            if _document_spec and _document_spec.get("audio_path") is not None:
+                import documents
+                document_root_id = _document_spec["root_id"]
+                root = self.db.execute("SELECT path_spelling, audio_place_id FROM allowed_roots "
+                                       "WHERE root_id=? AND requires_remap=0", (document_root_id,)).fetchone()
+                if root is None:
+                    raise Conflict("document root is not confirmed")
+                audio_path = Path(_document_spec["audio_path"])
+                if not audio_path.is_absolute() or os.path.normcase(str(audio_path)) != location:
+                    raise ValueError("audio binding does not match recording location")
+                place = audio_path.parent
+                place_relative = Path(root["path_spelling"]).relative_to(place).as_posix()
+                if os.path.normcase(place_relative) != os.path.normcase(
+                        audio_path.stem + ".rus-transcriber"):
+                    raise ValueError("invalid document folder at audio place")
+                place_key = os.path.normcase(str(place))
+                place_row = self.db.execute("SELECT place_id FROM audio_places WHERE path=?", (place_key,)).fetchone()
+                audio_root_id = place_row["place_id"] if place_row else str(uuid.uuid4())
+                if root["audio_place_id"] not in (None, audio_root_id):
+                    raise Conflict("document root is already bound to another audio place")
+                if place_row is None:
+                    self.db.execute("INSERT INTO audio_places VALUES (?, ?, ?)", (audio_root_id, place_key, str(place)))
+                self.db.execute("UPDATE allowed_roots SET audio_place_id=?, place_relative=? WHERE root_id=?",
+                                (audio_root_id, place_relative, document_root_id))
+                audio_relative = audio_path.name
+                if documents.relative_parts(audio_relative) != (audio_relative,):
+                    raise ValueError("invalid audio file name")
+            self.db.execute("INSERT INTO recordings(recording_id, location, audio_root_id, audio_relative, "
+                            "source_revision, review_revision) VALUES (?, ?, ?, ?, 1, 1)",
+                            (recording_id, location, audio_root_id, audio_relative))
             self.db.execute("INSERT INTO transcript_revisions(recording_id, revision, payload, payload_hash, "
                             "list_summary, operation_id) VALUES (?, 1, ?, ?, ?, ?)",
                             (recording_id, *text, operation_id))
@@ -1869,11 +1970,13 @@ class Store:
 
     def create_recording_with_document(self, recording_id, location, transcript, review,
                                        operation_id, context, *, root_id, generated_at,
-                                       document_paths=None):
+                                       document_paths=None, audio_path=None):
         import documents
         _uuid(root_id)
         spec = {"root_id": root_id, "generated_at": generated_at,
                 "document_paths": document_paths}
+        if audio_path is not None:
+            spec["audio_path"] = str(audio_path)
         params = {"recording_id": recording_id, "location": location, "transcript": transcript,
                   "review": review, "context": context, "document_spec": spec}
         digest = _hash(params)
@@ -2159,8 +2262,8 @@ class Store:
             raise ValueError("invalid conspect JSON export") from exc
         if export_payload != payload:
             raise ValueError("conspect JSON export does not match payload")
-        json_parts = documents._relative_parts(json_relative)
-        md_parts = documents._relative_parts(md_relative)
+        json_parts = documents.relative_parts(json_relative)
+        md_parts = documents.relative_parts(md_relative)
         json_relative, md_relative = Path(*json_parts).as_posix(), Path(*md_parts).as_posix()
         if json_relative == md_relative:
             raise ValueError("conspect export paths must be distinct")

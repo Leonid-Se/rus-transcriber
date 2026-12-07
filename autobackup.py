@@ -115,6 +115,7 @@ FAILURES = {
                 "ничего не удалено; нужна помощь",
     "space": "не хватило места на диске для новой копии",
     "snapshot": "не удалось снять копию базы",
+    "snapshot_timeout": "истекло время ожидания копии базы",
     "verify": "новая копия не прошла проверку — она не сохранена, прежние копии на месте",
     "publish": "не удалось сохранить новую копию",
     "delete": "не удалось удалить вытесняемую копию (файл занят или защищён) — она осталась",
@@ -143,7 +144,7 @@ FAILURES = {
 }
 FUTURE_MARGIN = timedelta(hours=1)                # запись позже «сейчас» больше чем на это — часы были сбиты
 # Таблицы, которые восстановление (rebind_restored_copy) обязано менять: в отпечаток не входят (T266c-1)
-RESTORE_TABLES = ("installations", "allowed_roots", "file_locations", "conspect_file_locations", "document_outbox",
+RESTORE_TABLES = ("installations", "audio_places", "allowed_roots", "file_locations", "conspect_file_locations", "document_outbox",
                   "conspect_outbox")
 INCOMPLETE_RE = re.compile(r"^state-\d{4}-\d{2}-\d{2}\.sqlite3\.incomplete-[0-9a-f]{32}$")
 
@@ -210,7 +211,11 @@ def content_digest(db):
         if table.startswith("sqlite_") or table in RESTORE_TABLES:
             continue
         total = 0
-        for row in db.execute(f'SELECT * FROM "{table}"'):
+        query = f'SELECT * FROM "{table}"'
+        if table == "recordings" and "audio_root_id" in _columns(db, table):
+            query = ("SELECT recording_id, CASE WHEN audio_root_id IS NULL THEN location END, "
+                     "audio_root_id, audio_relative, source_revision, review_revision FROM recordings")
+        for row in db.execute(query):
             total = (total + int.from_bytes(hashlib.sha256(repr(tuple(row)).encode()).digest(), "big")) % (1 << 256)
         outer.update(f"{table}:{total:064x}\n".encode())
     return outer.hexdigest()
@@ -453,8 +458,8 @@ def _note_missing(manifest, entry, now):
     manifest["copies"].remove(entry)
     if index < manifest["thin_pointer"]:
         manifest["thin_pointer"] = max(1, manifest["thin_pointer"] - 1)
-    manifest["missing"] = (manifest.get("missing") or [])[-19:] + [     # запись целиком: вернут файл — вернётся и она
-        {**{key: value for key, value in entry.items() if key != "replacing"}, "noticed": workday(_now(now))}]
+    manifest.setdefault("missing", []).append(   # запись целиком: вернут файл — вернётся и она
+        {**{key: value for key, value in entry.items() if key != "replacing"}, "noticed": workday(_now(now))})
     print(f"[autobackup] копии {entry['name']} нет на месте — убрана из описи", file=sys.stderr, flush=True)
 
 
@@ -682,6 +687,21 @@ def unconfirmed_line(manifest, where="Автоматический резерв 
             "папке и другие резервы (они могут превысить предел); проверьте папку резервов — нужна помощь." +
             (" В самой папке резервов лежит файл под именем такой копии, которого нет в описи: программа его не "
              "трогает и копией не считает — перенесите его в подпапку previous-… к остальным." if stray else ""))
+
+
+def stray_copies_line(folder, manifest):
+    """Показать файлы с именами копий вне описи, не открывая их."""
+    if manifest is None:
+        return None
+    known = {entry["name"] for key in ("copies", "previous") for entry in manifest.get(key, [])}
+    try:
+        count = sum(1 for path in folder.path.iterdir() if NAME_RE.fullmatch(path.name) and path.name not in known)
+    except OSError:
+        return None
+    if count:
+        return (f"В папке автоматических резервов есть файлы с именами копий вне описи ({count}). "
+                "Программа оставляет их на месте. Проверьте их или попросите помощи.")
+    return None
 
 
 def stray_asides_line(folder, manifest):
@@ -1228,8 +1248,6 @@ def _decide(folder, path, now, tz, config):
     manifest = folder.load_manifest()
     recover(folder, manifest, now)
     today = workday(_now(now), tz)
-    if status.get("checked_workday") == today:
-        return {"state": "done_today"}
     identity = file_identity(path)
     store = storage.open_store_readonly(path)     # живой читатель (T266-14): основной файл и -wal не меняются
     try:
@@ -1248,6 +1266,8 @@ def _decide(folder, path, now, tz, config):
             folder.save_status(status)
         if other:
             raise Failure("other_base")
+        if status.get("checked_workday") == today:
+            return {"state": "done_today"}
         confirm_asides(folder, manifest, current)   # T294-14: возвращённая прежняя копия — по своей базе
         if set_aside_resized(folder, manifest):   # T294-8: после сверки базы; в этот раз ничего не удаляется
             raise Failure("changed")
@@ -1269,6 +1289,8 @@ def _decide(folder, path, now, tz, config):
         staged = folder.path / f"{name}.incomplete-{uuid.uuid4().hex}"
         try:
             store.snapshot_into(staged, timeout=STARTUP_SNAPSHOT_TIMEOUT)
+        except storage.SnapshotTimeout as exc:
+            raise Failure("snapshot_timeout") from exc
         except (OSError, storage.StorageError, sqlite3.Error) as exc:
             raise Failure("snapshot") from exc
     finally:
@@ -1552,6 +1574,8 @@ def answer(choice, limit_gb=None, path=None):
                 raise storage.Busy("файл копии занят другой программой — перенос не закончен, повторится при "
                                    "следующем запуске программы") from failure
             status.pop("question", None)
+            status.pop("checked_workday", None)
+            status.pop("content_checked_workday", None)
             if (status.get("last_failure") or {}).get("kind") == "other_base":
                 status.pop("last_failure")
             folder.save_status(status)
@@ -1622,7 +1646,7 @@ def status_view(path=None, now=None, tz=None):
     gone = missing_line(known)
     lines.extend(line for line in (gone, unconfirmed_line(known, folder=folder), unconfirmed_aside_line(known),
                                    kept_asides_line(kept_asides(known)), previous_line(folder, known),
-                                   stray_asides_line(folder, known)) if line)
+                                   stray_copies_line(folder, known), stray_asides_line(folder, known)) if line)
     if known is not None and _repeated_losses(_suspects_since_clean(known)):
         lines.append("Автоматический резерв базы: потеря данных повторилась — отложенная копия меньше предыдущей "
                      "отложенной. Копии до и после каждой потери сохранены в папке подозрительных; проверьте записи и "

@@ -9,6 +9,7 @@
 Синтетические записи; данные и установленная программа не затрагиваются.
 """
 import atexit
+import asyncio
 import json
 import os
 import shutil
@@ -25,9 +26,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import db_record as DB  # noqa: E402
 import conspect  # noqa: E402
+import conspect_export  # noqa: E402
+import paths  # noqa: E402
 import core  # noqa: E402
 import documents  # noqa: E402
 import recordings  # noqa: E402
+import rt  # noqa: E402
 import server  # noqa: E402
 import storage  # noqa: E402
 import test_conflict_replace  # noqa: E402
@@ -555,6 +559,188 @@ class McpToolsReturnText(ConspectExportErrorBase):
         self.assertIn(NAME, rendered)
         self.assertNotIn("markdown", rendered[NAME])
 
+
+class ExplicitConspectExport(ConspectExportErrorBase):
+    def setUp(self):
+        super().setUp()
+        conspect.save_linked(self.jp, NAME, SECRET)
+        self.revision = self.saved()
+        self.conspect_id = self.revision["conspect_id"]
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.chosen = Path(self.directory.name).resolve()
+        data = tempfile.TemporaryDirectory()
+        self.addCleanup(data.cleanup)
+        data_dir = patch.object(paths, "DATA_DIR", Path(data.name).resolve())
+        data_dir.start()
+        self.addCleanup(data_dir.stop)
+
+    def roots(self):
+        store, _ = recordings.open_for_document(self.jp)
+        try:
+            return sorted(row[0] for row in store.db.execute("SELECT path FROM allowed_roots"))
+        finally:
+            store.close()
+
+    def unavailable(self):
+        """Штатная папка свёртки недоступна: подготовка предлагает запасную папку данных."""
+        return patch.object(recordings, "materialize_conspects", side_effect=PermissionError(13, "нет доступа"))
+
+    def make_link(self, link, target):
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(target), str(link))
+        else:
+            link.symlink_to(target, target_is_directory=True)
+        self.addCleanup(self.drop_link, link)
+
+    @staticmethod
+    def drop_link(link):
+        if not os.path.lexists(link):
+            return
+        if os.name == "nt":
+            os.rmdir(link)       # снимает junction, не трогая папку назначения
+        else:
+            link.unlink()
+
+    def check_bytes(self, result):
+        self.assertEqual(result["revision"], self.revision["revision"])
+        for kind in ("md", "json"):
+            self.assertEqual(Path(result[kind]).read_bytes(), self.revision[kind])
+
+    def test_explicit_folder_keeps_previous_conflict(self):
+        self.cm.write_text("Изменено вручную", encoding="utf-8")
+        with self.assertRaises(documents.NotSynced):
+            conspect.rerender(self.jp, NAME)
+        previous_file = self.cm.read_bytes()
+        previous_outbox = self.outbox()
+        current = self.saved()
+        self.assertEqual(previous_outbox[-1], (current["revision"], "conflict"))
+        plan = conspect_export.prepare(self.conspect_id, str(self.chosen))
+        self.assertEqual(list(self.chosen.iterdir()), [])
+        result = conspect_export.publish(plan)
+        self.assertEqual(self.cm.read_bytes(), previous_file)
+        self.assertEqual(self.outbox(), previous_outbox)
+        for kind in ("md", "json"):
+            self.assertEqual(Path(result[kind]).read_bytes(), current[kind])
+
+    def test_retry_after_second_file_failure_recovers_the_pair(self):
+        plan = conspect_export.prepare(self.conspect_id, str(self.chosen))
+        link = os.link
+
+        def fail_second(source, target):
+            if target.suffix == ".json":
+                raise PermissionError("сбой записи JSON")
+            link(source, target)
+
+        with patch.object(os, "link", side_effect=fail_second), self.assertRaisesRegex(storage.StorageError, "Свёртка в базе"):
+            conspect_export.publish(plan)
+        self.assertEqual([p.suffix for p in self.chosen.iterdir()], [".md"])
+        self.check_bytes(conspect_export.publish(plan))
+        self.check_bytes(conspect_export.publish(plan))
+        self.assertEqual(len(list(self.chosen.iterdir())), 2)
+        self.assertEqual(self.outbox(), [(1, "synced")])
+
+    def test_fallback_is_created_after_confirmation_only(self):
+        root = self.jp.parent
+        moved = root.with_name(root.name + "-moved")
+        root.rename(moved)
+        self.addCleanup(moved.rename, root)
+        with patch("confirm.require", side_effect=server.confirm.NotConfirmed("Отказано")):
+            reply = asyncio.run(server.export_saved_conspect(self.conspect_id))
+        self.assertIn("Отказано", reply)
+        self.assertFalse((paths.DATA_DIR / conspect_export.FALLBACK).exists())
+        with patch("confirm.require", return_value="dialog"):
+            reply = asyncio.run(server.export_saved_conspect(self.conspect_id))
+        result = json.loads(reply)
+        self.check_bytes(result)
+        self.assertEqual(Path(result["md"]).parent, paths.DATA_DIR / conspect_export.FALLBACK)
+
+    def test_standard_export_checks_existing_files_and_keeps_foreign_edit(self):
+        self.check_bytes(conspect_export.prepare(self.rid, name=NAME))
+        self.cm.write_text("Изменено вручную", encoding="utf-8")
+        with self.assertRaisesRegex(storage.Conflict, "занят или изменён"):
+            conspect_export.prepare(self.conspect_id)
+        self.assertEqual(self.cm.read_text(encoding="utf-8"), "Изменено вручную")
+        self.assertFalse((paths.DATA_DIR / conspect_export.FALLBACK).exists())
+
+    def test_destination_conflict_does_not_publish_the_other_file(self):
+        plan = conspect_export.prepare(self.conspect_id, str(self.chosen))
+        other = self.chosen / f"conspect-{self.conspect_id}-r1.conspect.json"
+        other.write_bytes(b"foreign")
+        with self.assertRaisesRegex(storage.Conflict, "занят или изменён"):
+            conspect_export.publish(plan)
+        self.assertEqual(list(self.chosen.iterdir()), [other])
+        self.assertEqual(other.read_bytes(), b"foreign")
+
+    def test_cli_writes_to_chosen_subfolder_after_terminal_confirmation(self):
+        nested = self.chosen / "Отдельные свёртки"
+        nested.mkdir()
+        args = ["conspect-export", self.rid, "--name", NAME, "--dest", str(nested)]
+        with patch.object(rt, "human_ok", return_value=False), patch.object(rt, "log"):
+            self.assertEqual(rt.main(args), 2)
+        self.assertEqual(list(nested.iterdir()), [])
+        with patch.object(rt, "human_ok", return_value=True), patch.object(rt, "log"), patch.object(rt, "out") as out:
+            self.assertEqual(rt.main(args), 0)
+        self.check_bytes(out.call_args.args[0])
+
+    def test_fallback_write_failure_keeps_revision_and_reports_destination(self):
+        with patch.object(recordings, "materialize_conspects", side_effect=PermissionError(13, "папка без записи")):
+            plan = conspect_export.prepare(self.conspect_id)
+        self.assertFalse(Path(plan["folder"]).exists())
+        with patch.object(os, "link", side_effect=PermissionError(13, "запасная папка без записи")):
+            with self.assertRaisesRegex(storage.StorageError, "conspect-exports"):
+                conspect_export.publish(plan)
+        self.assertEqual(self.saved(), self.revision)
+        self.assertEqual(self.outbox(), [(1, "synced")])
+
+    def test_any_local_folder_is_accepted_and_not_registered(self):
+        # Решение владельца 07.12.2026 (D356-1): любая существующая папка на локальном несъёмном диске,
+        # выбранная человеком; корнем документов она не становится.
+        before = self.roots()
+        self.assertFalse(any(Path(root) == self.chosen for root in before))
+        self.check_bytes(conspect_export.publish(conspect_export.prepare(self.conspect_id, str(self.chosen))))
+        self.assertEqual(self.roots(), before)
+
+    def test_missing_foreign_disk_service_and_git_folders_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "существующую папку на локальном несъёмном диске"):
+            conspect_export.prepare(self.conspect_id, str(self.chosen / "нет такой"))
+        local = storage.check_local_path
+
+        def removable(path, **kwargs):     # выбранная папка — на съёмном или сетевом диске
+            if Path(path).is_relative_to(self.chosen):
+                raise ValueError("only local fixed drives are supported")
+            return local(path, **kwargs)
+
+        with patch.object(storage, "check_local_path", side_effect=removable):
+            with self.assertRaisesRegex(ValueError, "не сетевую, не съёмную"):
+                conspect_export.prepare(self.conspect_id, str(self.chosen))
+        service = paths.DATA_DIR / "jobs"
+        service.mkdir()
+        with self.assertRaisesRegex(ValueError, "служебных каталогов"):
+            conspect_export.prepare(self.conspect_id, str(service))
+        (self.chosen / ".git").mkdir()
+        with self.assertRaisesRegex(ValueError, "рабочей копии"):
+            conspect_export.prepare(self.conspect_id, str(self.chosen))
+        self.assertEqual(list(self.chosen.iterdir()), [self.chosen / ".git"])
+
+    def test_junction_instead_of_fallback_or_chosen_folder_is_refused(self):
+        outside = self.chosen / "снаружи"
+        outside.mkdir()
+        link = paths.DATA_DIR / conspect_export.FALLBACK
+        self.make_link(link, outside)
+        with self.unavailable(), self.assertRaisesRegex(ValueError, "ссылка"):
+            conspect_export.prepare(self.conspect_id)
+        with self.assertRaisesRegex(ValueError, "без ссылок"):
+            conspect_export.prepare(self.conspect_id, str(link))
+        self.drop_link(link)
+        with self.unavailable():
+            plan = conspect_export.prepare(self.conspect_id)
+        self.assertTrue(plan["fallback"])
+        self.make_link(link, outside)       # подмена между подтверждением и записью
+        with self.assertRaisesRegex(ValueError, "ссылка"):
+            conspect_export.publish(plan)
+        self.assertEqual(list(outside.iterdir()), [])
 
 if __name__ == "__main__":
     unittest.main()

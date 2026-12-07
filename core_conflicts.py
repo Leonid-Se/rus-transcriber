@@ -1029,9 +1029,10 @@ def _damaged_copies_warning(copies):
 
 
 def _not_written_warning(rows):
-    """Предупреждение о ревизиях, которые восстановление могло записать, но не записало (очередь pending).
+    """Предупреждение о ревизиях, которые восстановление могло записать, но не записало: ждут в очереди или встали
+    на файле, изменённом вне программы.
 
-    Конфликты и сбои, пришедшие из резерва, сюда не входят: они видны на экране конфликтов, как и раньше.
+    Конфликты, пришедшие из резерва, сюда не входят: они видны на экране конфликтов, как и раньше.
     Первая строка без путей и имён: её получает и агент."""
     if not rows:
         return []
@@ -1039,9 +1040,16 @@ def _not_written_warning(rows):
     return [f"Восстановлено, но не все файлы записей сформированы: записей — {count}, ревизий — {len(rows)}. "
             "Если файл занят другой программой или защищён от записи, закройте его или снимите защиту; затем "
             "запустите sync_recording_documents для записи или повторите действие с ней — файлы допишутся.",
-            *(f"- запись {row['recording_id']}, ревизия {row['document_revision']}: " +
-              ("файл занят другой программой или защищён от записи" if row["error_code"] == "busy"
-               else "ждёт предыдущую ревизию этой записи") for row in rows)]
+            *(f"- запись {row['recording_id']}, ревизия {row['document_revision']}: " + _not_written_reason(row)
+              for row in rows)]
+
+
+def _not_written_reason(row):
+    if row.get("state") == "conflict":
+        return "файл записи изменён вне программы — решите на экране конфликтов (rt.py screen)"
+    if row["error_code"] == "busy":
+        return "файл занят другой программой или защищён от записи"
+    return "ждёт предыдущую ревизию этой записи"
 
 
 def backup_destination_warning(destination):
@@ -1137,8 +1145,7 @@ def inspect_backup(backup_path):
     else:
         store = storage.open_snapshot_readonly(str(backup_path))
     try:
-        roots = [dict(row) for row in store.db.execute(
-            "SELECT root_id, path, requires_remap FROM allowed_roots ORDER BY path")]
+        roots = store.restore_locations()
         users = [dict(row) for row in store.db.execute(
             "SELECT user_id, display_name FROM local_users ORDER BY display_name")]
         recordings_count = store.db.execute("SELECT count(*) FROM recordings").fetchone()[0]
@@ -1516,7 +1523,7 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
                 storage.validate_copy(staged, allow_damaged_copies=True, live=False)
                 store = storage.open_store(staged)
                 installation_id = str(uuid.uuid4())
-                store.rebind_restored_copy(mapping, installation_id, user_id)
+                document_roots = store.rebind_restored_copy(mapping, installation_id, user_id)
             except (storage.StorageError, ValueError) as ex:
                 raise refused(f"восстановление не выполнено ({ex})") from ex
             unreadable = None
@@ -1533,18 +1540,29 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
             except _Refused as ex:
                 state["shm"] = state["shm"] or ex.shm
                 raise refused(str(ex)) from ex
-            state["roots"] = list(mapping.values())        # отсюда документы могут оказаться в новых корнях
+            state["roots"] = list(document_roots.values())        # отсюда документы могут оказаться в новых корнях
             try:
                 materialized = []
-                for root_id, path in mapping.items():
-                    materialized.extend(documents.materialize_pending(store, root_id, Path(path)))
+                carried = {tuple(row) for row in store.db.execute(          # конфликты из резерва — экран конфликтов
+                    "SELECT recording_id, document_revision FROM document_outbox WHERE state='conflict'")}
+                for root_id, path in document_roots.items():
+                    root = Path(path)
+                    if not os.path.lexists(root):
+                        documents.checked_root(root.parent)
+                        root.mkdir(exist_ok=True)
+                    materialized.extend(documents.materialize_pending(store, root_id, documents.checked_root(root)))
                 # PR 5б-2: занятый или защищённый от записи файл не обрывает восстановление — называем, что осталось
                 not_written = [dict(row) for row in store.db.execute(
-                    "SELECT recording_id, document_revision, error_code FROM document_outbox "
-                    "WHERE state = 'pending' ORDER BY recording_id, document_revision")]
+                    "SELECT recording_id, document_revision, state, error_code FROM document_outbox "
+                    "WHERE state IN ('pending', 'conflict') ORDER BY recording_id, document_revision")
+                    if (row["recording_id"], row["document_revision"]) not in carried]
+                # T356-10: аудио не копируется — назвать, у скольких записей его нет по новым путям
+                audio = [row[0] for row in store.db.execute(
+                    "SELECT location FROM recordings WHERE audio_root_id IS NOT NULL")]
+                audio_missing = sum(not os.path.isfile(location) for location in audio)
                 # копия ещё открыта на запись (store): живое чтение видит записанное в её -wal (БД-2)
                 validation = storage.validate_copy(staged, allow_damaged_copies=True, live=True)
-            except (storage.StorageError, ValueError) as ex:
+            except (OSError, storage.StorageError, ValueError) as ex:
                 raise refused(f"восстановление не выполнено ({ex}); прежняя база на месте") from ex
         finally:
             if store is not None:
@@ -1587,10 +1605,15 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
         warning.append(f"временное имя «{staged}» не убралось. Это не копия, а второе имя той же восстановленной "
                        "базы: не открывайте его ничем, пока работает программа, — иначе база испортится. Удалите "
                        "его после закрытия программы")
+    if audio_missing:
+        warning.insert(0, f"Аудио не найдено по новым путям у {audio_missing} из {len(audio)} записей. Программа "
+                       "аудио не копирует: положите файлы в восстановленные места аудио под прежними именами, иначе "
+                       "прослушивание и карточки этих записей не найдут звук.")
     warning = _not_written_warning(not_written) + _damaged_copies_warning(validation.get("damaged_copies")) + warning
     return {"destination": str(destination), "installation_id": installation_id,
             "previous_saved_as": previous_saved_as, "validation": validation,
-            "materialized": materialized, "not_written": not_written, **({"warning": warning} if warning else {})}
+            "materialized": materialized, "not_written": not_written, "audio_missing": audio_missing,
+            **({"warning": warning} if warning else {})}
 
 
 def find_recording_results(source_path):

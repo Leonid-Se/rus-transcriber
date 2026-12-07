@@ -981,6 +981,13 @@ def section_time_spans(sections, transcript):
     return spans
 
 
+def _with_audio_file(store, data):
+    """Подставить в данные свёртки полный путь к аудио: в снимке только имя, а дата шапки берётся из файла."""
+    audio = recordings.audio_file(store, data["recording_id"])
+    if audio is not None:
+        data["file"] = audio
+
+
 def _also_line(section, transcript):
     """Строка «См. также» с временем начала каждой отсылки раздела (версия 4); иначе пусто.
 
@@ -1559,6 +1566,7 @@ def _accept_model_result_once(store, request_id, result):
             for section, span in zip(accepted["sections"], spans))
     data = {**current["payload"], "recording_id": request["recording_id"],
             "source_revision": current["revision"]}
+    _with_audio_file(store, data)
     if _quotes_one_by_one(request["model_task"]):
         # Цитаты по одной: ответ не отклоняется из-за цитаты. Каждая ищется среди слов своего раздела;
         # не найденная или неоднозначная печатается без кавычек с пометкой, а задевшая место разбора
@@ -1919,6 +1927,7 @@ def _save_repair(store, request, run_id, meta, answers):
         raise storage.Conflict("свёртка изменилась, пока модель отвечала; исправление не записано")
     data = {**current["payload"], "recording_id": request["recording_id"], "source_revision": current["revision"],
             "review": snapshots["review"]["payload"].get("review", [])}
+    _with_audio_file(store, data)
     new, counts = _apply_quote_repair(saved["payload"], data, meta["ids"], answers)
     counts["left"] = meta["left"]
     if counts["fixed"] + counts["unquoted"] == 0:

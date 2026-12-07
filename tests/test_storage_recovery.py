@@ -1,8 +1,11 @@
+import atexit
 import hashlib
 import json
 import contextlib
+import datetime
 import io
 import sqlite3
+import shutil
 import os
 import subprocess
 import sys
@@ -11,6 +14,11 @@ import unittest
 import uuid
 from pathlib import Path
 from unittest import mock
+
+_TMP = tempfile.mkdtemp(prefix="rt-storage-recovery-")
+atexit.register(shutil.rmtree, _TMP, ignore_errors=True)
+if "paths" not in sys.modules:
+    os.environ["RUS_TRANSCRIBER_DATA"] = _TMP
 
 import documents
 import storage
@@ -420,6 +428,251 @@ finally:
         self.assertEqual(public["applications"][0]["context"]["author_ref"]["user_id"], user2)
         self.assertEqual(public["applications"][1]["context"]["author_ref"]["user_id"], user3)
         self.assertEqual(public["answers"]["r"]["author_ref"], responder["author_ref"])
+
+    def test_nested_audio_places_keep_separate_document_roots_in_both_orders(self):
+        import recordings
+
+        for nested_first in (True, False):
+            parent = self.base / f"audio-{nested_first}"
+            nested = parent / "Meeting"
+            nested.mkdir(parents=True)
+            folders = (nested, parent, parent) if nested_first else (parent, nested, parent)
+            bindings = {}
+            for index, folder in enumerate(folders):
+                source = folder / f"audio-{index}.wav"
+                layout = recordings.document_layout(source)
+                layout["root"].mkdir()
+                root_id, paths = recordings.prepare_new_layout(self.store, layout["root"], layout["paths"])
+                self.store.create_recording_with_document(
+                    uid(), recordings.normalize_location(source), dict(self.transcript, file=source.name),
+                    self.review, uid(), self.ctx, root_id=root_id, generated_at="2026-12-06T00:00:00Z",
+                    document_paths=paths, audio_path=source)
+                place = self.store.db.execute("SELECT audio_place_id FROM allowed_roots WHERE root_id=?",
+                                              (root_id,)).fetchone()[0]
+                self.assertEqual(bindings.setdefault(folder, place), place)
+            self.assertNotEqual(bindings[parent], bindings[nested])
+
+    def test_bound_audio_follows_the_place_after_restore(self):
+        import autobackup
+        import core_conflicts
+        import recordings
+
+        place_path = self.base / "audio-place"
+        place_path.mkdir()
+        source = place_path / "Meeting.WAV"
+        source.write_bytes(b"synthetic audio")
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        document_root = self.store.register_root(layout["root"])
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=document_root, generated_at="2026-12-06T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
+        before = self.store.get_revision(self.rid, "transcript", 1)["payload_hash"]
+        content = autobackup.content_digest(self.store.db)
+        backup = self.base / "portable.sqlite3"
+        self.store.backup(backup)
+        destination = self.base / "other-place"
+        destination.mkdir()
+        copied_audio = destination / source.name
+        copied_audio.write_bytes(source.read_bytes())
+        unused_root = self.base / "new-documents"
+        unused_root.mkdir()
+        roots = core_conflicts.inspect_backup(backup)["roots"]
+        [place] = [row for row in roots if row["kind"] == "audio"]
+        restored_db = self.base / "restored.sqlite3"
+        core_conflicts.restore_from_backup(backup, restored_db, {place["root_id"]: destination,
+                                                               self.root_id: unused_root},
+                                          self.ctx["author_ref"]["user_id"], replace=False)
+        with contextlib.closing(storage.open_store(restored_db)) as restored:
+            self.assertEqual([row["recording_id"] for row in recordings.find_recordings(restored, copied_audio)],
+                             [self.rid])
+            self.assertEqual(recordings.find_recordings(restored, source), [])
+            self.assertEqual(Path(recordings.load_recording(restored, self.rid)["file"]).name, source.name)
+            self.assertEqual(Path(recordings.load_recording(restored, self.rid)["file"]).read_bytes(),
+                             source.read_bytes())
+            snapshot = restored.get_revision(self.rid, "transcript", 1)
+            self.assertEqual(snapshot["payload"]["file"], source.name)
+            self.assertEqual(snapshot["payload_hash"], before)
+            result = destination / layout["root"].name / layout["paths"]["md"]
+            self.assertEqual(result.read_bytes(), restored.get_document(self.rid, 1)["md"])
+            self.assertEqual(autobackup.content_digest(restored.db), content)
+
+    def test_wizard_defaults_warn_that_audio_is_not_copied(self):
+        # T356-10: по Enter мастер создаёт пустое место аудио; он предупреждает об этом и в итоге называет,
+        # у скольких записей аудио по новым путям нет. Аудио мастер не копирует.
+        import recordings
+        import rt
+        from types import SimpleNamespace
+
+        place_path = self.base / "audio-place"
+        place_path.mkdir()
+        source = place_path / "Meeting.wav"
+        source.write_bytes(b"synthetic audio")
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        document_root = self.store.register_root(layout["root"])
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=document_root, generated_at="2026-12-07T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
+        backup = self.base / "portable.sqlite3"
+        self.store.backup(backup)
+        prompts = []
+
+        def answer(prompt):
+            prompts.append(prompt)
+            if "[да/нет]" in prompt:
+                return "да"
+            return "1" if "номер" in prompt else ""      # Enter — путь по умолчанию «…-restored»
+
+        args = SimpleNamespace(backup=str(backup), dest=str(self.base / "restored.sqlite3"), root=[])
+        errors, shown = io.StringIO(), []
+        with mock.patch.object(rt, "ask", side_effect=answer), mock.patch.object(rt, "log"),                 mock.patch.object(rt, "human_ok", side_effect=lambda lines, *_: shown.extend(lines) or True),                 mock.patch.object(rt, "out") as out, contextlib.redirect_stderr(errors):
+            self.assertEqual(rt.cmd_db_restore(args), 0)
+        restored_place = Path(str(place_path) + "-restored")
+        self.assertEqual(list(restored_place.glob("*.wav")), [])
+        self.assertTrue(any("места аудио" in prompt for prompt in prompts))
+        said = errors.getvalue()
+        self.assertIn(f"Папка «{restored_place}» для места аудио будет пустой", said)
+        self.assertIn(rt.AUDIO_NOT_COPIED, shown)
+        self.assertEqual(out.call_args.args[0]["audio_missing"], 1)
+        self.assertIn("Аудио не найдено по новым путям у 1 из 1 записей", said)
+        self.assertTrue(source.exists())
+
+    def test_model_step_header_dates_audio_from_its_place(self):
+        # F356-1: в снимке стенограммы только имя аудио; модельный шаг берёт полный путь из места аудио,
+        # иначе шапка свёртки теряет дату файла аудио.
+        import conspect
+        import recordings
+        import workflow
+
+        place_path = self.base / "audio-place"
+        place_path.mkdir()
+        source = place_path / "Meeting.wav"
+        source.write_bytes(b"synthetic audio")
+        os.utime(source, (1767225600, 1767225600))          # 2026-01-01 по UTC
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        document_root = self.store.register_root(layout["root"])
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=document_root, generated_at="2026-12-07T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
+        payload = self.store.get_current(self.rid)["transcript"]["payload"]
+        self.assertEqual(payload["file"], "Meeting.wav")
+        data = {**payload, "recording_id": self.rid}
+        workflow._with_audio_file(self.store, data)
+        self.assertEqual(data["file"], str(source))
+        expected = datetime.datetime.fromtimestamp(1767225600).strftime("%Y-%m-%d")
+        self.assertEqual(conspect._event_and_date(data), ("Meeting.wav", "Дата файла аудио: " + expected))
+
+    def test_restore_keeps_audio_place_at_same_path_and_refuses_real_nesting(self):
+        import core
+        # F356-2: аудио уже лежит в прежней папке (тот же компьютер или тот же путь на новом) — восстановление
+        # проходит, папка документов места сопоставляется сама себе. Вложение разных путей — отказ по-русски.
+        import core_conflicts
+        import recordings
+
+        place_path = self.base / "audio-place"
+        place_path.mkdir()
+        source = place_path / "Meeting.wav"
+        source.write_bytes(b"synthetic audio")
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        document_root = self.store.register_root(layout["root"])
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=document_root, generated_at="2026-12-07T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
+        documents.materialize_pending(self.store, document_root, layout["root"])
+        backup = self.base / "same-place.sqlite3"
+        self.store.backup(backup)
+        place_id = next(row["root_id"] for row in core.inspect_backup(backup)["roots"] if row["kind"] == "audio")
+        user = self.ctx["author_ref"]["user_id"]
+        other = self.base / "documents-restored"
+        other.mkdir()
+        with self.assertRaisesRegex(core.CoreError, "совпадают или вложены одна в другую"):
+            core_conflicts.restore_from_backup(backup, self.base / "nested.sqlite3",
+                                               {place_id: str(layout["root"]), self.root_id: str(other)},
+                                               user, replace=False)
+        self.assertFalse((self.base / "nested.sqlite3").exists())
+        result = core_conflicts.restore_from_backup(backup, self.base / "same.sqlite3",
+                                                    {place_id: str(place_path), self.root_id: str(other)},
+                                                    user, replace=False)
+        self.assertEqual(result["audio_missing"], 0)
+        restored = storage.open_store(self.base / "same.sqlite3")
+        try:
+            self.assertEqual(recordings.audio_file(restored, self.rid), str(source))
+        finally:
+            restored.close()
+        self.assertEqual(source.read_bytes(), b"synthetic audio")
+
+    def test_restore_in_place_keeps_written_revisions_without_false_conflicts(self):
+        # S356-1: восстановление в прежнее место (F356-2) у записи и свёртки с двумя ревизиями. На диске уже последняя
+        # ревизия; записанные ревизии не встают в очередь снова, поэтому ложного конфликта нет.
+        import core
+        import core_conflicts
+        import recordings
+
+        place_path = self.base / "audio-place"
+        place_path.mkdir()
+        source = place_path / "Meeting.wav"
+        source.write_bytes(b"synthetic audio")
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        document_root = self.store.register_root(layout["root"])
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=document_root, generated_at="2026-12-07T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
+        self.store.commit_change_with_document(
+            self.rid, {"source_revision": 1, "review_revision": 1}, uid(), self.ctx,
+            transcript=dict(self.transcript, file=source.name, title="два"), review=self.review,
+            root_id=document_root, generated_at="2026-12-07T00:01:00Z")
+        documents.materialize_pending(self.store, document_root, layout["root"])
+        conspect_id = uid()
+        for revision, text in ((None, "первая"), (1, "вторая")):
+            payload = {"text": text}
+            self.store.save_conspect(
+                self.rid, conspect_id, "Краткий", 2, revision, payload,
+                json.dumps(payload, ensure_ascii=False).encode("utf-8"), text.encode("utf-8"),
+                "Краткий.conspect.json", "Краткий.conspect.md", document_root, uid(), self.ctx)
+        recordings.materialize_conspects(self.store, self.rid)
+        before = {path.name: path.read_bytes() for path in layout["root"].rglob("*") if path.is_file()}
+        self.assertEqual(before["Краткий.conspect.md"], "вторая".encode("utf-8"))
+        backup = self.base / "two-revisions.sqlite3"
+        self.store.backup(backup)
+        place_id = next(row["root_id"] for row in core.inspect_backup(backup)["roots"] if row["kind"] == "audio")
+        other = self.base / "documents-restored"
+        other.mkdir()
+        result = core_conflicts.restore_from_backup(
+            backup, self.base / "same.sqlite3", {place_id: str(place_path), self.root_id: str(other)},
+            self.ctx["author_ref"]["user_id"], replace=False)
+        self.assertEqual(result["not_written"], [])
+        restored = storage.open_store(self.base / "same.sqlite3")
+        try:
+            self.assertEqual(recordings.materialize_conspects(restored, self.rid), [])
+            for table in ("document_outbox", "conspect_outbox"):
+                self.assertEqual(restored.db.execute(f"SELECT DISTINCT state FROM {table}").fetchall()[0][0],
+                                 "synced", table)
+            self.assertEqual(restored.db.execute("SELECT COUNT(*) FROM document_conflicts").fetchone()[0], 0)
+            self.assertEqual(restored.db.execute("SELECT COUNT(*) FROM conspect_conflicts").fetchone()[0], 0)
+        finally:
+            restored.close()
+        self.assertEqual({path.name: path.read_bytes() for path in layout["root"].rglob("*") if path.is_file()},
+                         before)
+        # Конфликт, возникший при самом восстановлении (файл правили вне программы), мастер называет в итоге.
+        edited = layout["root"] / layout["paths"]["md"]
+        edited.write_bytes(b"external edit")
+        result = core_conflicts.restore_from_backup(
+            backup, self.base / "edited.sqlite3", {place_id: str(place_path), self.root_id: str(other)},
+            self.ctx["author_ref"]["user_id"], replace=False)
+        self.assertEqual([(row["document_revision"], row["state"]) for row in result["not_written"]],
+                         [(2, "conflict")])
+        self.assertTrue(any(line.endswith("изменён вне программы — решите на экране конфликтов (rt.py screen)")
+                            for line in result["warning"]), result["warning"])
+        self.assertEqual(edited.read_bytes(), b"external edit")
 
     def test_backup_restore_requires_new_roots_and_installation(self):
         self.create()

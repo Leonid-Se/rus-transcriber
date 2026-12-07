@@ -74,6 +74,13 @@ class MirrorTests(unittest.TestCase):
     def launch(self, moment, **extra):
         return autobackup.start_daily(now=moment, tz=TZ, background=False, config={**self.config, **extra})
 
+    def run_mirror(self, moment):
+        self.assertTrue(self.folder.try_lock())
+        try:
+            return automirror.run(self.folder, self.config, moment, TZ)
+        finally:
+            self.folder.unlock()
+
     def auto_manifest(self):
         return json.loads(self.folder.manifest_path.read_text(encoding="utf-8"))
 
@@ -546,8 +553,9 @@ class MirrorTests(unittest.TestCase):
         self.assertEqual(len(before), 1)
         with mock.patch.object(storage, "open_snapshot_readonly", side_effect=OSError("не читается")):
             result = self.launch(local(monday + timedelta(days=1), 10, 0))
-        self.assertEqual((result["state"], result["mirror"], result.get("kind")),
-                         ("done_today", "failed", "unknown_base"), result)
+            mirror = self.run_mirror(local(monday + timedelta(days=1), 10, 0))
+        self.assertEqual(result, {"state": "failed", "kind": "unknown_base"})
+        self.assertEqual(mirror, {"mirror": "failed", "kind": "unknown_base"})
         self.assertEqual({p.name: storage._file_sha256(p) for p in self.mirror.iterdir()
                           if p.name.startswith("state-")}, before)
         result = self.launch(local(monday + timedelta(days=1), 11, 0))
@@ -572,7 +580,9 @@ class MirrorTests(unittest.TestCase):
         self.folder.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         with mock.patch.object(storage, "open_snapshot_readonly", side_effect=OSError("не читается")):
             result = self.launch(local(monday, 13, 0))
-        self.assertEqual((result["mirror"], result.get("kind")), ("failed", "unknown_base"), result)
+            mirror = self.run_mirror(local(monday, 13, 0))
+        self.assertEqual(result, {"state": "failed", "kind": "unknown_base"})
+        self.assertEqual(mirror, {"mirror": "failed", "kind": "unknown_base"})
         self.assertEqual(copy.read_bytes(), body)
         self.assertFalse((self.mirror / "suspect").exists() and list((self.mirror / "suspect").iterdir()))
         result = self.launch(local(monday, 14, 0))

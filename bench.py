@@ -1,6 +1,6 @@
 """Сравнивает варианты распознавания на вашей записи и записывает лучший в config.json.
 
-    .venv\\Scripts\\python.exe bench.py "C:\\путь\\к\\записи.mp3" --seconds 180
+    .venv\\Scripts\\python.exe app\\bench.py "C:\\путь\\к\\записи.mp3" --seconds 180   (из папки программы)
 
 Порядок проверки: сначала процессор, потом видеокарта, потом NPU (если он есть и поддерживает
 FP32). NPU Meteor Lake (Core Ultra Series 1) пропускается: он не умеет FP32 и считает GigaAM
@@ -1065,8 +1065,8 @@ def main():
 
         if any(r.get("cert_error") for r in results):
             lines += ["", "**Ошибки сертификата:** сервер моделей не прошёл проверку TLS. "
-                          f"Проверка и разовая ручная загрузка: {download_hint.DOC}; "
-                          "команды: `.venv\\Scripts\\python.exe download_hint.py`."]
+                          f"Проверка и разовая ручная загрузка: {download_hint.doc_path()}; "
+                          f"команды выведет запуск {download_hint.hint_command()}."]
 
         best_main_v = merge_variant(best_main, variants)
         best_ctc_v = merge_variant(best_ctc, variants)

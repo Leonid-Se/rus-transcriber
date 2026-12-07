@@ -438,12 +438,17 @@ class RunTests(Synthetic):
         self.module("test_leaks", "import os\nimport tempfile\nimport unittest\n\n\nclass T(unittest.TestCase):\n"
                                   "    def test_x(self):\n        fd, _ = tempfile.mkstemp()\n        os.close(fd)\n")
         self.module("test_clean")
-        code, text = self.run_launcher("--jobs", "2")
-        self.assertEqual(code, 0, text)
-        self.assertIn("предупреждение:", text)
-        code, text = self.run_launcher("--jobs", "2", "--strict-tmp")
+        # Git Bash задаёт TMPDIR, а tempfile берёт его раньше TEMP/TMP: файл группы не должен уйти туда мимо проверки
+        foreign = Path(tempfile.mkdtemp(prefix="rt-foreign-tmpdir-"))
+        self.addCleanup(shutil.rmtree, foreign, ignore_errors=True)
+        with mock.patch.dict(os.environ, {"TMPDIR": str(foreign)}):
+            code, text = self.run_launcher("--jobs", "2")
+            self.assertEqual(code, 0, text)
+            self.assertIn("предупреждение:", text)
+            code, text = self.run_launcher("--jobs", "2", "--strict-tmp")
         self.assertEqual(code, 1, text)
         self.assertIn("НАРУШЕНИЕ:", text)
+        self.assertEqual([], [p.name for p in foreign.iterdir() if p.name.startswith("tmp")])
 
     def test_tree_check_that_cannot_be_done_without_git_says_so_once_and_does_not_change_the_exit_code(self):
         self.module("test_a")

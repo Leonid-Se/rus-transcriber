@@ -20,10 +20,18 @@ urllib.error.URLError: ('Истек/не наступил срок действ�
 
 ## 1. Проверить сертификат сервера
 
-Из папки программы:
+Команды этого документа выполняются из папки программы (корня установки, где лежат `.venv`
+и `app`; при первой установке — папка `-Target`). Проверки сертификата в этом разделе не используют
+код программы и работают, даже если установка прервалась на пакетах и `app` ещё нет. Как и программа,
+они проверяют сертификат через хранилище Windows, если пакет `truststore` уже установлен.
+
+В клоне репозитория выполняйте команды из папки клона: вместо `.\.venv\Scripts\python.exe` —
+Python окружения, в котором стоят пакеты программы, вместо `.\app\download_hint.py` —
+`.\download_hint.py`. Путь клона в команды подставлять не нужно: `'app'` внутри команд раздела 3
+в клоне ничего не меняет, код программы находится из текущей папки.
 
 ```powershell
-.\.venv\Scripts\python.exe -c "import paths,ssl,socket; h='cdn.chatwm.opensmodel.sberdevices.ru'; ctx=ssl.create_default_context(); s=socket.create_connection((h,443),timeout=15); ss=ctx.wrap_socket(s,server_hostname=h); print('OK, действует до', ss.getpeercert()['notAfter'])"
+.\.venv\Scripts\python.exe -c "import importlib.util as u; u.find_spec('truststore') and __import__('truststore').inject_into_ssl(); import ssl,socket; h='cdn.chatwm.opensmodel.sberdevices.ru'; ctx=ssl.create_default_context(); s=socket.create_connection((h,443),timeout=15); ss=ctx.wrap_socket(s,server_hostname=h); print('OK, действует до', ss.getpeercert()['notAfter'])"
 ```
 
 Если сертификат просрочен, команда завершится ошибкой
@@ -49,7 +57,7 @@ urllib.error.URLError: ('Истек/не наступил срок действ�
 Быстрая проверка «продлили или нет» без скачивания файла:
 
 ```powershell
-.\.venv\Scripts\python.exe -c "import paths, urllib.request as u; r=u.urlopen(u.Request('https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/emo.ckpt', headers={'Range':'bytes=0-0'}), timeout=20); print(r.status)"
+.\.venv\Scripts\python.exe -c "import importlib.util as i; i.find_spec('truststore') and __import__('truststore').inject_into_ssl(); import urllib.request as u; r=u.urlopen(u.Request('https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/emo.ckpt', headers={'Range':'bytes=0-0'}), timeout=20); print(r.status)"
 ```
 
 Пока сертификат просрочен, команда падает с `CERTIFICATE_VERIFY_FAILED`.
@@ -67,7 +75,7 @@ urllib.error.URLError: ('Истек/не наступил срок действ�
 Готовые команды для вашей установки печатает модуль подсказки:
 
 ```powershell
-.\.venv\Scripts\python.exe download_hint.py
+.\.venv\Scripts\python.exe .\app\download_hint.py
 ```
 
 То же самое вручную (путь `$dst` поправьте, если ставили с `-Target`):
@@ -118,8 +126,8 @@ Get-FileHash "$dst\v3_e2e_rnnt.ckpt" -Algorithm MD5
 если файл повреждён):
 
 ```powershell
-.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, '.'); import paths, gigaam; gigaam.load_model('emo', download_root=str(paths.GIGAAM_DIR)); print('emo OK')"
-.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, '.'); import paths, gigaam; gigaam.load_model('v3_e2e_rnnt', download_root=str(paths.GIGAAM_DIR)); print('rnnt OK')"
+.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'app'); import paths, gigaam; gigaam.load_model('emo', download_root=str(paths.GIGAAM_DIR)); print('emo OK')"
+.\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'app'); import paths, gigaam; gigaam.load_model('v3_e2e_rnnt', download_root=str(paths.GIGAAM_DIR)); print('rnnt OK')"
 ```
 
 После этого эмоции и PyTorch-эталон в тесте скорости работают без скачивания
@@ -177,7 +185,7 @@ https://gu-st.ru/content/lending/russian_trusted_root_ca_pem.crt
 Подсказку с командами всегда можно получить так:
 
 ```powershell
-.\.venv\Scripts\python.exe download_hint.py
+.\.venv\Scripts\python.exe .\app\download_hint.py
 ```
 
 ## Ссылки

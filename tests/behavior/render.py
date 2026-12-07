@@ -22,7 +22,7 @@ from pathlib import Path
 if __name__ == "__main__":
     _SANDBOX = tempfile.mkdtemp(prefix="rt-behavior-")
     atexit.register(shutil.rmtree, _SANDBOX, ignore_errors=True)
-    for _name, _sub in (("RUS_TRANSCRIBER_DATA", "data"), ("TEMP", "temp"), ("TMP", "temp")):
+    for _name, _sub in (("RUS_TRANSCRIBER_DATA", "data"), ("TEMP", "temp"), ("TMP", "temp"), ("TMPDIR", "temp")):
         os.makedirs(os.path.join(_SANDBOX, _sub), exist_ok=True)
         os.environ[_name] = os.path.join(_SANDBOX, _sub)
     tempfile.tempdir = None                         # TEMP сменился: tempfile берёт папку заново

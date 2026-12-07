@@ -194,7 +194,7 @@ def transcribe(case, tag="eval", keep=False):
         if near.is_file():
             shutil.copy2(near, tmp / "audio" / near.name)
         env = {**os.environ, "PYTHONUTF8": "1", "RUS_TRANSCRIBER_DATA": str(data),
-               "TEMP": str(tmp / "tmp"), "TMP": str(tmp / "tmp")}
+               "TEMP": str(tmp / "tmp"), "TMP": str(tmp / "tmp"), "TMPDIR": str(tmp / "tmp")}
         r = _run([sys.executable, "-B", "-c", _PREPARE], env)
         lines = (r.stdout or "").strip().splitlines()
         if r.returncode != 0 or not lines:

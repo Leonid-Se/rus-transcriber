@@ -152,7 +152,7 @@ def _run_tests_sequential(timeout):
         data, temp = root / "data", root / "tmp"
         data.mkdir()
         temp.mkdir()
-        env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp),
+        env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp),
                    PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
         try:
             cmd = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"]
@@ -366,8 +366,7 @@ def run_database():
     в папке данных по умолчанию, а проверялась бы не та база."""
     paths_mod = sys.modules.get("paths")
     if paths_mod is None or not hasattr(paths_mod, "STATE_DB"):
-        return {"ok": True, "state": "not_checked",
-                "note": "база записей не проверялась: самопроверка запущена вне сервера и rt.py"}
+        return _database_presence()
     try:
         import autobackup
         import dbguard
@@ -376,6 +375,28 @@ def run_database():
         return report
     except Exception as ex:
         return {"ok": False, "error": f"{type(ex).__name__}: {ex}"[:300]}
+
+
+
+def _database_presence(here=None):
+    """Вне сервера и rt.py — только наличие базы по пути из паспорта установки, без импорта paths (он создал бы
+    каталоги). Паспорт есть лишь у установленной копии: там базу создал установщик, и её отсутствие — потеря,
+    которую обновление не исправляет. В клоне паспорта нет — база не проверяется."""
+    try:
+        import buildinfo
+        data = buildinfo.installed_data_dir(Path(here) if here is not None else HERE)
+    except Exception as ex:
+        return {"ok": False, "error": f"паспорт установки не прочитан: {type(ex).__name__}: {ex}"[:300]}
+    if data is None:
+        return {"ok": True, "state": "not_checked",
+                "note": "база записей не проверялась: самопроверка запущена вне сервера и rt.py"}
+    db = data / "state.sqlite3"                    # то же имя, что paths.STATE_DB
+    if db.is_file():
+        return {"ok": True, "state": "present",
+                "note": "база записей на месте; целостность проверяют сервер и rt.py db-init --check"}
+    return {"ok": False, "state": "missing",
+            "error": "базы записей нет в папке данных из паспорта установки. Установщик её не пересоздаёт: "
+                     "не запускайте обработку и восстановите базу из резерва (rt.py db-restore) или попросите помощи."}
 
 
 def run(version=None, tests=True, repo=True, morph=True, storage=True, database=True, runtime=True):

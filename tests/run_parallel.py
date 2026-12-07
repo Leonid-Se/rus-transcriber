@@ -240,7 +240,7 @@ def group_env(sandbox, tests_dir):
     data.mkdir(parents=True, exist_ok=True)
     # кэши моделей — тоже в песочнице: тесты не должны видеть кэш установленной программы (защита в глубину к №163)
     cache = Path(sandbox) / "cache"
-    env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp),
+    env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp),
                HF_HOME=str(cache / "huggingface"), TORCH_HOME=str(cache / "torch"),
                PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
                GIT_OPTIONAL_LOCKS="0")

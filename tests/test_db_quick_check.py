@@ -266,7 +266,8 @@ class QuickCheckTests(unittest.TestCase):
     def test_self_check_outside_program_does_not_import_paths(self):
         """K: установщик запускает selfcheck.py без RUS_TRANSCRIBER_DATA — paths не импортируется, база не та."""
         make_store(self.main)
-        with mock.patch.dict(sys.modules):
+        # папка без паспорта, как клон: в установленной копии иначе прочитался бы её настоящий паспорт
+        with mock.patch.dict(sys.modules), mock.patch.object(selfcheck, "HERE", self.base):
             del sys.modules["paths"]
             part = selfcheck.run_database()
             self.assertNotIn("paths", sys.modules)
@@ -275,7 +276,7 @@ class QuickCheckTests(unittest.TestCase):
 
     def test_damaged_text_names_the_restore_command(self):
         """J: на экране только создание резерва — текст ведёт к команде восстановления."""
-        self.assertIn("rt.py db-restore", dbguard.DAMAGED_TEXT)
+        self.assertIn(dbguard.buildinfo.program_hint("rt.py", "db-restore РЕЗЕРВ.sqlite3"), dbguard.DAMAGED_TEXT)
         self.assertNotIn("экран «Резерв состояния»", dbguard.DAMAGED_TEXT)
         # S264-3 (решение владельца 29.11.2026, «Честный текст»): кнопка резерва здесь не работает — сказано прямо
         self.assertIn("«Создать резерв»", dbguard.DAMAGED_TEXT)

@@ -30,5 +30,6 @@
    Локальные карточки доступны всегда через `start_review_page`; для голосового разбора включите `"review_local": true`.
 - Расшифровку можно запустить и без клиента: `python rt.py transcribe запись.mp3 --names "Анна, Борис" --group example`
   (статусы и отмена — `python rt.py status|cancel`). Прямой запуск `worker.py` — для отладки: без `--status` задача
-  не видна `rt.py status`/`cancel`, автор записи берётся из базы, `HF_TOKEN` должен быть в окружении. Новая запись
+  не видна `rt.py status`/`cancel`, автор записи берётся из базы, `HF_TOKEN` должен быть в окружении. В установленной копии
+  `rt.py` запускается из папки программы так: `.\.venv\Scripts\python.exe .\app\rt.py …`. Новая запись
   сохраняется только в базу записей: без базы и `worker.py`, и `rt.py transcribe` отказывают (`rt.py db-init`).

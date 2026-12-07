@@ -85,14 +85,32 @@ def certificate_hint(ex) -> str:
     if not is_certificate_error(text):
         return ""
     return (" Обнаружена ошибка проверки TLS-сертификата. Сначала проверьте хост "
-            f"и код ошибки по инструкции: {DOC}. Если это истёкший сертификат CDN GigaAM, "
-            "команды разовой загрузки: .\\.venv\\Scripts\\python.exe download_hint.py")
+            f"и код ошибки по инструкции: {doc_path()}. Если это истёкший сертификат CDN GigaAM, "
+            f"готовые команды разовой загрузки выведет запуск {hint_command()}")
 
 
 def _root(root=None) -> str:
     from buildinfo import installation_root
 
     return os.fspath(installation_root(Path(root) if root is not None else Path(__file__).resolve().parent))
+
+
+def _application(base) -> Path:
+    from buildinfo import application_dir
+
+    return application_dir(base)
+
+
+def doc_path(root=None) -> str:
+    """Абсолютный путь к инструкции: в установленной раскладке — внутри app."""
+    return os.fspath(_application(_root(root)) / DOC)
+
+
+def hint_command(root=None) -> str:
+    """Запуск печати подсказки для текста сообщения: терминал и команда с абсолютными путями."""
+    from buildinfo import program_hint
+
+    return program_hint("download_hint.py", root=root)
 
 
 def manual_download_script(root=None) -> str:
@@ -133,7 +151,7 @@ def check_script(root=None) -> str:
     base = _root(root)
     dst = os.path.join(base, "cache", "gigaam")
     py = os.path.join(base, ".venv", "Scripts", "python.exe")
-    application = (Path(base) / "app" if (Path(base) / "app" / "paths.py").is_file() else Path(base))
+    application = os.fspath(_application(base))     # там лежит paths.py
     lines = ["# суммы файлов"]
     for name, md5 in expected_hashes(root).items():
         lines.append(
@@ -143,10 +161,10 @@ def check_script(root=None) -> str:
     lines += [
         "",
         "# загрузка моделей (проверяет md5 ещё раз внутри пакета)",
-        f'& "{py}" -c "import sys; sys.path.insert(0, r\'{base}\'); '
+        f'& "{py}" -c "import sys; sys.path.insert(0, r\'{application}\'); '
         "import paths, gigaam; gigaam.load_model('emo', "
         "download_root=str(paths.GIGAAM_DIR)); print('emo OK')\"",
-        f'& "{py}" -c "import sys; sys.path.insert(0, r\'{base}\'); '
+        f'& "{py}" -c "import sys; sys.path.insert(0, r\'{application}\'); '
         "import paths, gigaam; gigaam.load_model('v3_e2e_rnnt', "
         "download_root=str(paths.GIGAAM_DIR)); print('rnnt OK')\"",
     ]
@@ -163,7 +181,7 @@ def print_instructions(root=None) -> None:
     print("2) Проверить суммы и загрузку моделей:")
     print(check_script(root))
     print()
-    print(f"Подробно, с проверкой сертификата и разбором других ошибок: {DOC}")
+    print(f"Подробно, с проверкой сертификата и разбором других ошибок: {doc_path(root)}")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ $global:FakeProcs = @()
 $base = Join-Path ([IO.Path]::GetTempPath()) ("upd-" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory $base | Out-Null
 $env:LOCALAPPDATA = Join-Path $base "local"; $env:APPDATA = Join-Path $base "roaming"; $env:USERPROFILE = $base
-$env:TEMP = Join-Path $base "temp"; $env:TMP = $env:TEMP
+$env:TEMP = Join-Path $base "temp"; $env:TMP = $env:TEMP; $env:TMPDIR = $env:TEMP
 foreach ($d in @($env:LOCALAPPDATA, $env:APPDATA, $env:TEMP)) { New-Item -ItemType Directory $d -Force | Out-Null }
 
 # ---------- помощники из install.ps1 ----------
@@ -23,11 +23,25 @@ $tokens = $null; $errs = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errs)
 Check "installer parses" (-not $errs)
 $wanted = @("Get-ProgramProcesses", "Split-ProgramProcesses", "Get-ServerVersion", "Get-SourceState",
-            "Get-OnnxPlan")
+            "Get-OnnxPlan", "Invoke-RerunHint")
 $defs = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) |
     Where-Object { $wanted -contains $_.Name })
 Check "helpers found" ($defs.Count -eq $wanted.Count)
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
+
+# команда повтора после сбоя ffmpeg: папки программы и данных сохраняются, токена нет
+$Target = "C:\Program Files\rt prog"; $DataDir = "D:\rt data"
+$bound = [ordered]@{ Token = "hf_secret"; SkipClaudeConfig = [switch]$true; SkipSelfCheck = [switch]$true
+                     Yes = [switch]$false; ExtraFiles = "Keep" }
+$hint = Invoke-RerunHint $bound
+Check "rerun: keeps target" ($hint.Contains('-Target "C:\Program Files\rt prog"'))
+Check "rerun: keeps data dir" ($hint.Contains('-DataDir "D:\rt data"'))
+Check "rerun: keeps given switches" ($hint.Contains(" -SkipClaudeConfig") -and $hint.Contains(" -SkipSelfCheck"))
+Check "rerun: keeps given values" ($hint.Contains(' -ExtraFiles "Keep"'))
+Check "rerun: no token" (-not $hint.Contains("hf_secret") -and -not $hint.Contains("-Token"))
+Check "rerun: switch given as false is dropped" (-not $hint.Contains("-Yes"))
+Check "rerun: nothing extra when not given" (-not (Invoke-RerunHint @{}).Contains("-Skip"))
+Remove-Variable Target, DataDir, bound
 
 # onnxruntime: переставлять только при необходимости
 $p = Get-OnnxPlan @{ "onnxruntime-openvino" = "1.24.1" } "1.24.1"

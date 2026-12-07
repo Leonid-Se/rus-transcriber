@@ -110,7 +110,7 @@ class ConfirmTests(unittest.TestCase):
         with cfg(), mock.patch.object(confirm, "dialog_available", return_value=False):
             with self.assertRaises(confirm.NotConfirmed) as cm:
                 confirm.require("Выгрузка группы", {"g": "a"}, ["Выгрузка"])
-            self.assertIn("rt.py approve", str(cm.exception))
+            self.assertIn(confirm.buildinfo.program_hint("rt.py", "approve"), str(cm.exception))
             key = confirm.key_of("Выгрузка группы", {"g": "a"})
             self.assertIn(key, confirm.pending_requests())
             # до approve разрешения нет

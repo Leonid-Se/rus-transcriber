@@ -122,6 +122,7 @@ class SelfCheck(unittest.TestCase):
         # из терминала тест, ждущий ответа человека, зависал бы: ввод тестам закрыт
         self.assertIs(seen["stdin"], selfcheck.subprocess.DEVNULL)
         self.assertEqual(env["TEMP"], env["TMP"])
+        self.assertEqual(env["TEMP"], env["TMPDIR"])         # Git Bash задаёт TMPDIR, tempfile берёт его первым
         self.assertEqual(env["PYTHONDONTWRITEBYTECODE"], "1")
         self.assertTrue(Path(env["RUS_TRANSCRIBER_DATA"]).is_relative_to(Path(env["TEMP"]).parent))
         self.assertFalse(Path(env["TEMP"]).exists())
@@ -361,6 +362,41 @@ class InstallerSelfCheckStepTests(unittest.TestCase):
         self.assertLess(error_at, step.index("} else {", error_at))
         self.assertLess(step.index("} else {", error_at), counts_at)
         self.assertIn("самопроверка: $($t.error)", step)
+
+class DatabasePresenceTests(unittest.TestCase):
+    """Вне сервера и rt.py самопроверка видит отсутствие базы установленной копии по паспорту, без paths."""
+
+    def setUp(self):
+        self.data = Path(tempfile.mkdtemp(prefix="rt-presence-"))
+        self.addCleanup(shutil.rmtree, self.data, ignore_errors=True)
+
+    def presence(self, data=None, error=None):
+        with mock.patch.object(buildinfo, "installed_data_dir", return_value=data, side_effect=error):
+            return selfcheck._database_presence(self.data)
+
+    def test_clone_without_passport_is_not_checked(self):
+        part = self.presence(None)
+        self.assertTrue(part["ok"])
+        self.assertEqual("not_checked", part["state"])
+
+    def test_missing_database_of_an_installation_is_a_problem_without_paths(self):
+        part = self.presence(self.data)
+        self.assertFalse(part["ok"])
+        self.assertEqual("missing", part["state"])
+        self.assertIn("db-restore", part["error"])
+        self.assertNotIn(str(self.data), str(part))
+
+    def test_present_database_is_ok_and_not_opened(self):
+        (self.data / "state.sqlite3").write_bytes(b"")          # не база: файл только ищется, не открывается
+        part = self.presence(self.data)
+        self.assertTrue(part["ok"])
+        self.assertEqual("present", part["state"])
+
+    def test_unreadable_passport_is_a_problem(self):
+        part = self.presence(error=RuntimeError("паспорт недоступен"))
+        self.assertFalse(part["ok"])
+        self.assertIn("паспорт", part["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

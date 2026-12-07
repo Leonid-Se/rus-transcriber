@@ -4,11 +4,12 @@
 
 ### Карточки без ИИ-агента и без MCP-клиента
 
-В папке программы выполните в терминале (ЗАДАЧА — идентификатор готовой расшифровки):
+В папке программы (корне установки) выполните в терминале (ЗАДАЧА — идентификатор готовой расшифровки;
+в клоне репозитория — `python rt.py …` из папки клона):
 
 ```powershell
-.\.venv\Scripts\python.exe rt.py review-build ЗАДАЧА
-.\.venv\Scripts\python.exe rt.py review-page ЗАДАЧА
+.\.venv\Scripts\python.exe .\app\rt.py review-build ЗАДАЧА
+.\.venv\Scripts\python.exe .\app\rt.py review-page ЗАДАЧА
 ```
 
 Откройте возвращённый `url` в обычном браузере на этом компьютере. Интернет и установленный
@@ -77,7 +78,7 @@
 Вместо кнопки можно использовать команду:
 
 ```powershell
-.\.venv\Scripts\python.exe rt.py review-apply ЗАДАЧА
+.\.venv\Scripts\python.exe .\app\rt.py review-apply ЗАДАЧА
 ```
 
 Команда применяет ответы как человеческие и обновляет связанные цитаты; аудио не удаляет.

@@ -59,6 +59,7 @@ param(
     [switch]$KeepStaleFiles,
     [string]$ExtraFiles = "Show"
 )
+$LaunchParameters = $PSBoundParameters     # для команды повтора: параметры запуска как их задал человек
 $ErrorActionPreference = "Continue"
 # Windows PowerShell 5.1: без этого ConvertTo-Json пишет массивы как {"value":[...],"Count":n}
 Remove-TypeData System.Array -ErrorAction SilentlyContinue
@@ -73,7 +74,7 @@ function Fail($msg) {
 function Check($what) { if ($LASTEXITCODE -ne 0) { Fail "Ошибка на шаге: $what (код $LASTEXITCODE)" } }
 function Check-Pip($what) {
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "Если выше есть CERTIFICATE_VERIFY_FAILED / certificate has expired, см. инструкцию: $(Join-Path $AppDir 'docs\model-download-certificate.md')" -ForegroundColor Yellow
+        Write-Host "Если выше есть CERTIFICATE_VERIFY_FAILED / certificate has expired, см. инструкцию: $(Join-Path $Source 'docs\model-download-certificate.md')" -ForegroundColor Yellow
         if ($Target.Length -gt 80) {
             Write-Host "Если выше есть Errno 2 / No such file or directory, вероятная причина — длинный путь к папке программы ($($Target.Length) знаков): повторите с коротким -Target, например C:\rus-transcriber" -ForegroundColor Yellow
         }
@@ -210,8 +211,17 @@ function Update-SessionPath {
     }
     $env:PATH = $current
 }
-function Invoke-RerunHint {
-    return "  powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+function Invoke-RerunHint($bound = $LaunchParameters) {
+    # повтор с параметрами запуска; -Target и -DataDir — уже выбранные папки (без -DataDir чистая установка
+    # при повторе откажет); токен не выводится
+    $line = "  powershell -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Target `"$Target`" -DataDir `"$DataDir`""
+    foreach ($name in $bound.Keys) {
+        if (@("Target", "DataDir", "Token") -contains $name) { continue }
+        $value = $bound[$name]
+        if ($value -is [switch]) { if ($value) { $line += " -$name" } }
+        else { $line += " -$name `"$value`"" }
+    }
+    return $line
 }
 
 # ---------- где лежит конфиг приложения ИИ-агента (обычная установка или из Microsoft Store) ----------
@@ -1153,6 +1163,7 @@ if ($SkipSelfCheck) {
             if ($t.fallback) { Write-Host "  параллельный запуск тестов не удался, тесты прошли одним процессом: $($t.fallback)" -ForegroundColor DarkGray }
         }
         if ($sc.check_repo -and $sc.check_repo.partial) { Write-Host "  проверка файлов частичная: $($sc.check_repo.note)" -ForegroundColor DarkGray }
+        if ($sc.database -and -not $sc.database.ok) { Write-Host "  база записей: $($sc.database.error)" -ForegroundColor Yellow }
         # наблюдение: версии Python и SQLite на каждой машине в одном виде (то же — в runtime\runtime-info.json)
         $rt = $sc.runtime
         if ($rt) {

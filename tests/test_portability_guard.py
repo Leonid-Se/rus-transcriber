@@ -32,7 +32,7 @@ WORDS = re.compile(r"windll|msvcrt|winreg|creationflags|taskkill|powershell|Scri
 # Файлы, где такое есть сегодня (26.11.2026), и почему. Сокращает линия Linux/macOS.
 ALLOWED = {
     # рабочий код: окно без консоли, процессы, блокировки — кандидаты на osdeps.py
-    "buildinfo.py": "CREATE_NO_WINDOW у запуска git",
+    "buildinfo.py": "CREATE_NO_WINDOW у запуска git; команда человеку для PowerShell",
     "cloudpaths.py": "БД-8а: признаки облака и сети (FindFirstFileW, GetDriveTypeW, cldapi, winreg); вне Windows — "
                      "unknown, ветка Linux — к пилоту",
     "confirm.py": "окно подтверждения MessageBoxW, creationflags",
@@ -47,7 +47,6 @@ ALLOWED = {
     "workflow_page.py": "creationflags без условия (на POSIX ошибка)",
     "file_dialog.py": "окно выбора файла Windows: comdlg32 и user32 через ctypes (вне Windows отвечает пусто)",
     # тексты с путём .venv\Scripts
-    "bench.py": "подсказка с путём .venv\\Scripts",
     "download_hint.py": "команды PowerShell и путь .venv\\Scripts",
     # служебное и лаборатория
     "lab/lab_sandbox.py": "CREATE_NO_WINDOW",
@@ -58,6 +57,7 @@ ALLOWED = {
     "tests/test_cloudpaths.py": "подмена winreg в проверке ответов реестра (T272-1), только Windows",
     "tests/test_cloud_decisions.py": "GetShortPathNameW (ctypes.WinDLL) в проверке ключа папки для имён 8.3, только Windows",
     "tests/test_download_hint.py": "путь .venv\\Scripts в ожидаемом тексте",
+    "tests/test_buildinfo.py": "название PowerShell в ожидаемом тексте подсказки",
     "tests/test_move_data_guard.py": "поиск PowerShell для проверки tools/move_data.ps1 (пропускается без него)",
     "tests/test_install_layout.py": "вызов Windows PowerShell для проверки удаления программы",
     "tests/test_install_uninstall.py": "поиск PowerShell для install.ps1",

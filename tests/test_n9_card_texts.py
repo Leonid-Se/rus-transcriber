@@ -28,15 +28,16 @@ class NeighborDupWarningTests(six.Case):
         with files(two_speakers()) as (jp, md, version):
             self.save(jp, version, text=text)
             rep = core_apply.apply_answers(jp, md)
-            return rep, None, self.texts(jp)
+            return rep, review_pack.card_order(review_pack.manifest(jp)), self.texts(jp)
 
     def test_other_speaker_neighbor_word_is_written_with_warning(self):
-        rep, _, texts = self.answer("Борис: вот")
+        rep, numbers, texts = self.answer("Борис: вот")
         self.assertEqual(texts.count("вот"), 2, texts)          # вписано, как прежде
         (card,) = [c for c in rep["free_text"]["cards"] if c["id"] == "r1"]
         (warn,) = card["warnings"]
         self.assertIn("последнее слово ответа «вот»", warn)
-        self.assertIn("Анна, 2,00 с, карточка r2", warn)     # П1: соседнее слово — и его карточка
+        # П1: соседнее слово — и его карточка; T366-2: человеку — номером со страницы, не id места
+        self.assertIn(f"Анна, 2,00 с, карточка №{numbers['r2']}", warn)
         self.assertIn("будет вписано второй раз", warn)
         (done,) = card["warnings_done"]                          # отчёт «Применить» — итог, не прогноз
         self.assertIn("вписано второй раз", done)

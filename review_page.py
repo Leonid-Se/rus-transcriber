@@ -235,7 +235,7 @@ def apply_plan(json_path, markdown):
     decisions, drep = P.decisions(json_path)
     retry = {d.get("id") for d in decisions} | set(free)
     replace = set(drep.get("replace") or [])
-    numbers = {it.get("id"): n for n, it in enumerate(man.get("items") or [], 1)}
+    numbers = P.card_order(man)
     # T257b-4: решения нет не по выбору человека, а по отказу проверки decisions — та же причина, что даст «Применить»
     refused = {aid: (drep.get("source_conflict_why") or {}).get(aid) or drep.get("source_conflict")
                or P.OUTCOME_REASONS["source_conflict"] for aid in drep.get("source_conflict_ids") or []}

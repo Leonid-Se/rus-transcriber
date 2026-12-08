@@ -197,12 +197,12 @@ class Drafts(unittest.TestCase):
           api = localApi();
           const card1 = cardFor(it); type(noteOf(card1), "сверил");
           await send(it, {option: 1}, card1.querySelector(".state"));
-          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("нет предупреждения: " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка 1:")) throw Error("нет предупреждения: " + mode.textContent);
           const got = (rev) => ({id: "c1", version: "v1", kind: "option", option: 1, human_note: "сверил", ts: "t2", source: "local", ...(rev > 1 ? {rev} : {})});
           resolveLost({c1: got(2)});
-          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("другая редакция подтвердила: " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка 1:")) throw Error("другая редакция подтвердила: " + mode.textContent);
           resolveLost({c1: {...got(1), version: "v2"}});
-          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("другая версия пакета подтвердила: " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка 1:")) throw Error("другая версия пакета подтвердила: " + mode.textContent);
           resolveLost({c1: got(1)});
           if (mode.textContent !== "") throw Error("та же редакция не подтвердила: " + mode.textContent);
         ''')
@@ -226,7 +226,7 @@ class Drafts(unittest.TestCase):
           // «перезагрузка»: память страницы пуста, хранилище вкладки осталось
           cardCache.clear(); drafts.clear(); lostRecords.clear(); lostBanner = ""; mode.textContent = "";
           if (!restoreState()) throw Error("невыясненный исход не восстановлен");
-          if (!mode.textContent.startsWith("Карточка c1: Связь с программой оборвалась")) throw Error("нет предупреждения: " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка 1: Связь с программой оборвалась")) throw Error("нет предупреждения: " + mode.textContent);
           const reloaded = cardFor(it);
           if (freeOf(reloaded).value !== "набрано до перезагрузки" || noteOf(reloaded).value !== "заметка") throw Error("черновик не вернулся: " + freeOf(reloaded).value);
           // другая версия пакета — чужие черновики и предупреждения не нужны
@@ -259,7 +259,7 @@ class Drafts(unittest.TestCase):
           await send(it, {option: 1}, card1.querySelector(".state"));
           if (man.version !== "v2") throw Error("новый пакет не загружен: " + man.version);
           if (!lostRecords.has("c1")) throw Error("ответ нового пакета подтвердил отправленное: " + mode.textContent);
-          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("нет предупреждения: " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка 1:")) throw Error("нет предупреждения: " + mode.textContent);
         ''')
 
     def test_incomplete_manifest_keeps_pack_and_drafts(self):

@@ -100,6 +100,7 @@ from review_answers import (  # noqa: F401
     answer_states_of,
     answer_touches_words,
     apply_free,
+    card_order,
     card_rev,
     card_source_revision,
     confirms_check,
@@ -110,6 +111,7 @@ from review_answers import (  # noqa: F401
     manifest,
     mark_applied,
     match,
+    numbered,
     outcome_cause,
     outcome_why,
     over_applied,
@@ -895,7 +897,7 @@ def answer_guard(json_path, md, aid, answer):
     finally:
         store.close()
     if why:
-        return with_next_step(why, _place(current, aid), _card_number(man, aid))
+        return with_next_step(why, _place(current, aid), card_order(man).get(aid))
     if answer.get("kind") == "free" and aid not in _applied_map(state) and \
             free_outside_card(json_path, md, item, _place(current, aid), current, aid, state["answers"][aid]):
         return FREE_OUTSIDE
@@ -904,10 +906,6 @@ def answer_guard(json_path, md, aid, answer):
 
 def _place(data, aid):
     return next((r for r in (data or {}).get("review") or [] if r.get("id") == aid), None)
-
-
-def _card_number(man, aid):
-    return next((n for n, it in enumerate((man or {}).get("items") or [], 1) if it.get("id") == aid), None)
 
 
 def card_conditions(json_path, man=None):

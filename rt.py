@@ -490,7 +490,8 @@ def run(a):
     elif c == "read":
         print(core.read_transcript(a.job, a.fmt, a.offset, a.max_chars, a.extra))
     elif c == "review":
-        out(core.review_items(a.job, a.offset, a.limit, a.reasons, a.min_sec, a.brief, a.status, order=a.order))
+        out(core.with_card_order(a.job, core.review_items(a.job, a.offset, a.limit, a.reasons, a.min_sec, a.brief, a.status,
+                                                        order=a.order)))
     elif c == "hotspots":
         out(core.conversation_hotspots(a.job, a.limit, a.min_score))
     elif c == "review-build":
@@ -499,11 +500,11 @@ def run(a):
             items = json.loads(Path(a.items).read_text(encoding="utf-8-sig"))
             if not isinstance(items, list):
                 raise core.CoreError("Файл вопросов должен содержать JSON-массив")
-        out(core.build_review_pack(a.job, items, a.rebuild, a.minutes))
+        out(core.with_card_order(a.job, core.build_review_pack(a.job, items, a.rebuild, a.minutes)))
     elif c == "review-page":
         out(core.start_review_page(a.job, a.port))
     elif c == "review-apply":
-        out(core.apply_answers(a.job))
+        out(core.with_card_order(a.job, core.apply_answers(a.job)))
     elif c == "conspect-confirm":
         snapshot = core.describe_conspect_confirmation(a.job, a.name)
         return gated("Подтверждение проверки конспекта", [f"Конспект: {a.name}", f"Задача: {a.job}",
@@ -531,14 +532,14 @@ def run(a):
         lines = core.selected_conspect_confirmation_lines(a.job, a.name, snapshot, report, selections)
         return gated("Выбор места цитаты", lines, lambda: core.save_selected_conspect(snapshot, text, selections))
     elif c == "edit-span":
-        rep = core.edit_span(a.job, a.t1, a.t2, a.text, a.speaker, a.note, a.by)
+        rep = core.with_card_order(a.job, core.edit_span(a.job, a.t1, a.t2, a.text, a.speaker, a.note, a.by))
         if rep.get("written") is False:          # противоречие решению человека: не записано, карточка (PR 13б)
             print(rep["text"])
             out(rep)
             return 3
         out(rep)
     elif c == "reopen":
-        out(core.reopen_review(a.job, a.ids))
+        out(core.with_card_order(a.job, core.reopen_review(a.job, a.ids)))
     elif c == "cancel":
         out(core.cancel_job(a.job))
     elif c == "settings":

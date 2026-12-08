@@ -1686,7 +1686,7 @@ def prepare_answer_confirmation(recording_id, answer_ids):
         items = {item["id"]: item for item in manifest.get("items") or []}
         applied = review_pack._applied_map(state)
         conflicted = {item.get("id") for item in state.get("conflicts") or []}
-        lines = []
+        lines, numbers = [], review_pack.card_order(manifest)
         for ident in answer_ids:
             answer = state["answers"].get(ident)
             item = items.get(ident)
@@ -1715,7 +1715,7 @@ def prepare_answer_confirmation(recording_id, answer_ids):
             if (any(not isinstance(value, str) for value in values) or not text or
                     any(unicodedata.category(ch).startswith("C") for value in values for ch in value)):
                 raise core.CoreError("ответ нельзя полностью и однозначно показать для подтверждения")
-            detail = [f"{ident}: {question}; место: {source_text}",
+            detail = [f"Карточка №{numbers[ident]} ({ident}): {question}; место: {source_text}",
                       f"Ответ: {text}; действие: {decision}"]
             if any(len(line) > 200 for line in detail):
                 raise core.CoreError("ответ слишком длинный для полного подтверждения; используйте карточку")

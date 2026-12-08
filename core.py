@@ -1020,6 +1020,18 @@ def job_json(job_id):
     return s["json"], s.get("markdown")
 
 
+def with_card_order(job_id, obj):
+    """Что программа отдаёт агенту о карточках (MCP и rt.py), — с номером каждой карточки №N, видимым человеку на
+    странице (review_pack.numbered). Пакета нет или запись не найдена — obj без изменений."""
+    import review_pack
+    try:
+        jp, _ = job_json(job_id)
+        man = review_pack.manifest(jp) if jp else None
+    except (CoreError, OSError, ValueError):
+        man = None
+    return review_pack.numbered(obj, man) if man else obj
+
+
 # ---------- чтение стенограммы ----------
 def _text_only(s, key):
     """Только реплики с пометками ⟦…⟧ у нерешённых мест; служебные разделы — одной строкой."""

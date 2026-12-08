@@ -109,14 +109,14 @@ class LocalSave(unittest.TestCase):
             + "секунд будет обновляться сам: посмотрите, что показано на карточке.";
           if (reads !== 1) throw Error("список не перечитан: " + reads);
           if (shown.c1 !== want) throw Error("показано: " + shown.c1);
-          if (banner[banner.length - 1] !== "Карточка c1: " + want) throw Error("нет сообщения вверху страницы: " + banner);
+          if (banner[banner.length - 1] !== "Карточка 1: " + want) throw Error("нет сообщения вверху страницы: " + banner);
           if (want.includes("ответьте")) throw Error(want);
           if (stateEl.textContent.startsWith("Не сохранилось")) throw Error(stateEl.textContent);
           // исход не выяснился: список перечитывается ещё LOST_RECHECKS раз, потом «обновите страницу»
           await new Promise((done) => setTimeout(done, 150));
           if (reads !== 1 + LOST_RECHECKS) throw Error("повторных чтений: " + (reads - 1) + ", ожидалось " + LOST_RECHECKS);
           const gaveUp = "Связь с программой оборвалась — неизвестно, сохранился ли ответ. Обновите страницу и посмотрите, что показано на карточке.";
-          if (shown.c1 !== gaveUp || banner[banner.length - 1] !== "Карточка c1: " + gaveUp) throw Error("после предела попыток: " + shown.c1);
+          if (shown.c1 !== gaveUp || banner[banner.length - 1] !== "Карточка 1: " + gaveUp) throw Error("после предела попыток: " + shown.c1);
           // перечитать тоже не удалось
           global.fetch = async () => { throw new TypeError("Failed to fetch"); };
           await send(man.items[0], {option: 1}, stateEl);
@@ -145,7 +145,7 @@ class LocalSave(unittest.TestCase):
             return resp(200, {answers: c1state ? {c1: c1state} : {}});
           };
           api = localApi();
-          const mine = () => mode.textContent.startsWith("Карточка c1: Связь с программой оборвалась — неизвестно, сохранился ли ответ.");
+          const mine = () => mode.textContent.startsWith("Карточка 1: Связь с программой оборвалась — неизвестно, сохранился ли ответ.");
           await send(man.items[0], {option: 1}, stateEl);
           if (!mine()) throw Error("нет предупреждения: " + mode.textContent);
           await send(man.items[1], {option: 1}, stateEl);           // удачный ответ на другую карточку
@@ -272,7 +272,7 @@ class LocalSave(unittest.TestCase):
           await new Promise((done) => setTimeout(done, 150));
           const want = "Связь с программой оборвалась — неизвестно, сохранился ли ответ. Обновите страницу и посмотрите, что показано на карточке.";
           if (shown.c1 !== want) throw Error("на карточке: " + shown.c1);
-          if (mode.textContent !== "Карточка c1: " + want) throw Error("вверху страницы: " + mode.textContent);
+          if (mode.textContent !== "Карточка 1: " + want) throw Error("вверху страницы: " + mode.textContent);
         ''')
 
 
@@ -370,15 +370,15 @@ class LocalSave(unittest.TestCase):
           };
           api = localApi();
           await send(man.items[0], {option: 1}, stateWithNote);
-          if (!mode.textContent.startsWith("Карточка c1: Связь с программой оборвалась")) throw Error("нет предупреждения: " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка 1: Связь с программой оборвалась")) throw Error("нет предупреждения: " + mode.textContent);
           // тот же вариант, новая метка времени, но без примечания (чужая запись) — не наш ответ
           c1state = {id: "c1", version: "v1", kind: "option", option: 1, ts: "t2", source: "local"};
           await localApi().load();
-          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("вариант без примечания снял предупреждение: " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка 1:")) throw Error("вариант без примечания снял предупреждение: " + mode.textContent);
           // другое примечание — тоже не наш ответ
           c1state = {...c1state, human_note: "другое"};
           await localApi().load();
-          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("чужое примечание снял предупреждение: " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка 1:")) throw Error("чужое примечание снял предупреждение: " + mode.textContent);
           // наш вариант и наше примечание (после обрезки пробелов) — исход выяснен
           c1state = {...c1state, human_note: "сверил по записи"};
           await localApi().load();
@@ -386,7 +386,7 @@ class LocalSave(unittest.TestCase):
           // без примечания в запросе — совпадения варианта достаточно
           field.value = ""; c1state = null; answers = {};
           await send(man.items[0], {option: 1}, stateWithNote);
-          if (!mode.textContent.startsWith("Карточка c1:")) throw Error("нет предупреждения (2): " + mode.textContent);
+          if (!mode.textContent.startsWith("Карточка 1:")) throw Error("нет предупреждения (2): " + mode.textContent);
           c1state = {id: "c1", version: "v1", kind: "option", option: 1, ts: "t3", source: "local"};
           await localApi().load();
           if (mode.textContent !== "") throw Error("без примечания предупреждение не снято: " + mode.textContent);

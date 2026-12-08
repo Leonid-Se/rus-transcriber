@@ -74,7 +74,8 @@ rus-transcriber: расшифровка речи на этом компьюте�
    reasons/min_sec); build_review_pack → start_review_page (обычный локальный браузер, ИИ-агент не нужен)
    → apply_answers. Следующую порцию — тем же build_review_pack: она дописывается в открытый пакет записи в базе
    (полная пересборка — rebuild=true). Пакет не пересобирается, пока в нём есть ответы, ждущие «Применить»:
-   отказ называет карточки — попросите человека применить ответы. Облачные карточки необязательны; их ответы
+   отказ называет карточки — попросите человека применить ответы. Человеку называйте карточку только номером №N,
+   видимым на странице: card_no у карточки, card_numbers {rN: N} — для каждой карточки, названной в ответе программы; id rN — для вызовов программы. Облачные карточки необязательны; их ответы
    сначала передаются через import_answers; прямые решения — apply_review. Приоритет: слово человека > голосовой профиль > распознавание > эвристики.
    Не выбирайте за человека, кто говорит в спорном месте. Остатки после разбора (слово вне места, неверное
    число) — edit_span(job_id, t1, t2, text, speaker, by="claude") — правка агента, автор by обязателен; повторно решить место — reopen_review.
@@ -96,7 +97,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.07.2"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.08.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -644,7 +645,8 @@ def review_items(job_id: str, offset: int = 0, limit: int = 40, reasons: str = "
     Много мест — сначала brief=True, потом подробно только нужные. Разбирать по смыслу (вопрос педагога —
     ответ ребёнка, обращение по имени, род глагола), выбирая из имеющихся вариантов; решения — apply_review."""
     try:
-        return json.dumps(core.review_items(job_id, offset, limit, reasons, min_sec, brief, status, order=order),
+        return json.dumps(core.with_card_order(job_id, core.review_items(job_id, offset, limit, reasons, min_sec, brief,
+                                                                        status, order=order)),
                           ensure_ascii=False, indent=None if brief else 1)
     except core.CoreError as ex:
         return str(ex)
@@ -678,7 +680,7 @@ def edit_span(job_id: str, t1: float, t2: float, text: str, speaker: str = "", n
     сохраняют время); speaker — подписать отрезок этим участником (реплика делится); пустой text — удалить
     слова отрезка; на отрезке без слов text вставляется (speaker обязателен); на отрезке слов нескольких говорящих
     speaker тоже обязателен. Если правка меняет слово, решённое человеком (карточкой, «как есть» или его правкой
-    отрезка), ничего не записывается: первая строка ответа — «не записано: противоречие, карточка rN …», в JSON
+    отрезка), ничего не записывается: первая строка ответа — «не записано: противоречие, карточка rN …» (номер №N — в card_numbers), в JSON
     written=false, contradiction и card (added/updated/unchanged/pending; not_replaced — карточка не поставлена,
     повторите ту же правку); выбор делает человек на карточке этого
     места в открытом пакете. Места разбора внутри отрезка закрываются (в ответе resolved — только закрытые по
@@ -689,7 +691,7 @@ def edit_span(job_id: str, t1: float, t2: float, text: str, speaker: str = "", n
     try:
         if by == "human":
             return "Правку с авторством человека вносите через локальную карточку с подтверждением"
-        rep = core.edit_span(job_id, t1, t2, text, speaker, note, by)
+        rep = core.with_card_order(job_id, core.edit_span(job_id, t1, t2, text, speaker, note, by))
         body = json.dumps(rep, ensure_ascii=False, indent=1)
         # противоречие решению человека: первая строка прямо говорит, что ничего не записано (PR 13б)
         return rep["text"] + "\n" + body if rep.get("written") is False else body
@@ -702,7 +704,7 @@ def reopen_review(job_id: str, ids: str) -> str:
     """Снова открывает места разбора (решённые или оставленные человеку), например "r57,r88", — чтобы
     решить их заново через apply_review. Карточки пересобирать не нужно."""
     try:
-        return json.dumps(core.reopen_review(job_id, ids), ensure_ascii=False, indent=1)
+        return json.dumps(core.with_card_order(job_id, core.reopen_review(job_id, ids)), ensure_ascii=False, indent=1)
     except (core.CoreError, storage.StorageError) as ex:      # запись ревизии: исход недописанного файла словами
         return core.say_error(ex)
 
@@ -727,7 +729,7 @@ def apply_review(job_id: str, decisions: list[dict]) -> str:
     if not s or s.get("state") != "done" or "json" not in s:
         return "Расшифровка не найдена или ещё не готова"
     report = core.apply_review_files(s["json"], s["markdown"], decisions)
-    return json.dumps(report, ensure_ascii=False, indent=2)
+    return json.dumps(core.with_card_order(job_id, report), ensure_ascii=False, indent=2)
 
 
 def _read_limited_text(path, limit):
@@ -1273,9 +1275,10 @@ def build_review_pack(job_id: str, items: list[dict] | None = None, rebuild: boo
     pack (cards / shown / answers_applied), overflow_note, over_limit_note, next. Следующая порция — только после
     ответов на прежнюю и «Применить». Минуты — оценка труда, а не полнота: не говорите, что запись проверена."""
     try:
-        return json.dumps(core.build_review_pack(job_id, items, rebuild, minutes), ensure_ascii=False, indent=1)
+        rep = core.build_review_pack(job_id, items, rebuild, minutes)
+        return json.dumps(core.with_card_order(job_id, rep), ensure_ascii=False, indent=1)
     except (core.CoreError, storage.StorageError) as ex:      # состояние пакета пишется в запись
-        return core.say_error(ex)
+        return core.with_card_order(job_id, core.say_error(ex))
 
 
 @mcp.tool()
@@ -1295,13 +1298,14 @@ def review_pack_info(job_id: str, include_manifest: bool = False) -> str:
     for a in ans.get("answers", {}).values():
         src[a.get("source")] = src.get(a.get("source"), 0) + 1
     out = {"pack": str(pd), "version": man["version"], "items": len(man["items"]),
+           "cards": [{"id": it["id"], "t": it.get("t")} for it in man["items"]],
            "answered": len(ans.get("answers", {})), "by_source": src,
            "conflicts": len(ans.get("conflicts") or []), "rejected": len(ans.get("rejected") or []),
            "manifest_storage": "sqlite",
            "files": ["cards.html"] + [it["clip"] for it in man["items"] if it.get("clip")]}
     if include_manifest:
         out["manifest"] = man
-    return json.dumps(out, ensure_ascii=False, indent=1)
+    return json.dumps(P.numbered(out, man), ensure_ascii=False, indent=1)
 
 
 @mcp.tool()
@@ -1525,7 +1529,7 @@ def import_answers(job_id: str, answers: list[dict], source: str = "cloud") -> s
     jp, _ = _job_json(job_id)
     if not jp:
         return "Расшифровка не найдена или ещё не готова"
-    return json.dumps(P.add_answers(jp, answers, source), ensure_ascii=False, indent=1)
+    return json.dumps(core.with_card_order(job_id, P.add_answers(jp, answers, source)), ensure_ascii=False, indent=1)
 
 
 @mcp.tool()
@@ -1558,7 +1562,7 @@ def apply_answers(job_id: str, drop_audio: bool = False) -> str:
     rep = core.apply_answers(job_id)
     if drop_audio:
         rep["audio_removed"] = P.drop_audio(jp)
-    return json.dumps(rep, ensure_ascii=False, indent=1)
+    return json.dumps(core.with_card_order(job_id, rep), ensure_ascii=False, indent=1)
 
 
 def _speak(text):
@@ -1610,6 +1614,7 @@ def _listen_reply(seconds, job_id, item_id):
         out["answer"] = P.add_answers(jp, [{"id": item_id, "version": man["version"], "rev": P.card_rev(it),
                                             "text": text, "audio": str(wav), "heard": True}],
                                       "local", trusted_actor="human")
+        out = P.numbered(out, man)
     return json.dumps(out, ensure_ascii=False, indent=1)
 
 

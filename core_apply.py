@@ -376,7 +376,7 @@ def _apply_locked(jp, md, revision_conflicts=None):
     # К-В4 (решение владельца 1А, 26.11): новый не внёсся — при хранении в базе черновик карточки возвращается к
     # состоянию до снятия: прежний ответ на месте, новый сохранён и ждёт.
     replaced, rolled_back, paired = [], [], set()
-    numbers = {it.get("id"): n for n, it in enumerate((P.manifest(jp) or {}).get("items") or [], 1)}
+    numbers = P.card_order(P.manifest(jp))
     decision_of = {d.get("id"): d for d in decisions}
     for aid in [aid for aid in rep.get("replace") or [] if aid in decision_of or aid in free]:
         kept_draft = (copy.deepcopy(draft["data"]), copy.deepcopy(draft["state"]))

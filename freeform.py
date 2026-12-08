@@ -515,7 +515,7 @@ def _pause_answer(item, rep, flat, words, inside):
                 continue
             fields = dict(edge=edge, word=tok[1], speaker=w["_spk"] or "без подписи",
                           sec=f"{float(w['s']):.2f}".replace(".", ","),
-                          card=f", карточка {w['_card']}" if w.get("_card") and w["_card"] != item["id"] else "")
+                          card=f", карточка №{w['_card_no']}" if w.get("_card") and w["_card"] != item["id"] else "")
             warn.append((PAUSE_NEIGHBOR_DUP.format(**fields), PAUSE_NEIGHBOR_DUP_DONE.format(**fields)))
         if warn:
             rep["warnings"] = [x for x, _ in warn]            # предпросмотр: что произойдёт
@@ -885,16 +885,20 @@ def card_edits(item, answer, words, names, corpus=frozenset(), vocab_words=froze
 
 
 # ---------- 7. несколько карточек ----------
-def plan(manifest, answers, data, vocab_words=()):
+def plan(manifest, answers, data, vocab_words=(), numbers=None):
     """manifest — пакет; answers — {id: ответ} со свободным текстом (kind free/text) или «только имя».
     data — стенограмма. -> (правки слов, отчёт по карточкам, закрытые места {id: через}, конфликты)."""
     # Н-9, П1: у слова — открытое место, в которое оно входит (предупреждение о дубле называет его карточку)
-    card_of = {wid: r["id"] for r in data.get("review") or [] if T.place_open(r)
+    # T366-2: человек видит номер карточки №N (numbers — review_answers.card_order от вызывающего: импорт был бы кругом),
+    # не id места; место вне пакета не называется
+    numbers = numbers or {}
+    card_of = {wid: r["id"] for r in data.get("review") or [] if T.place_open(r) and r["id"] in numbers
                for wid in r.get("word_ids") or []}
     words = []
     for seg in data["segments"]:
         for w in seg.get("words") or []:
-            words.append({**w, "_spk": seg["speaker"], "_card": card_of.get(w.get("word_id"))})
+            card = card_of.get(w.get("word_id"))
+            words.append({**w, "_spk": seg["speaker"], "_card": card, "_card_no": numbers.get(card)})
     words.sort(key=lambda w: w["s"])
     names = [n for n in (data.get("speakers") or []) if n] or sorted({w["_spk"] for w in words})
     corpus = frozenset(norm(w["w"]) for w in words) | frozenset(

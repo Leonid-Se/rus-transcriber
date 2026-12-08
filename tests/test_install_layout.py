@@ -59,13 +59,13 @@ class InstallerLayoutTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell removal")
     def test_powershell_removes_only_approved_files_and_owned_environment(self):
         for path in (self.target / "runtime/base.bin", buildinfo.windows_venv_python(self.target).with_name("launcher.bin"),
-                     self.target / "cache/pip/download.bin"):
+                     self.target / "cache/runtime-dl/download.bin"):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"synthetic environment")
         self.install()
         report = install_layout.uninstall_report(self.target, self.data)
         self.assertIn("runtime/base.bin", report["files"])
-        self.assertIn("cache/pip/download.bin", report["files"])
+        self.assertIn("cache/runtime-dl/download.bin", report["files"])
         previous = self.target / "runtime/notes.txt"
         previous.write_text("keep", encoding="utf-8")
         modified = self.target / "app/buildinfo.py"
@@ -103,7 +103,7 @@ Remove-VerifiedInstallation $record
         self.assertEqual(modified.read_text(encoding="utf-8"), "# user edited after seeing the report")
         self.assertEqual(previous.read_text(encoding="utf-8"), "keep")
         self.assertFalse(operation.exists())
-        self.assertFalse((self.target / "cache/pip/download.bin").exists())
+        self.assertFalse((self.target / "cache/runtime-dl/download.bin").exists())
         self.assertFalse((self.target / ".venv").exists())
         self.assertFalse((self.target / "runtime/base.bin").exists())
 
@@ -247,6 +247,117 @@ Remove-VerifiedInstallation $record
         self.assertEqual(summary["environment_inventory_sha256"], buildinfo.file_hash(inventory))
         self.assertEqual([p.name for p in self.target.iterdir() if p.name.endswith(".tmp")], [])
         self.assertIn("runtime/python.exe", install_layout.uninstall_report(self.target, self.data)["files"])
+
+    SITE = ".venv/Lib/site-packages/"
+    RECORD = SITE + "synthetic-1.0.dist-info/RECORD"
+    PRUNED = (SITE + "pandas/tests/frame/test_a.py", SITE + "pandas/tests/__pycache__/x.pyc",
+              SITE + "onnx/backend/test/data/node/model.pb", SITE + "torch/include/c10/core.h",
+              SITE + "openvino/include/oneapi/tbb.h", SITE + "torch/lib/torch_cpu.lib", "cache/pip/http-v2/a/b")
+    KEPT = (SITE + "pandas/core/frame.py", SITE + "jinja2/tests.py", SITE + "torch/testing/_comparison.py",
+            SITE + "onnx/backend/test/loader/__init__.py", SITE + "torch/lib/torch_cpu.dll",
+            SITE + "torch/lib/include.lib/keep.txt", "runtime/Lib/test/test_x.py", "runtime/include/Python.h",
+            "cache/runtime-dl/python.nupkg", ".venv/Scripts/python.exe", "runtime/python.exe", RECORD)
+
+    def environment(self, names, *, by_pip=True):
+        """Synthetic files; those in site-packages enter the RECORD of one package unless by_pip is false."""
+        record = self.target.joinpath(*self.RECORD.split("/"))
+        for relative in names:
+            path = self.target.joinpath(*relative.split("/"))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if relative != self.RECORD:
+                path.write_text("synthetic", encoding="utf-8")
+            if by_pip and relative.startswith(self.SITE):
+                record.parent.mkdir(parents=True, exist_ok=True)
+                with record.open("a", encoding="utf-8", newline="") as rows:
+                    rows.write(relative[len(self.SITE):] + ",,\n")
+
+    def inventory_files(self):
+        inventory = self.target / install_layout.ENVIRONMENT_INVENTORY
+        return sorted(json.loads(inventory.read_text(encoding="utf-8"))["files"])
+
+    def test_inventory_leaves_out_what_the_program_never_reads(self):
+        self.environment(self.PRUNED + self.KEPT)
+        own = (self.SITE + "pandas/tests/notes.txt", self.SITE + "torch/include/local.h", self.SITE + "pkg/tests/a.py")
+        self.environment(own, by_pip=False)
+        summary = self.install()
+        inventory = self.target / install_layout.ENVIRONMENT_INVENTORY
+        self.assertEqual(summary["environment_inventory_sha256"], buildinfo.file_hash(inventory))
+        self.assertEqual(self.inventory_files(), sorted(self.KEPT + own))
+        for relative in self.PRUNED:
+            self.assertFalse(self.target.joinpath(*relative.split("/")).exists(), relative)
+        for folder in ("pandas/tests/frame", "openvino/include", "onnx/backend/test/data"):
+            self.assertFalse((self.target / self.SITE / folder).exists(), folder)
+        self.assertFalse((self.target / "cache/pip").exists())
+        self.assertTrue((self.target / self.SITE / "onnx/backend/test/loader").is_dir())
+
+    def test_an_unreadable_record_keeps_the_files_of_its_package(self):
+        self.environment(self.PRUNED + self.KEPT)
+        self.target.joinpath(*self.RECORD.split("/")).write_bytes(b"\xff\xfe not utf-8")
+        self.install()
+        self.assertEqual(self.inventory_files(), sorted(self.KEPT + self.PRUNED[:-1]))
+
+    def link_outside(self):
+        outside = self.root / "outside"
+        (outside / "tests").mkdir(parents=True)
+        (outside / "tests/user.txt").write_text("user", encoding="utf-8")
+        link = self.target / self.SITE / "zzz_last_package"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(link))
+            self.addCleanup(lambda: os.path.lexists(link) and os.rmdir(link))
+        else:
+            link.symlink_to(outside, target_is_directory=True)
+        return outside
+
+    def test_a_link_anywhere_in_the_environment_stops_before_any_removal(self):
+        self.environment(self.PRUNED + self.KEPT)
+        outside = self.link_outside()
+        buildinfo.stage_application(self.source, self.target)
+        with self.assertRaisesRegex(ValueError, "ссылка"):
+            install_layout.publish_installation(self.source, self.target, self.data)
+        for relative in self.PRUNED + self.KEPT:
+            self.assertTrue(self.target.joinpath(*relative.split("/")).exists(), relative)
+        self.assertEqual((outside / "tests/user.txt").read_text(encoding="utf-8"), "user")
+        self.assertFalse((self.target / install_layout.ENVIRONMENT_INVENTORY).exists())
+
+    def break_after_the_inventory(self, step):
+        buildinfo.stage_application(self.source, self.target)
+        with patch.object(install_layout, step, side_effect=PermissionError("power off")):
+            with self.assertRaises(PermissionError):
+                install_layout.publish_installation(self.source, self.target, self.data)
+        inventory = self.target / install_layout.ENVIRONMENT_INVENTORY
+        self.assertTrue(inventory.is_file())
+        return inventory
+
+    def test_a_retry_after_the_inventory_walks_the_environment_again(self):
+        """TIS-1: pip runs again on a retry; the inventory written before the break is replaced, also after the
+        new passport (break before the journal is closed)."""
+        for step in ("publish_root_files", "retire_previous_application"):
+            with self.subTest(step=step):
+                self.setUp()
+                self.environment(self.KEPT)
+                inventory = self.break_after_the_inventory(step)
+                added = (self.SITE + "pip/new.py", self.SITE + "pkg/tests/test_new.py", "cache/pip/http-v2/c")
+                self.environment(added)
+                summary = install_layout.publish_installation(self.source, self.target, self.data)
+                self.assertEqual(self.inventory_files(), sorted(self.KEPT + (self.SITE + "pip/new.py",)))
+                self.assertEqual(summary["environment_inventory_sha256"], buildinfo.file_hash(inventory))
+                self.assertEqual(buildinfo.read_install_manifest(self.target)["environment_inventory_sha256"],
+                                 buildinfo.file_hash(inventory))
+                self.assertFalse((self.target / self.SITE / "pkg/tests").exists())
+                self.assertFalse((self.target / buildinfo.INSTALL_OPERATION).exists())
+
+    def test_a_link_found_on_a_retry_keeps_the_previous_inventory(self):
+        """T365-1: the previous inventory goes only after the whole environment is walked."""
+        self.environment(self.KEPT + self.PRUNED[:1])
+        inventory = self.break_after_the_inventory("publish_root_files")
+        before = inventory.read_bytes()
+        self.environment(self.PRUNED[1:2])
+        self.link_outside()
+        with self.assertRaisesRegex(ValueError, "ссылка"):
+            install_layout.publish_installation(self.source, self.target, self.data)
+        self.assertEqual(inventory.read_bytes(), before)
+        self.assertTrue(self.target.joinpath(*self.PRUNED[1].split("/")).exists())
 
     def test_inventory_without_a_journal_hash_stays_foreign(self):
         for relative in ("runtime/python.exe", ".venv/Scripts/python.exe"):

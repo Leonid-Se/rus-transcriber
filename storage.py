@@ -69,6 +69,81 @@ CLOUD_DECISIONS_DDL = """CREATE TABLE cloud_decisions (
             how TEXT NOT NULL CHECK(how IN ('dialog', 'terminal', 'screen')),
             decided_at TEXT NOT NULL,
             PRIMARY KEY(scope, key))"""
+# Блок Р (Р1): ответы, решения и пространство — в v5 с первой рабочей установки, без будущей миграции.
+# Программа таблицы пока не использует (Р2+). Модель — docs/storage-contract-v1.md, «Ответы и решения разбора».
+# Пространство — круг людей; на обкатке одна строка «Основное», создаётся вместе с базой.
+WORKSPACES_DDL = """CREATE TABLE workspaces (
+            workspace_id TEXT PRIMARY KEY,
+            name TEXT NOT NULL CHECK(length(name) > 0),
+            created_at TEXT NOT NULL) STRICT"""
+# Ответ — предложение человека или клиента по месту разбора; только добавлением, без ревизии и без файлов.
+# seq — общий порядок записи для ответов и решений (Store._next_review_seq); отказы «нет в пакете» не хранятся.
+REVIEW_ANSWERS_DDL = """CREATE TABLE review_answers (
+            answer_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+            recording_id TEXT NOT NULL REFERENCES recordings(recording_id),
+            place_key TEXT NOT NULL CHECK(length(place_key) > 0),
+            place_uid TEXT NOT NULL,
+            pack_version TEXT NOT NULL,
+            card_rev INTEGER NOT NULL CHECK(card_rev >= 1),
+            card_fp TEXT NOT NULL,
+            seq INTEGER NOT NULL CHECK(seq >= 1),
+            payload TEXT NOT NULL,
+            note TEXT,
+            source TEXT NOT NULL CHECK(length(source) > 0),
+            author_user_id TEXT REFERENCES local_users(user_id),
+            author_kind TEXT NOT NULL,
+            state TEXT NOT NULL CHECK(state IN ('submitted', 'rejected')),
+            reject_reason TEXT,
+            supersedes_answer_id TEXT REFERENCES review_answers(answer_id),
+            chooses_answer_ids TEXT,
+            confirms_answer_id TEXT REFERENCES review_answers(answer_id),
+            show_seq INTEGER,
+            operation_id TEXT NOT NULL REFERENCES operations(operation_id),
+            created_at TEXT NOT NULL,
+            CHECK((state = 'rejected') = (reject_reason IS NOT NULL)),
+            UNIQUE(recording_id, seq),
+            UNIQUE(operation_id, place_key),
+            FOREIGN KEY(recording_id, show_seq) REFERENCES review_events(recording_id, seq)) STRICT"""
+REVIEW_ANSWERS_INDEX_DDL = "CREATE INDEX review_answers_by_place ON review_answers(recording_id, place_uid)"
+# Решение — что сделано с ответами места при «Применить», отмене, замене, «Не отменять», подтверждении и возврате
+# версии. place_key/place_uid пусты у строки restored (возврат версии касается всей записи).
+REVIEW_DECISIONS_DDL = """CREATE TABLE review_decisions (
+            decision_id TEXT PRIMARY KEY,
+            workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+            recording_id TEXT NOT NULL REFERENCES recordings(recording_id),
+            seq INTEGER NOT NULL CHECK(seq >= 1),
+            place_key TEXT,
+            place_uid TEXT,
+            kind TEXT NOT NULL CHECK(length(kind) > 0),
+            answer_ids TEXT NOT NULL,
+            outcome TEXT NOT NULL,
+            undo_snapshot TEXT,
+            operation_id TEXT NOT NULL REFERENCES operations(operation_id),
+            result_review_revision INTEGER,
+            restored_from_revision INTEGER,
+            supersedes_decision_id TEXT REFERENCES review_decisions(decision_id),
+            created_at TEXT NOT NULL,
+            CHECK((place_key IS NULL) = (place_uid IS NULL)),
+            CHECK((place_key IS NULL) = (kind = 'restored')),
+            UNIQUE(recording_id, seq),
+            FOREIGN KEY(recording_id, result_review_revision)
+                REFERENCES review_revisions(recording_id, revision) DEFERRABLE INITIALLY DEFERRED,
+            FOREIGN KEY(recording_id, restored_from_revision)
+                REFERENCES review_revisions(recording_id, revision) DEFERRABLE INITIALLY DEFERRED) STRICT"""
+REVIEW_DECISIONS_INDEX_DDL = "CREATE INDEX review_decisions_by_place ON review_decisions(recording_id, place_uid)"
+WORKSPACES_COLUMNS = frozenset(("workspace_id", "name", "created_at"))
+REVIEW_ANSWERS_COLUMNS = frozenset((
+    "answer_id", "workspace_id", "recording_id", "place_key", "place_uid", "pack_version", "card_rev", "card_fp",
+    "seq", "payload", "note", "source", "author_user_id", "author_kind", "state", "reject_reason",
+    "supersedes_answer_id", "chooses_answer_ids", "confirms_answer_id", "show_seq", "operation_id", "created_at"))
+REVIEW_DECISIONS_COLUMNS = frozenset((
+    "decision_id", "workspace_id", "recording_id", "seq", "place_key", "place_uid", "kind", "answer_ids", "outcome",
+    "undo_snapshot", "operation_id", "result_review_revision", "restored_from_revision", "supersedes_decision_id",
+    "created_at"))
+DEFAULT_WORKSPACE_NAME = "Основное"
+# Решения, которые не входят в итог снимка (undo.review_pack.decisions): отказы и пропуски «Применить» и возврат версии.
+DECISIONS_OUTSIDE_SNAPSHOT = frozenset(("attempt", "restored"))
 HYPOTHESIS_RUN_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{6}$")
 HYPOTHESIS_SOUND_RE = re.compile(r"^[0-9a-f]{12}$")
 
@@ -841,8 +916,10 @@ def _initialize_at(path, initial_display_name=None):
             created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
             UNIQUE(run_id, kind));
         """ + REVIEW_EVENTS_DDL + ";\n" + HYPOTHESES_DDL + ";\n" + HYPOTHESES_INDEX_DDL + ";\n"
-            + CLOUD_DECISIONS_DDL + ";")
+            + CLOUD_DECISIONS_DDL + ";\n" + WORKSPACES_DDL + ";\n" + REVIEW_ANSWERS_DDL + ";\n"
+            + REVIEW_ANSWERS_INDEX_DDL + ";\n" + REVIEW_DECISIONS_DDL + ";\n" + REVIEW_DECISIONS_INDEX_DDL + ";")
         db.execute("INSERT INTO store_meta VALUES (?, ?)", (str(uuid.uuid4()), SCHEMA_VERSION))
+        db.execute("INSERT INTO workspaces VALUES (?, ?, ?)", (str(uuid.uuid4()), DEFAULT_WORKSPACE_NAME, _now()))
         if initial_display_name is not None:
             user_id, installation_id = str(uuid.uuid4()), str(uuid.uuid4())
             now = _now()
@@ -945,7 +1022,8 @@ def _check_schema(db):
                 "conspect_file_locations", "conspect_conflicts", "workflow_requests",
                 "workflow_runs", "workflow_steps", "workflow_policy_versions", "workflow_assessments",
                 "workflow_verifications", "workflow_model_parts", "workflow_question_slots",
-                "review_events", "hypotheses", "cloud_decisions"}
+                "review_events", "hypotheses", "cloud_decisions", "workspaces", "review_answers",
+                "review_decisions"}
     try:
         rows = db.execute("SELECT schema_version FROM store_meta").fetchall()
         if len(rows) != 1 or rows[0][0] != SCHEMA_VERSION:
@@ -991,7 +1069,8 @@ def _check_schema(db):
             "workflow_steps": {"step_id", "run_id", "kind", "state", "result_json", "created_at", "updated_at"},
         }
         columns.update(review_events=REVIEW_EVENTS_COLUMNS, hypotheses=HYPOTHESES_COLUMNS,
-                       cloud_decisions=CLOUD_DECISIONS_COLUMNS)
+                       cloud_decisions=CLOUD_DECISIONS_COLUMNS, workspaces=WORKSPACES_COLUMNS,
+                       review_answers=REVIEW_ANSWERS_COLUMNS, review_decisions=REVIEW_DECISIONS_COLUMNS)
         blob_columns = {
             "transcript_revisions": ("payload",),
             "review_revisions": ("payload",),
@@ -1089,6 +1168,176 @@ def damaged_conflict_copies(db):
     return found
 
 
+def _id_list(value, *, allow_empty=True):
+    """JSON-список кодов (строк UUID) без повторов; иначе ValueError."""
+    if not isinstance(value, list) or (not value and not allow_empty) or len(set(value)) != len(value):
+        raise ValueError("expected list of ids")
+    for item in value:
+        _uuid(item)
+    return value
+
+
+def _text(value, field):
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field} must be non-empty text")
+
+
+def _revision_number(value, field):
+    if value is not None and (type(value) is not int or value < 1):
+        raise ValueError(f"{field} must be a positive integer")
+
+
+_ANSWER_REQUIRED = frozenset(("place_key", "place_uid", "pack_version", "card_rev", "card_fp", "payload", "source"))
+_ANSWER_OPTIONAL = frozenset(("note", "state", "reject_reason", "supersedes_answer_id", "chooses_answer_ids",
+                              "confirms_answer_id", "show_seq"))
+
+
+def _answer_row(item):
+    """Поля одной строки ответа от вызывающего (без кода, seq, автора, операции и времени — их ставит Store)."""
+    if not isinstance(item, dict) or not _ANSWER_REQUIRED <= set(item) <= _ANSWER_REQUIRED | _ANSWER_OPTIONAL:
+        raise ValueError("invalid review answer fields")
+    row = {key: item.get(key) for key in _ANSWER_REQUIRED | _ANSWER_OPTIONAL}
+    row["state"] = row["state"] if row["state"] is not None else "submitted"
+    for field in ("place_key", "pack_version", "card_fp", "source"):
+        _text(row[field], field)
+    _uuid(row["place_uid"])
+    if type(row["card_rev"]) is not int or row["card_rev"] < 1:
+        raise ValueError("card_rev must be a positive integer")
+    if not isinstance(row["payload"], dict):
+        raise ValueError("payload must be an object")
+    if row["note"] is not None and not isinstance(row["note"], str):
+        raise ValueError("note must be text")
+    if row["state"] not in ("submitted", "rejected"):
+        raise ValueError("invalid answer state")
+    if row["state"] == "rejected":
+        _text(row["reject_reason"], "reject_reason")
+    elif row["reject_reason"] is not None:
+        raise ValueError("reject_reason only for rejected answers")
+    for field in ("supersedes_answer_id", "confirms_answer_id"):
+        if row[field] is not None:
+            _uuid(row[field])
+    if row["chooses_answer_ids"] is not None:
+        _id_list(row["chooses_answer_ids"], allow_empty=False)
+    _revision_number(row["show_seq"], "show_seq")
+    return row
+
+
+_DECISION_REQUIRED = frozenset(("kind", "answer_ids", "outcome"))
+_DECISION_OPTIONAL = frozenset(("place_key", "place_uid", "undo_snapshot", "result_review_revision",
+                                "restored_from_revision", "supersedes_decision_id"))
+
+
+def _decision_row(item):
+    """Поля одной строки решения от вызывающего (без кода, seq, пространства, операции и времени)."""
+    if not isinstance(item, dict) or not _DECISION_REQUIRED <= set(item) <= _DECISION_REQUIRED | _DECISION_OPTIONAL:
+        raise ValueError("invalid review decision fields")
+    row = {key: item.get(key) for key in _DECISION_REQUIRED | _DECISION_OPTIONAL}
+    _text(row["kind"], "kind")
+    if (row["place_key"] is None) != (row["place_uid"] is None):
+        raise ValueError("place_key and place_uid go together")
+    if row["place_key"] is not None:
+        _text(row["place_key"], "place_key")
+        _uuid(row["place_uid"])
+    _id_list(row["answer_ids"])
+    if not isinstance(row["outcome"], dict):
+        raise ValueError("outcome must be an object")
+    _revision_number(row["result_review_revision"], "result_review_revision")
+    _revision_number(row["restored_from_revision"], "restored_from_revision")
+    if row["supersedes_decision_id"] is not None:
+        _uuid(row["supersedes_decision_id"])
+    if not _restored_rule(row["kind"], row["place_uid"], row["answer_ids"], row["result_review_revision"],
+                          row["restored_from_revision"]):
+        raise ValueError("only restored decision is without place; it has no answers and both revisions")
+    return row
+
+
+def _restored_rule(kind, place_uid, answer_ids, result_revision, restored_from):
+    """Без места — только строка restored (возврат версии касается всей записи); у неё нет ответов и указаны обе
+    ревизии. Остальные решения — всегда у места."""
+    if kind != "restored":
+        return place_uid is not None
+    return place_uid is None and not answer_ids and result_revision is not None and restored_from is not None
+
+
+def _check_review_rows(db, checker):
+    """Ответы, решения и итог в снимках разбора (блок Р, TR-10). Внешние ключи SQLite ссылки внутри JSON не проверяют,
+    поэтому они сверяются здесь: каждая ссылка есть, той же записи и того же места (place_uid) и раньше по общему seq
+    записи; итог снимка ссылается на решения той же записи, а в силе — последнее решение места из списка."""
+    if db.execute("SELECT count(*) FROM workspaces").fetchone()[0] < 1:
+        raise StorageError("workspace missing")
+    answers = {row["answer_id"]: row for row in db.execute("SELECT * FROM review_answers")}
+    decisions = {row["decision_id"]: row for row in db.execute("SELECT * FROM review_decisions")}
+
+    def linked(target, row, error):
+        if (target is None or target["recording_id"] != row["recording_id"] or
+                target["place_uid"] != row["place_uid"] or target["seq"] >= row["seq"]):
+            raise StorageError(error)
+
+    seqs = {}
+    for row in [*answers.values(), *decisions.values()]:
+        key = (row["recording_id"], row["seq"])
+        if key in seqs:
+            raise StorageError("review seq collision")
+        seqs[key] = row
+    for row in answers.values():
+        try:
+            _uuid(row["answer_id"])
+            _uuid(row["place_uid"])
+            if not isinstance(_loads(row["payload"]), dict):
+                raise ValueError("payload must be an object")
+            chosen = (None if row["chooses_answer_ids"] is None else
+                      _id_list(_loads(row["chooses_answer_ids"]), allow_empty=False))
+        except (ValueError, TypeError, StorageError) as exc:
+            raise StorageError("review answer is malformed") from exc
+        if row["author_kind"] not in ACTOR_KINDS or (
+                row["author_kind"] != "human" and row["author_user_id"] is not None):
+            raise StorageError("review answer author mismatch")
+        for ident in [row["supersedes_answer_id"], row["confirms_answer_id"], *(chosen or ())]:
+            if ident is not None:
+                linked(answers.get(ident), row, "review answer reference mismatch")
+    for row in decisions.values():
+        try:
+            _uuid(row["decision_id"])
+            if row["place_uid"] is not None:
+                _uuid(row["place_uid"])
+            answer_ids = _id_list(_loads(row["answer_ids"]))
+            if not isinstance(_loads(row["outcome"]), dict):
+                raise ValueError("outcome must be an object")
+            if row["undo_snapshot"] is not None:
+                _loads(row["undo_snapshot"])
+        except (ValueError, TypeError, StorageError) as exc:
+            raise StorageError("review decision is malformed") from exc
+        if not _restored_rule(row["kind"], row["place_uid"], answer_ids, row["result_review_revision"],
+                              row["restored_from_revision"]):
+            raise StorageError("restored decision mismatch")
+        for ident in answer_ids:
+            linked(answers.get(ident), row, "review decision reference mismatch")
+        if row["supersedes_decision_id"] is not None:
+            linked(decisions.get(row["supersedes_decision_id"]), row, "review decision reference mismatch")
+    for item in db.execute("SELECT recording_id, revision FROM review_revisions"):
+        payload = checker.get_revision(item["recording_id"], "review", item["revision"])["payload"]
+        pack = (payload.get("undo") or {}).get("review_pack") or {}
+        if "decisions" not in pack and "in_force" not in pack:
+            continue
+        try:
+            listed = _id_list(pack.get("decisions", []))
+            in_force = pack.get("in_force", {})
+            if not isinstance(in_force, dict):
+                raise ValueError("in_force must be an object")
+        except (ValueError, TypeError, StorageError) as exc:
+            raise StorageError("review snapshot decisions mismatch") from exc
+        last, previous = {}, 0
+        for ident in listed:
+            row = decisions.get(ident)
+            if (row is None or row["recording_id"] != item["recording_id"] or
+                    row["kind"] in DECISIONS_OUTSIDE_SNAPSHOT or row["seq"] <= previous):
+                raise StorageError("review snapshot decisions mismatch")
+            last[row["place_key"]], previous = ident, row["seq"]
+        for place_key, ident in in_force.items():
+            if last.get(place_key) != ident:
+                raise StorageError("review snapshot decisions mismatch")
+
+
 def validate_copy(path, *, allow_damaged_copies=False, live=False):
     """Проверка копии без записи и запуска восстановленных очередей.
 
@@ -1131,6 +1380,7 @@ def validate_copy(path, *, allow_damaged_copies=False, live=False):
                 raise StorageError("review event operation mismatch")
         if joined != db.execute("SELECT count(*) FROM review_events").fetchone()[0]:
             raise StorageError("review event without operation")
+        _check_review_rows(db, checker)
         for row in db.execute("SELECT record_json, size_bytes FROM hypotheses"):
             if not isinstance(_loads(row["record_json"]), dict):
                 raise StorageError("hypothesis record must be an object")
@@ -2122,6 +2372,127 @@ class Store:
         """События карточек записи из таблицы, по порядку записи."""
         return [_loads(row["event_json"]) for row in self.db.execute(
             "SELECT event_json FROM review_events WHERE recording_id=? ORDER BY seq", (recording_id,))]
+
+    # Блок Р (Р1): функции строк ответов и решений. Программа их пока не вызывает; логика места (действующий ответ,
+    # расхождение, выбор) — Р2+, в review_answers.
+
+    def workspace_id(self):
+        """Код пространства по умолчанию (на обкатке оно одно — «Основное», создано вместе с базой)."""
+        row = self.db.execute("SELECT workspace_id FROM workspaces ORDER BY created_at, rowid LIMIT 1").fetchone()
+        if row is None:
+            raise StorageError("workspace missing")
+        return row["workspace_id"]
+
+    def _next_review_seq(self, recording_id):
+        """Следующий общий seq записи для ответов и решений; вызывать внутри транзакции записи."""
+        return self.db.execute(
+            "SELECT 1 + max(COALESCE((SELECT MAX(seq) FROM review_answers WHERE recording_id=?), 0), "
+            "COALESCE((SELECT MAX(seq) FROM review_decisions WHERE recording_id=?), 0))",
+            (recording_id, recording_id)).fetchone()[0]
+
+    def _check_review_link(self, table, ident, recording_id, place_uid):
+        """Ссылка на ответ или решение — строка той же записи и того же места (place_uid); иначе ValueError."""
+        key = "answer_id" if table == "review_answers" else "decision_id"
+        row = self.db.execute(f"SELECT recording_id, place_uid FROM {table} WHERE {key}=?", (ident,)).fetchone()
+        if row is None or row["recording_id"] != recording_id or row["place_uid"] != place_uid:
+            raise ValueError("review reference outside the place")
+
+    def submit_review_answers(self, recording_id, answers, operation_id, context):
+        """Одна отправка ответов (план Р, 2.3): все строки — одной транзакцией и одной операцией review_answers, либо
+        ни одной. Повтор с тем же operation_id и теми же данными — прежний результат, с другими — Conflict. Два ответа
+        на одно место в одной отправке — отказ всей отправки. Автор и его вид — из контекста действия.
+        -> {"recording_id", "answer_ids", "seqs"}."""
+        _uuid(recording_id)
+        _uuid(operation_id)
+        _context(context)
+        if not isinstance(answers, list) or not answers:
+            raise ValueError("answers must be a non-empty list")
+        rows = [_answer_row(item) for item in answers]
+        if len({row["place_key"] for row in rows}) != len(rows):
+            raise ValueError("two answers for one place in one submission")
+        digest = _hash({"recording_id": recording_id, "answers": answers, "context": context})
+        with self._transaction():
+            replay = self._replay(operation_id, "review_answers", digest)
+            if replay is not None:
+                return replay
+            self._check_context_refs(context)
+            if not self.db.execute("SELECT 1 FROM recordings WHERE recording_id=?", (recording_id,)).fetchone():
+                raise KeyError(recording_id)
+            for row in rows:
+                for ident in [row["supersedes_answer_id"], row["confirms_answer_id"],
+                              *(row["chooses_answer_ids"] or ())]:
+                    if ident is not None:
+                        self._check_review_link("review_answers", ident, recording_id, row["place_uid"])
+                if row["show_seq"] is not None and not self.db.execute(
+                        "SELECT 1 FROM review_events WHERE recording_id=? AND seq=?",
+                        (recording_id, row["show_seq"])).fetchone():
+                    raise ValueError("unknown show_seq")
+            first = self._next_review_seq(recording_id)
+            ids = [str(uuid.uuid4()) for _ in rows]
+            seqs = list(range(first, first + len(rows)))
+            result = {"recording_id": recording_id, "answer_ids": ids, "seqs": seqs}
+            self._insert_operation(operation_id, "review_answers", digest, context, result)
+            workspace, now = self.workspace_id(), _now()
+            for ident, seq, row in zip(ids, seqs, rows):
+                chooses = row["chooses_answer_ids"]
+                self.db.execute(
+                    "INSERT INTO review_answers (answer_id, workspace_id, recording_id, place_key, place_uid, "
+                    "pack_version, card_rev, card_fp, seq, payload, note, source, author_user_id, author_kind, state, "
+                    "reject_reason, supersedes_answer_id, chooses_answer_ids, confirms_answer_id, show_seq, "
+                    "operation_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (ident, workspace, recording_id, row["place_key"], row["place_uid"], row["pack_version"],
+                     row["card_rev"], row["card_fp"], seq, _json(row["payload"]), row["note"], row["source"],
+                     context["author_ref"]["user_id"], context["actor_kind"], row["state"], row["reject_reason"],
+                     row["supersedes_answer_id"], None if chooses is None else _json(chooses),
+                     row["confirms_answer_id"], row["show_seq"], operation_id, now))
+            return result
+
+    def _insert_review_decision(self, recording_id, decision, operation_id):
+        """Строка решения внутри уже открытой транзакции записи: «Применить», отмена, замена, «Не отменять»,
+        подтверждение и возврат версии пишут её в той же транзакции, что и свою ревизию (план Р, 2.2; вызывающие — Р2+).
+        Операция operation_id уже записана. -> {"decision_id", "seq"}."""
+        if not self.db.in_transaction:
+            raise StorageError("review decision must be written inside a transaction")
+        _uuid(recording_id)
+        _uuid(operation_id)
+        row = _decision_row(decision)
+        for ident in row["answer_ids"]:
+            self._check_review_link("review_answers", ident, recording_id, row["place_uid"])
+        if row["supersedes_decision_id"] is not None:
+            self._check_review_link("review_decisions", row["supersedes_decision_id"], recording_id, row["place_uid"])
+        ident, seq = str(uuid.uuid4()), self._next_review_seq(recording_id)
+        self.db.execute(
+            "INSERT INTO review_decisions (decision_id, workspace_id, recording_id, seq, place_key, place_uid, kind, "
+            "answer_ids, outcome, undo_snapshot, operation_id, result_review_revision, restored_from_revision, "
+            "supersedes_decision_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ident, self.workspace_id(), recording_id, seq, row["place_key"], row["place_uid"], row["kind"],
+             _json(row["answer_ids"]), _json(row["outcome"]),
+             None if row["undo_snapshot"] is None else _json(row["undo_snapshot"]), operation_id,
+             row["result_review_revision"], row["restored_from_revision"], row["supersedes_decision_id"], _now()))
+        return {"decision_id": ident, "seq": seq}
+
+    def review_answer_rows(self, recording_id):
+        """Строки ответов записи по общему seq; JSON-поля (payload, chooses_answer_ids) разобраны."""
+        out = []
+        for row in self.db.execute("SELECT * FROM review_answers WHERE recording_id=? ORDER BY seq", (recording_id,)):
+            item = dict(row)
+            item["payload"] = _loads(item["payload"])
+            if item["chooses_answer_ids"] is not None:
+                item["chooses_answer_ids"] = _loads(item["chooses_answer_ids"])
+            out.append(item)
+        return out
+
+    def review_decision_rows(self, recording_id):
+        """Строки решений записи по общему seq; JSON-поля (answer_ids, outcome, undo_snapshot) разобраны."""
+        out = []
+        for row in self.db.execute("SELECT * FROM review_decisions WHERE recording_id=? ORDER BY seq",
+                                   (recording_id,)):
+            item = dict(row)
+            for field in ("answer_ids", "outcome", "undo_snapshot"):
+                if item[field] is not None:
+                    item[field] = _loads(item[field])
+            out.append(item)
+        return out
 
     def cloud_decision(self, scope, key):
         """Сохранённый ответ {scope, key, client, decision, basis, how, decided_at} или None."""

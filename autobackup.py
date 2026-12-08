@@ -97,7 +97,7 @@ NAME_RE = re.compile(r"^state-(\d{4}-\d{2}-\d{2})\.sqlite3$")
 ASIDE_RE = re.compile(r"^state-\d{4}-\d{2}-\d{2}\.sqlite3\.replaced-[0-9a-f]{32}$")
 SUSPECT_RE = re.compile(r"^state-\d{4}-\d{2}-\d{2}-[0-9a-f]{8}\.sqlite3$")
 COUNT_TABLES = ("recordings", "transcript_revisions", "review_revisions", "operations", "document_versions",
-                "conspect_revisions", "review_events")
+                "conspect_revisions", "review_events", "workspaces", "review_answers", "review_decisions")
 TIME_COLUMNS = (("operations", "created_at"), ("conspect_revisions", "created_at"),
                 ("review_events", "created_at"), ("materialization_events", "created_at"),
                 ("hypotheses", "created_at"), ("local_users", "created_at"), ("local_users", "updated_at"),
@@ -105,7 +105,10 @@ TIME_COLUMNS = (("operations", "created_at"), ("conspect_revisions", "created_at
                 ("workflow_policy_versions", "created_at"), ("workflow_assessments", "created_at"),
                 ("workflow_verifications", "created_at"), ("workflow_model_parts", "created_at"),
                 ("workflow_question_slots", "created_at"), ("workflow_runs", "created_at"),
-                ("workflow_runs", "updated_at"), ("workflow_steps", "created_at"), ("workflow_steps", "updated_at"))
+                ("workflow_runs", "updated_at"), ("workflow_steps", "created_at"), ("workflow_steps", "updated_at"),
+                ("review_answers", "created_at"), ("review_decisions", "created_at"))
+# workspaces.created_at не входит (число строк — входит): строка «Основное» создаётся вместе с базой, это не запись
+# данных (пустая база иначе получала бы «время последней записи» и имя первой копии по дню создания базы).
 # Строки, которые программа законно удаляет (очистка гипотез, cleanup_hypotheses): их время не участвует в сверке
 # «время откатилось» — иначе очистка последних гипотез выглядела бы потерей данных (находка j).
 REMOVABLE_TIME_COLUMNS = (("hypotheses", "created_at"),)

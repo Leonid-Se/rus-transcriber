@@ -1,11 +1,8 @@
 """Удаление и защиты install.ps1 на синтетических папках (нужен PowerShell: powershell.exe или pwsh)."""
 import hashlib
-import json
 import os
-import platform
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -28,19 +25,26 @@ def _shell():
 
 
 def _pinned_runtime():
-    """The private runtime the tests run on, when it is the pinned one (installed copy, owner's sandbox).
+    """The private runtime the tests run on, when the installer itself accepts it (installed copy, owner's sandbox).
 
-    Removal checks the private Python and its SQLite against runtime-versions.json, so a successful removal can
-    only be exercised with that exact runtime; CI's Python is another build."""
-    if os.name != "nt":
+    Removal re-checks the private Python with Test-RuntimeOk (versions, SQLite and the runtime-info.json passport
+    against runtime-versions.json). The same functions are asked here, so the test is run only on a runtime that
+    check passes, and a change of the passport format needs no edit of the test; CI's Python is another build."""
+    shell = _shell()
+    if os.name != "nt" or not shell:
         return None
-    spec = json.loads((INSTALL_ROOT / "runtime-versions.json").read_text(encoding="utf-8"))
-    versions = {item["name"]: item["version"] for item in spec["components"]}
     base = Path(sys.base_prefix)
-    if (platform.python_version() == versions["python"] and sqlite3.sqlite_version == versions["sqlite"]
-            and (base / "runtime-info.json").is_file() and (base / "python.exe").is_file()):
-        return base
-    return None
+    command = ("$ErrorActionPreference = 'Stop'; Import-Module $env:RT_MODULE; "
+               "$spec = Read-RuntimeSpec $env:RT_SPEC; "
+               "if (Test-RuntimeOk $env:RT_DIR $spec) { exit 0 } else { exit 3 }")
+    env = dict(os.environ, RT_MODULE=str(INSTALL_ROOT / "install-runtime.psm1"),
+               RT_SPEC=str(INSTALL_ROOT / "runtime-versions.json"), RT_DIR=str(base))
+    try:
+        result = subprocess.run([shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+                                stdin=subprocess.DEVNULL, capture_output=True, env=env, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return base if result.returncode == 0 else None
 
 
 @unittest.skipUnless(_shell(), "PowerShell не найден")

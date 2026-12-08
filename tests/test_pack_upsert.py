@@ -376,6 +376,29 @@ class CloudTests(Case):
             self.assertNotIn("audio", past["answer"])
 
 
+    def test_cloud_manifest_keeps_page_marks_without_paths(self):
+        """Различимость страниц (PD‑5): номер цвета и длительность записи уходят в облачный manifest; ключ (хэш пути,
+        O367-3) и имя папки данных (метка установки) остаются на ноутбуке."""
+        with files() as (jp, md, version):
+            man = review_pack.manifest(jp)
+            self.assertRegex(man["page_key"], r"^[0-9a-f]{12}$")
+            self.assertEqual(man["duration"], "00:00:30")
+            self.assertEqual(man["install_label"], settings.paths.DATA_DIR.name)
+            bundle = review_pack.cloud_bundle(jp)
+            raw = (review_pack.pack_dir(jp) / bundle["files"]["manifest.json"]).read_text(encoding="utf-8")
+            cloud = json.loads(raw)
+            self.assertEqual((cloud["page_color"], cloud["duration"]), (man["page_color"], "00:00:30"))
+            self.assertNotIn("install_label", cloud)
+            self.assertNotIn("page_key", cloud)
+            self.assertNotIn(man["page_key"], raw)
+            self.assertNotIn(settings.paths.DATA_DIR.name, raw)
+            self.assertIn(cloud["page_color"], range(review_pack.PAGE_COLORS))
+            review_pack.upsert_cards(jp, [question("r2", "дальнейшем")], why="тест")
+            after = review_pack.manifest(jp)
+            self.assertEqual((after["page_key"], after["page_color"]), (man["page_key"], man["page_color"]),
+                             "цвет меняется при дописывании")
+
+
 class OldPackTests(Case):
     def test_pack_without_rev_is_read_without_rewrite(self):
         """Тест 8: пакет до 13а (без rev, pack_rev, clips_dir) читается как rev 1 / pack_rev 0 без перезаписи."""

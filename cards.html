@@ -1,4 +1,5 @@
 <title>Разбор расшифровки</title>
+<link rel="icon" id="page-icon" href="data:,">
 <meta name="claude:viewport-fit-sides" content="cover">
 <style>
 /* Лента карточек: сводка сверху, одна колонка мест; у каждого — клип, реплика с местом, вопрос, варианты. */
@@ -104,9 +105,19 @@ audio{width:100%;height:36px}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 #list{display:grid;gap:12px}
 .empty{padding:28px 16px;text-align:center;color:var(--muted);border:1px dashed var(--line);border-radius:10px}
+/* Различимость страниц (08.12): цвет страницы — только метка (значок вкладки, полоска вверху, точка в полосе),
+   смысла не несёт; рамки карточек не трогает. Полоса после прокрутки — одна строка, не выше 32 px. */
+body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;background:var(--page,transparent);z-index:6}
+.pin{position:fixed;top:4px;left:0;right:0;z-index:5;height:28px;box-sizing:border-box;display:flex;align-items:center;gap:8px;padding:0 max(16px,env(safe-area-inset-left,0px));background:var(--surface);border-bottom:1px solid var(--line);font:500 .85rem/1 var(--f-body)}
+.pin[hidden]{display:none}
+.pin .dot{flex:none;width:10px;height:10px;border-radius:50%;background:var(--page,var(--muted))}
+.pin .name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pin .rest{flex:none;white-space:nowrap}
+.card{scroll-margin-top:44px}
 @media (prefers-reduced-motion: reduce){*{transition:none!important}}
 </style>
 
+<div class="pin" id="pin" hidden><i class="dot"></i><span class="name" id="pin-text"></span><span class="rest" id="pin-rest"></span></div>
 <div class="wrap">
   <header>
     <h1 id="title">Разбор расшифровки</h1>
@@ -1298,6 +1309,7 @@ audio{width:100%;height:36px}
     $("count").textContent = `${done} / ${man.items.length}`;
     $("apply").textContent = applyLabel();
     $("meter").style.width = `${man.items.length ? 100 * done / man.items.length : 0}%`;
+    if (typeof markPage === "function") markPage(man.items.length - done);
     const show = man.items.filter(it => showAll || needsAnswer(it));
     // фокус и позицию курсора возвращаем самому элементу (у поля примечания id нет, а замена узлов снимает фокус),
     // а если карточка пересобрана — элементу с тем же id
@@ -1418,9 +1430,56 @@ audio{width:100%;height:36px}
   }
 
   function header() {
-    $("title").textContent = "Разбор: " + (man.audio || "").replace(/\.[^.]+$/, "");
-    $("sub").textContent = `${man.items.length} мест · версия ${man.version}` + (man.pack_rev ? ` · карточки обновлялись: ${man.pack_rev}` : "") +
+    $("title").textContent = "Разбор: " + recordName();
+    const sub = $("sub");
+    sub.textContent = [man.recorded_at && man.recorded_at.split("-").reverse().join("."), durationText(man.duration), partLabel(),
+                       placesText(man.items.length), man.install_label].filter(Boolean).join(" · ");
+    sub.title = `Версия пакета ${man.version}` + (man.pack_rev ? ` · карточки обновлялись: ${man.pack_rev}` : "") +
       (LOCAL ? " · на этом компьютере" : " · облако");
+  }
+  // Различимость страниц (08.12, ops research/2026-12-08-pages-distinct, вариант «В», PD‑1…PD‑5): несколько открытых страниц
+  // различаются заголовком вкладки, строкой под заголовком, цветом-меткой и полосой после прокрутки. Цвет — номер page_color
+  // от сборщика пакета; без номера — из ключа пакета (page_key: хэш папки пакета, без путей); без ключа — по имени записи. AL367-1: шесть цветов, попарно далёких
+  // по тону (не меньше 40°), — две страницы различимы с одного взгляда; от цветов состояний тон отстоит не меньше чем на 15°.
+  const PAGE_COLORS = ["#8a7400", "#4a8c0f", "#0c8599", "#4c4cd6", "#9c36b5", "#d6336c"];
+  function placesText(n) {                    // AL367-2: «1 место», «3 места», «5 мест», «21 место»
+    const t = n % 100 >= 11 && n % 100 <= 14 ? "мест" : ["мест", "место", "места", "места", "места"][n % 10] || "мест";
+    return `${n} ${t}`;
+  }
+  function recordName() { return (man.audio || "").replace(/\.[^.]+$/, "") || "запись"; }
+  function partLabel() { return man.portion && man.portion.number ? `ч.${man.portion.number}` : ""; }
+  function durationText(d) {
+    const m = /^(\d+):(\d\d):(\d\d)$/.exec(d || "");
+    if (!m) return "";
+    const total = +m[1] * 60 + +m[2] + (+m[3] >= 30 ? 1 : 0), h = Math.floor(total / 60), min = total % 60;  // T367-3: 1:59:40 — «2 ч 00 мин»
+    return h ? `${h} ч ${String(min).padStart(2, "0")} мин` : `${Math.max(min, 1)} мин`;
+  }
+  function pageColor() {
+    // AL367-3: номер цвета выдаёт сборщик пакета — первый не занятый последними пакетами этой папки данных
+    if (Number.isInteger(man.page_color) && man.page_color >= 0) return PAGE_COLORS[man.page_color % PAGE_COLORS.length];
+    let h = 2166136261;                       // FNV-1a: один и тот же ключ — один и тот же цвет
+    for (const ch of String(man.page_key || recordName())) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619) >>> 0; }
+    return PAGE_COLORS[h % PAGE_COLORS.length];
+  }
+  function pageTitle(open) { return [partLabel(), recordName(), man.install_label, `${open} без ответа`].filter(Boolean).join(" · "); }
+  function markPage(open) {
+    document.title = pageTitle(open);
+    const color = pageColor();
+    if (document.documentElement && document.documentElement.style) document.documentElement.style.setProperty("--page", color);
+    const icon = $("page-icon"), letter = (recordName().match(/[\p{L}\p{N}]/u) || [""])[0].toUpperCase();
+    if (icon) icon.href = "data:image/svg+xml," + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">`
+      + `<rect width="32" height="32" rx="7" fill="${color}"/><text x="16" y="22.5" font-family="Arial,sans-serif" font-size="19" `
+      + `font-weight="700" text-anchor="middle" fill="#fff">${letter}</text></svg>`);
+    // T367-2: обрезается только название записи; метка папки данных и счётчик видны всегда
+    const pin = $("pin-text"), rest = $("pin-rest");
+    if (pin) pin.textContent = [partLabel(), recordName()].filter(Boolean).join(" · ");
+    if (rest) rest.textContent = [man.install_label, `${open} без ответа`].filter(Boolean).map(s => " · " + s).join("");
+  }
+  // полоса появляется, когда строка записи под заголовком ушла за верх экрана
+  function watchPin() {
+    if (typeof IntersectionObserver !== "function" || !$("pin") || !$("sub")) return;
+    new IntersectionObserver(([e]) => { $("pin").hidden = e.isIntersecting || e.boundingClientRect.top > 0; },
+                             {rootMargin: "-32px 0px 0px 0px"}).observe($("sub"));
   }
   // Карточки заменены или дописаны в том же пакете (или пакет пересобран): новый manifest; render перерисует
   // только изменённые и новые карточки.
@@ -1489,6 +1548,7 @@ audio{width:100%;height:36px}
       api = {voiceMode: null, async load() { return merge(); }, async answer() { throw new Error("ответы сохранить негде"); }, subscribe() {}};
       if (!man.applied) note("Сохранение ответов недоступно в этом просмотре: откройте страницу под своей учётной записью.", "warn");
     }
+    if (typeof watchPin === "function") watchPin();
     render();
   }
   start();

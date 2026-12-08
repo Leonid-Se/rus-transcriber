@@ -544,6 +544,67 @@ def build(json_path, items, base_url_note=None, portion=None):
         raise
 
 
+def _same_dir(a, b):
+    return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+
+
+def page_marks(data, pd):
+    """Различимость страниц карточек (08.12.2026, ops research/2026-12-08-pages-distinct, PD‑1, PD‑5) -> поля manifest:
+    page_key — ключ цвета страницы: хэш папки пакета (запись и установка), самого пути в manifest нет;
+    install_label — имя папки данных, если это не стандартная папка по фактическому пути (T367-1: нестандартная папка
+    с тем же именем тоже получает метку); две установки одной записи различимы текстом;
+    recorded_at (ГГГГ-ММ-ДД) и duration (ЧЧ:ММ:СС) — только если они уже есть в стенограмме, звук не читается."""
+    import buildinfo
+    import paths
+    out = {"page_key": hashlib.sha256(os.path.normcase(str(Path(pd).resolve())).encode("utf-8")).hexdigest()[:12]}
+    if paths.DATA_DIR.name and not _same_dir(paths.DATA_DIR, buildinfo.standard_data_directory()):
+        out["install_label"] = paths.DATA_DIR.name
+    recorded = data.get("recorded_at")
+    if isinstance(recorded, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", recorded.strip()[:10]):
+        out["recorded_at"] = recorded.strip()[:10]
+    duration = data.get("duration")
+    if isinstance(duration, str) and re.fullmatch(r"\d{1,3}:\d{2}:\d{2}", duration.strip()):
+        out["duration"] = duration.strip()
+    return out
+
+
+PAGE_COLORS = 6                       # длина PAGE_COLORS в cards.html
+PAGE_COLORS_FILE = "review-page-colors.json"
+
+
+def page_color(old_man, page_key):
+    """AL367-3: номер цвета страницы (0…PAGE_COLORS-1) — при сборке пакета, чтобы рядом открытые страницы не совпали
+    цветом. Пересборка того же пакета — прежний номер (из прежнего manifest или из списка выданных по ключу).
+    Новый пакет — первый номер, не занятый последними PAGE_COLORS пакетами этой папки данных (если заняты все —
+    номер самого давнего из них). Список выданных — paths.DATA_DIR/PAGE_COLORS_FILE. O367-1: цвет никогда не мешает
+    сборке — любой сбой чтения или записи списка (в том числе битый UTF-8) — None: страница возьмёт цвет по ключу."""
+    old = (old_man or {}).get("page_color")
+    if isinstance(old, int) and 0 <= old < PAGE_COLORS:
+        return old
+    try:
+        return _next_page_color(page_key)
+    except Exception:
+        return None
+
+
+def _next_page_color(page_key):
+    import paths
+    path = paths.DATA_DIR / PAGE_COLORS_FILE
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    except (OSError, ValueError):                # ValueError: и битый JSON, и битый UTF-8
+        raw = []
+    recent = [r for r in raw if isinstance(r, list) and len(r) == 2
+              and isinstance(r[1], int) and 0 <= r[1] < PAGE_COLORS] if isinstance(raw, list) else []
+    known = [c for k, c in recent if k == page_key]
+    if known:
+        return known[-1]
+    last = [c for _, c in recent[-PAGE_COLORS:]]
+    color = next((c for c in range(PAGE_COLORS) if c not in last), last[0] if last else 0)
+    _write(path, (recent + [[page_key, color]])[-PAGE_COLORS * 4:])
+    return color
+
+
 def _build_pack(json_path, items, T, data, src, review, pd, clips_dir, portion=None):
     import vocab
     context = vocab.priority_context(data)
@@ -568,7 +629,7 @@ def _build_pack(json_path, items, T, data, src, review, pd, clips_dir, portion=N
            "audio_sha256": data.get("audio_sha256"),
            "recording_id": data.get("recording_id"), "source_revision": data.get("source_revision"),
            "speakers": data.get("speakers"), "created": _now(),
-           "clips_dir": clips_dir.relative_to(pd).as_posix(), "items": out}
+           "clips_dir": clips_dir.relative_to(pd).as_posix(), "items": out, **page_marks(data, pd)}
     if portion:
         man["portion"] = portion
     # в базе состояние пакета читается, проверяется и пишется под замком ответов: ответ, сохранённый страницей
@@ -592,6 +653,9 @@ def _build_write(json_path, data, pd, clips_dir, out, skipped, version, man):
             "review_revision": data.get("review_revision")}:
         import storage
         raise storage.Conflict("recording changed while building review pack")
+    color = page_color(old, man.get("page_key"))   # O367-4: после проверок — когда сборка точно идёт
+    if color is not None:
+        man["page_color"] = color
     if ans.get("version") != version:          # прежние ответы — к прежним вопросам; храним для истории
         expected_versions = ans.get("_expected_versions")
         # прослушанные отрезки — факт о звуке записи, не о вопросах: переходят в новый пакет (раздел 10)
@@ -1382,6 +1446,8 @@ def cloud_bundle(json_path, artifact_url=None):
                heard_ids=heard_ids(store, man))
     out.pop("job_json", None)                        # пути ноутбука в облако не нужны
     out.pop("audio_sha256", None)                    # отпечаток звука нужен только ноутбуку
+    out.pop("install_label", None)                   # имя папки данных — примета ноутбука
+    out.pop("page_key", None)                        # O367-3: хэш пути — тоже; облаку цвет даёт page_color
     cd = pd / "cloud"
     cd.mkdir(exist_ok=True)
     _write(cd / "manifest.json", out)

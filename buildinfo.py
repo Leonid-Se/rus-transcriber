@@ -257,6 +257,13 @@ def installed_data_dir(application):
     return Path(data["data_dir"])
 
 
+def standard_data_directory():
+    """Папка данных по умолчанию (без RUS_TRANSCRIBER_DATA и без паспорта установки)."""
+    if os.name == "nt":
+        return Path.home() / "AppData" / "Roaming" / "rus-transcriber-data"
+    return Path.home() / ".local" / "share" / "rus-transcriber-data"
+
+
 def application_data_directory(application):
     application = Path(application)
     program = installation_root(application)
@@ -265,10 +272,8 @@ def application_data_directory(application):
         data = Path(explicit).expanduser()
     elif program != application:
         data = installed_data_dir(application)
-    elif os.name == "nt":
-        data = Path.home() / "AppData" / "Roaming" / "rus-transcriber-data"
     else:
-        data = Path.home() / ".local" / "share" / "rus-transcriber-data"
+        data = standard_data_directory()
     resolved = data.resolve()
     if resolved == program or program in resolved.parents or (program != application and resolved in program.parents):
         raise RuntimeError(f"Папка данных {resolved} пересекается с папкой программы {program}.")

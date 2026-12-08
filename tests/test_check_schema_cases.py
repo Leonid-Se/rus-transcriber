@@ -96,6 +96,21 @@ class CheckSchemaCases(unittest.TestCase):
                 with self.assertRaises(UnsupportedSchema):
                     opener(path)
 
+    def test_missing_parts_message_is_for_a_human(self):
+        """П2-2: отказ на базе более ранней сборки — по-русски, с подсказкой о том, что есть в программе."""
+        no_column = ("DROP TABLE workflow_steps",
+                     "CREATE TABLE workflow_steps (step_id TEXT PRIMARY KEY, run_id TEXT, kind TEXT, "
+                     "state TEXT, created_at TEXT, updated_at TEXT)")
+        for label, path in (("нет таблицы", self.make("msg_table", "DROP TABLE workflow_steps")),
+                            ("нет столбца", self.make("msg_column", *no_column))):
+            with self.subTest(label), self.assertRaises(UnsupportedSchema) as caught:
+                storage.open_store_readonly(path)
+            text = str(caught.exception)
+            self.assertEqual(text, storage.SCHEMA_PARTS_MISSING)
+            self.assertIn(f"v{SCHEMA_VERSION}", text)
+            self.assertIn("rt.py db-restore", text)
+            self.assertNotIn("missing", text)
+
 
 if __name__ == "__main__":
     unittest.main()

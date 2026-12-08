@@ -372,7 +372,8 @@ class BuildTests(unittest.TestCase):
         def check_consumers():
             self.assertEqual(worker.asr_run_metadata()["build"]["source_state"], "unknown")
             self.assertEqual(runinfo.code_revision(self.source)["build"]["source_state"], "unknown")
-            self.assertEqual(selfcheck.run(tests=False, repo=False, morph=False)["build"]["source_state"],
+            # database=False: тест о сведениях сборки, база установки ему не нужна (как П2-1)
+            self.assertEqual(selfcheck.run(tests=False, repo=False, morph=False, database=False)["build"]["source_state"],
                              "unknown")
         with patch.object(buildinfo, "identity", side_effect=RuntimeError("synthetic failure")):
             check_consumers()

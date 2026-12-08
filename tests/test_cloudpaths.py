@@ -450,7 +450,8 @@ class TestSqliteVersion(unittest.TestCase):
                 sys.modules["paths"] = paths_module
             with mock.patch("sqlite3.sqlite_version", version), \
                     mock.patch.object(cloudpaths, "data_dir_warnings", return_value=list(warnings)):
-                return selfcheck.run(tests=False, repo=False, morph=False, runtime=False)
+                # П2-1: без database=False итог зависел бы от базы установки, в которой лежит selfcheck
+                return selfcheck.run(tests=False, repo=False, morph=False, runtime=False, database=False)
 
     def test_old_sqlite_warns_without_failing(self):
         r = self._run("3.49.1")
@@ -477,10 +478,11 @@ class TestSqliteVersion(unittest.TestCase):
 
     def test_storage_failure_does_not_break_selfcheck(self):
         with mock.patch.object(selfcheck, "run_storage", side_effect=RuntimeError("сбой")):
-            r = selfcheck.run(tests=False, repo=False, morph=False)
+            r = selfcheck.run(tests=False, repo=False, morph=False, database=False)
         self.assertTrue(r["ok"])
         self.assertIn("RuntimeError", r["storage"]["error"])
-        self.assertFalse(selfcheck.run(tests=False, repo=False, morph=False, storage=False).get("storage"))
+        self.assertFalse(selfcheck.run(tests=False, repo=False, morph=False, storage=False,
+                                       database=False).get("storage"))
 
 
 WARN = "Внимание: Папка данных программы лежит в облачной папке OneDrive: <проверка>"

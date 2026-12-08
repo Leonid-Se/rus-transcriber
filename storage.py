@@ -89,6 +89,17 @@ class UnsupportedSchema(StorageError):
     pass
 
 
+# П2-2: номер схемы совпал, а нужных таблиц или столбцов нет — база создана более ранней сборкой с тем же номером
+# (пробные установки). Текст доходит до человека как есть: установщик, rt.py, сервер. Подсказки — только о том,
+# что в программе уже есть; штатного пересоздания базы нет.
+SCHEMA_PARTS_MISSING = (
+    f"База записей не подходит этой версии программы: номер схемы тот же (v{SCHEMA_VERSION}), но в базе нет "
+    "части нужных таблиц или столбцов — её создала более ранняя сборка программы. База не изменена. "
+    "Что можно сделать: продолжить работу в версии программы, которая создала эту базу; восстановить базу "
+    "из резерва, сделанного этой версией программы (rt.py db-restore); или поставить программу заново "
+    "в новую папку программы с новой папкой данных.")
+
+
 class Busy(Conflict):
     pass
 
@@ -941,7 +952,7 @@ def _check_schema(db):
             raise UnsupportedSchema(f"Несовместимая схема базы записей. Требуется схема v{SCHEMA_VERSION}.")
         names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not required <= names:
-            raise UnsupportedSchema("required tables missing")
+            raise UnsupportedSchema(SCHEMA_PARTS_MISSING)
         columns = {
             "store_meta": {"store_id", "schema_version"},
             "recordings": {"recording_id", "location", "audio_root_id", "audio_relative", "source_revision", "review_revision"},
@@ -990,7 +1001,7 @@ def _check_schema(db):
         for table, expected in columns.items():
             declared = {row[1]: row[2].upper() for row in db.execute(f"PRAGMA table_info({table})")}
             if not expected <= declared.keys():
-                raise UnsupportedSchema("required columns missing")
+                raise UnsupportedSchema(SCHEMA_PARTS_MISSING)
             if any(declared.get(field) != "BLOB" for field in blob_columns.get(table, ())):
                 raise UnsupportedSchema("unsupported field type")
     except sqlite3.DatabaseError as exc:

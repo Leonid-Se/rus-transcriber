@@ -128,12 +128,16 @@ function Get-ProgramProcesses([string]$root) {
         $chain += [int]$cur.ParentProcessId
         $cur = Get-CimInstance Win32_Process -Filter "ProcessId=$($cur.ParentProcessId)" -ErrorAction SilentlyContinue
     }
+    # Прямые слэши приводятся к \; после корня — разделитель, кавычка, пробел или конец строки.
+    # Пробел — тоже граница: лишний отказ из-за соседней папки с пробелом лучше пропущенного процесса.
+    $root = $root.Replace('/', '\').TrimEnd('\')
     $prefix = $root + [IO.Path]::DirectorySeparatorChar
+    $commandPath = [regex]::Escape($root) + '(?=[\\"''\s]|$)'
     return @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
         ($chain -notcontains [int]$_.ProcessId) -and (
             ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) -or
             ($_.Name -match '^(python|pythonw|opencode)' -and $_.CommandLine -and
-             $_.CommandLine.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0))
+             $_.CommandLine.Replace('/', '\') -match $commandPath))
     })
 }
 # Делит процессы программы на задачи (расшифровка, обучение голосов, тест скорости) и остальное (сервер и др.).

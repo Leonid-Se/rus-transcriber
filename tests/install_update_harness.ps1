@@ -54,6 +54,30 @@ $p = Get-OnnxPlan @{ "onnxruntime-openvino" = "1.23.0" } "1.24.1"
 Check "onnx: wrong openvino version reinstalled" (-not $p.remove.Count -and $p.reinstall)
 
 # процессы: задачи отделяются от сервера
+$procRoot = 'C:\test\program'
+$cases = @(
+    @{ name = "neighbor b"; line = 'python C:\test\program-b\pip.py'; found = $false },
+    @{ name = "neighbor old"; line = 'python C:\test\program-old'; found = $false },
+    @{ name = "server"; line = 'python C:\test\program\server.py'; found = $true },
+    @{ name = "quoted python"; line = '"C:\test\program\.venv\Scripts\python.exe"'; found = $true },
+    @{ name = "path at end"; line = 'python C:\test\program'; found = $true },
+    @{ name = "path in quotes"; line = 'python "C:\test\program" --option'; found = $true },
+    @{ name = "space is a boundary"; line = 'python tool.py C:\test\program --option'; found = $true },
+    @{ name = "tab is a boundary"; line = "python C:\test\program`t--option"; found = $true },
+    @{ name = "forward slash and case"; line = 'python c:\TEST\PROGRAM/server.py'; found = $true },
+    @{ name = "forward slashes"; line = 'python C:/test/program/server.py'; found = $true },
+    @{ name = "forward slashes, neighbor"; line = 'python C:/test/program-b/pip.py'; found = $false },
+    @{ name = "later valid occurrence"; line = 'python C:\test\program-old C:\test\program\server.py'; found = $true }
+)
+foreach ($case in $cases) {
+    $global:FakeProcs = @([pscustomobject]@{ ProcessId = 99990; Name = "python.exe"; ExecutablePath = "C:\Python\python.exe"; CommandLine = $case.line })
+    foreach ($root in @($procRoot, "$procRoot\", "$procRoot/")) {
+        Check "processes: $($case.name), root $root" ((@(Get-ProgramProcesses $root).Count -gt 0) -eq $case.found)
+    }
+}
+$global:FakeProcs = @([pscustomobject]@{ ProcessId = 99990; Name = "other.exe"; ExecutablePath = 'C:\test\program\app.exe'; CommandLine = '' })
+Check "processes: executable with trailing root separator" (@(Get-ProgramProcesses "$procRoot\").Count -eq 1)
+$global:FakeProcs = @()
 $s = Split-ProgramProcesses @([pscustomobject]@{ Name = "python.exe"; CommandLine = "python C:\p\worker.py job" },
                               [pscustomobject]@{ Name = "python.exe"; CommandLine = "python C:\p\server.py" })
 Check "processes: job and server split" ($s.jobs.Count -eq 1 -and $s.other.Count -eq 1)

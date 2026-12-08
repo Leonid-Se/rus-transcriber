@@ -64,6 +64,7 @@ ALLOWED = {
     "tests/test_install_update.py": "поиск PowerShell для install.ps1",
     "tests/test_install_runtime.py": "поиск PowerShell и установки Python Windows для проверки частного runtime в install.ps1",
     "tests/test_install_stale.py": "поиск PowerShell для install.ps1",
+    "tests/test_install_path_limit.py": "поиск PowerShell для install.ps1",
     "tests/test_text_hygiene.py": "сообщение о файлах PowerShell без BOM",
     "tests/test_p6_acceptance.py": "поиск powershell.exe",
 }

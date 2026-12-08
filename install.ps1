@@ -89,6 +89,18 @@ function Get-InstallFileHash([string]$path) {
     finally { $hash.Dispose(); $stream.Dispose() }
 }
 function HasNonAscii($s) { return $s -match '[^\x00-\x7F]' }
+# Глубина самых длинных путей среды внутри папки программы (знаков от неё, вида "runtime\…" и ".venv\…"), с запасом:
+# Dll — самая длинная .dll/.pyd: их загрузка ограничена 259 знаками (MAX_PATH) и при включённых длинных путях Windows;
+# File — самый длинный файл вообще: без длинных путей (LongPathsEnabled) не создаётся и он.
+# Замер 07.12.2026 (Python из NuGet, PyTorch 2.15): Dll 117 (.pyd sklearn в .venv), File 154 (файл PyTorch в .venv).
+# При другой раскладке среды (другой источник Python, новые пакеты) пересчитать по установленной копии;
+# tests/test_install_path_limit.py сверяет эти числа со средой, в которой запущен.
+function Get-InstallPathDepth { return @{ Dll = 125; File = 170 } }
+function Get-TargetPathLimit([bool]$LongPathsEnabled) {
+    $depth = Get-InstallPathDepth
+    $deepestInside = if ($LongPathsEnabled) { $depth.Dll } else { $depth.File }
+    return 259 - 1 - $deepestInside
+}
 function WriteUtf8NoBom($path, $text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false)) }
 
 if ($AcceptanceCopyOnly) {
@@ -346,6 +358,17 @@ if (-not $Target) {
 }
 try { $Target = Get-CanonicalInstallPath $Target }
 catch { Fail $_.Exception.Message }
+# До любой записи, замка и восстановления прерванной установки: на слишком длинном пути pip падает
+# (без длинных путей Windows) или библиотеки потом не загружаются (с ними). Удаление программы не ограничено.
+if (-not $Uninstall -and -not $AcceptanceCopyOnly) {
+    $longPaths = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled -eq 1
+    $pathLimit = Get-TargetPathLimit $longPaths
+    if ($Target.Length -gt $pathLimit) {
+        Fail ("Путь к папке программы слишком длинный: $($Target.Length) знаков, можно не больше $pathLimit.`n" +
+              "Иначе библиотеки программы внутри неё получат пути длиннее 259 знаков, и Windows их не загрузит. Ничего не изменено.`n" +
+              "Выберите путь короче, например:  .\install.ps1 -Target C:\rus-transcriber")
+    }
+}
 $AppDir = Join-Path $Target "app"
 $passportPath = Join-Path $Target "build-info.json"
 $operationPath = Join-Path $Target "install-operation.json"
@@ -853,17 +876,6 @@ if (HasNonAscii $Target) {
     Fail ("В пути есть кириллица или другие не-латинские символы: $Target`n" +
           "Часть библиотек (OpenVINO, PyTorch) с такими путями работает ненадёжно.`n" +
           "Запустите с латинским путём, например:  .\install.ps1 -Target C:\rus-transcriber")
-}
-# Самый длинный путь внутри папки программы — файлы PyTorch в .venv (154 знака у PyTorch 2.15, берём с запасом).
-# Без включённых длинных путей Windows (LongPathsEnabled) путь длиннее 259 знаков не создаётся: pip падает на PyTorch с Errno 2.
-$deepestInside = 170
-if (-not $AcceptanceCopyOnly -and ($Target.Length + 1 + $deepestInside) -gt 259) {
-    $longPaths = (Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" -Name LongPathsEnabled -ErrorAction SilentlyContinue).LongPathsEnabled
-    if ($longPaths -ne 1) {
-        Fail ("Путь к папке программы слишком длинный: $($Target.Length) знаков. Файлы PyTorch внутри неё получат пути длиннее 259 знаков,`n" +
-              "а длинные пути в Windows выключены (LongPathsEnabled). Ничего не изменено.`n" +
-              "Выберите путь не длиннее $(259 - 1 - $deepestInside) знаков, например:  .\install.ps1 -Target C:\rus-transcriber")
-    }
 }
 foreach ($od in @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) {
     if ($od -and $Target.StartsWith($od, [StringComparison]::OrdinalIgnoreCase)) {

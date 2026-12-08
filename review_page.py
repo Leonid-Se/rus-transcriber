@@ -507,13 +507,17 @@ def _own_clips_dir(pd):
     return clips if os.path.normcase(os.path.realpath(clips)) == os.path.normcase(clips) else None
 
 
+LEGACY_PAD_AFTER = 1.5      # запас после места у клипов пакетов до П2-9 (без clip_len)
+
+
 def recut_clip(json_path, rel):
     """П2-10: клип карточки, нарезанный заново из нынешнего аудио записи, или None.
 
     Клип — производное звука записи. Пакет собран в другом месте (_old_packs), файла клипа нет ни в нынешней, ни в
     прежней папке (другой компьютер) — клип режется заново из аудио по месту аудио записи, только если его хэш
-    совпал с отпечатком пакета (audio_sha256), с тем же началом (clip_t1/clip_t2 карточки остаются верны): до
-    конца звучания места (слова, начатые в нём, не дальше MAX_WORD_TAIL) и запаса после. Только клип карточки
+    совпал с отпечатком пакета (audio_sha256), с тем же началом (clip_t1/clip_t2 карточки остаются верны) и той же
+    длиной (clip_len, П2-9: запас по причинам места, общий звук соседей). У карточек без clip_len (пакеты до П2-9) —
+    до конца звучания места (слова, начатые в нём, не дальше MAX_WORD_TAIL) и прежних 1,5 с после. Только клип карточки
     текущего manifest; файл пишется во временный и переименовывается, чтобы страница не отдала недорезанный."""
     rel = _clip_rel(rel)
     man = P.manifest(json_path) or {}
@@ -540,11 +544,12 @@ def recut_clip(json_path, rel):
         start = max(0.0, min(float(it["t1"]) - float(it["clip_t1"]) for it in items))
         stops = []
         for it in items:
+            if it.get("clip_len") is not None:
+                stops.append(float(it["t1"]) - float(it["clip_t1"]) + float(it["clip_len"]))
+                continue
             t1, t2 = float(it["t1"]), float(it["t2"])
             sound = max([t2] + [w["e"] for w in words if t1 - 0.005 <= w["s"] <= t2 + 0.005])
-            pad = it.get("pad")
-            after = float(pad[1]) if isinstance(pad, (list, tuple)) and len(pad) == 2 else getattr(P, "PAD_AFTER", 1.5)
-            stops.append(min(sound, t2 + tail) + after)
+            stops.append(min(sound, t2 + tail) + LEGACY_PAD_AFTER)
     except (KeyError, TypeError, ValueError):
         return None
     with _RECUT:

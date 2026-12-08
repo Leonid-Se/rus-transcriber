@@ -265,16 +265,18 @@ class RecutAfterRestore(unittest.TestCase):
     def test_clip_is_recut_from_the_audio_at_its_new_place(self):
         f = self.recut()
         self.assertEqual(f, (self.pd / self.rel).resolve())
-        # начало — то же, что у прежнего клипа (t1 − clip_t1), конец — конец слова места и запас после него
-        self.assertEqual(f.read_bytes(), f"recut 0.50-{5.2 + review_page.P.PAD_AFTER:.2f}".encode())
+        # пакет до П2-9 (без clip_len): начало — то же, что у прежнего клипа (t1 − clip_t1), конец — конец слова
+        # места и прежний запас после него
+        self.assertEqual(f.read_bytes(), f"recut 0.50-{5.2 + review_page.LEGACY_PAD_AFTER:.2f}".encode())
         self.assertEqual(self.calls[0][self.calls[0].index("-i") + 1], str(self.audio))
         self.assertEqual([p.name for p in f.parent.iterdir()], ["0.mp3"])     # временный файл не остался
         self.assertEqual(self.recut(), f)
         self.assertEqual(len(self.calls), 1, "готовый клип второй раз не режется")
 
-    def test_pad_of_the_card_is_used_when_present(self):
-        DB.set_pack(self.jp, dict(self.manifest, items=[dict(self.item, pad=[1.0, 3.0])]))
-        self.assertEqual(self.recut().read_bytes(), b"recut 0.50-8.20")
+    def test_clip_length_of_the_card_is_used_when_present(self):
+        """П2-9: клип режется заново той же длины (clip_len): запас по причинам места и общий звук соседей."""
+        DB.set_pack(self.jp, dict(self.manifest, items=[dict(self.item, clip_len=9.0)]))
+        self.assertEqual(self.recut().read_bytes(), b"recut 0.50-9.50")
 
     def test_pack_whose_clips_were_dropped_here_is_not_recut(self):
         """Клипы удалены на этом же месте (apply_answers drop_audio) — заново не режутся."""

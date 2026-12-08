@@ -65,13 +65,13 @@ def tone(path, seconds):
                                for i in range(frames)))
 
 
-def fake_cut_clip(src, t1, t2, out):
+def fake_cut_clip(src, start, stop, out):
     """Подмена нарезки клипа (ffmpeg в CI нет): тот же отрезок, что у `review_pack.cut_clip` (запас до и после
-    места), вырезается из синтетического WAV и пишется как есть. Кодирование mp3 не проверяется."""
-    s = max(0.0, t1 - P.PAD_BEFORE)
+    места уже в start/stop), вырезается из синтетического WAV и пишется как есть. Кодирование mp3 не проверяется."""
+    s = max(0.0, start)
     with wave.open(str(src), "rb") as r:
         rate, total = r.getframerate(), r.getnframes()
-        a, b = int(s * rate), min(total, int((t2 + P.PAD_AFTER) * rate))
+        a, b = int(s * rate), min(total, int(stop * rate))
         r.setpos(a)
         data = r.readframes(max(0, b - a))
         params = r.getparams()

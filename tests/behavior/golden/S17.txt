@@ -8,18 +8,18 @@ GET manifest.json: 200, карточек 3, версия совпадает с �
 
 ## Звук карточек
 
-r1: клип есть; GET 200, audio/mpeg, 36844 байт, Content-Length: 36844, длительность по заголовку: 2.30 с, Accept-Ranges: bytes
-   Range 0-43: 206, 44 байт, Content-Range: bytes 0-43/36844; начало совпадает: да
-   Range с 36744 до конца: 206, 100 байт, Content-Range: bytes 36744-36843/36844; конец совпадает: да
-   Range за концом файла: 416, Content-Range: bytes */36844
-r3: клип есть; GET 200, audio/mpeg, 76844 байт, Content-Length: 76844, длительность по заголовку: 4.80 с, Accept-Ranges: bytes
-   Range 0-43: 206, 44 байт, Content-Range: bytes 0-43/76844; начало совпадает: да
-   Range с 76744 до конца: 206, 100 байт, Content-Range: bytes 76744-76843/76844; конец совпадает: да
-   Range за концом файла: 416, Content-Range: bytes */76844
-r4: клип есть; GET 200, audio/mpeg, 91246 байт, Content-Length: 91246, длительность по заголовку: 5.70 с, Accept-Ranges: bytes
-   Range 0-43: 206, 44 байт, Content-Range: bytes 0-43/91246; начало совпадает: да
-   Range с 91146 до конца: 206, 100 байт, Content-Range: bytes 91146-91245/91246; конец совпадает: да
-   Range за концом файла: 416, Content-Range: bytes */91246
+r1: клип есть; GET 200, audio/mpeg, 128044 байт, Content-Length: 128044, длительность по заголовку: 8.00 с, Accept-Ranges: bytes
+   Range 0-43: 206, 44 байт, Content-Range: bytes 0-43/128044; начало совпадает: да
+   Range с 127944 до конца: 206, 100 байт, Content-Range: bytes 127944-128043/128044; конец совпадает: да
+   Range за концом файла: 416, Content-Range: bytes */128044
+r3: клип есть; GET 200, audio/mpeg, 128044 байт, Content-Length: 128044, длительность по заголовку: 8.00 с, Accept-Ranges: bytes
+   Range 0-43: 206, 44 байт, Content-Range: bytes 0-43/128044; начало совпадает: да
+   Range с 127944 до конца: 206, 100 байт, Content-Range: bytes 127944-128043/128044; конец совпадает: да
+   Range за концом файла: 416, Content-Range: bytes */128044
+r4: клип есть; GET 200, audio/mpeg, 128044 байт, Content-Length: 128044, длительность по заголовку: 8.00 с, Accept-Ranges: bytes
+   Range 0-43: 206, 44 байт, Content-Range: bytes 0-43/128044; начало совпадает: да
+   Range с 127944 до конца: 206, 100 байт, Content-Range: bytes 127944-128043/128044; конец совпадает: да
+   Range за концом файла: 416, Content-Range: bytes */128044
 
 ## Ответы со страницы
 

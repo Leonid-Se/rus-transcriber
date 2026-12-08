@@ -188,7 +188,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     });
     }, {threshold: 0.5}) : null;
   const editing = new Set();          // карточки с применённым ответом, которые сейчас меняют
-  // Раздел 10: кнопка «Я прослушал…» доступна, когда весь отрезок места (clip_t1…clip_t2) хотя бы раз проигран:
+  // Раздел 10: кнопка «Я прослушал…» доступна, когда весь отрезок места (clip_t1 … конец звучания) хотя бы раз проигран:
   // можно частями, перемотка не в счёт (audio.played). Прослушанное раньше сообщает программа (heard_ids).
   const HEARD_TOL = 0.2;
   const LISTEN_FIRST = "Сначала прослушайте место целиком — кнопки прослушивания станут доступны (можно частями, перемотка не в счёт)";
@@ -208,15 +208,34 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     return out;
   }, []);
   const spansCover = (spans, a, b) => mergeSpans(spans).some(([x, y]) => x <= a + HEARD_TOL && y >= b - HEARD_TOL);
+  function markHeard(it, c) {
+    heardHere.add(`${it.id}#${revOf(it)}`);
+    sendInteraction(it, "place_heard");     // программа запишет отрезок места из карточки, а не со страницы
+    if (!c) return;
+    c.querySelectorAll("button.opt[data-listen]").forEach(b => { b.disabled = false; b.title = ""; });
+    const h = c.querySelector(".listen-hint"); if (h) h.remove();
+  }
+  // место соседней карточки в общем звуке (listen_with: t1 — начало места, t2 — конец его звучания) — только та
+  // редакция соседа, для которой звук нарезан, и место не сдвинулось (сверка по началу места в записи)
+  const listenPartners = (it) => (it.listen_with || []).map(w => {
+    const p = (man.items || []).find(x => x.id === w.id), base = Number(it.t1) - Number(it.clip_t1);
+    const same = p && revOf(p) === Number(w.rev) && Math.abs(base + Number(w.t1) - Number(p.t1)) < 0.05 &&
+      Number(w.t2) >= Number(w.t1);
+    return same ? {w, p} : null;
+  }).filter(Boolean);
   function trackPlayed(it, au, c) {
     const key = `${it.id}#${revOf(it)}`, r = au.played, add = [];
     for (let i = 0; i < r.length; i++) add.push([r.start(i), r.end(i)]);
     playedSpans[key] = mergeSpans((playedSpans[key] || []).concat(add));
-    if (heardHere.has(key) || !spansCover(playedSpans[key], Number(it.clip_t1), Number(it.clip_t2))) return;
-    heardHere.add(key);
-    sendInteraction(it, "place_heard");     // программа запишет отрезок места из карточки, а не со страницы
-    c.querySelectorAll("button.opt[data-listen]").forEach(b => { b.disabled = false; b.title = ""; });
-    const h = c.querySelector(".listen-hint"); if (h) h.remove();
+    // место соседней карточки проиграно в этом звуке целиком — оно прослушано и там
+    listenPartners(it).forEach(({w, p}) => {
+      if (heardOf(p) || !spansCover(playedSpans[key], Number(w.t1), Number(w.t2))) return;
+      markHeard(p, Array.from(document.querySelectorAll(".card")).find(e => e.dataset.id === p.id) || null);
+    });
+    // своё место — до конца его звучания, как у соседа (у места из одного слова clip_t2 — начало слова)
+    const to = Math.max(Number(it.clip_t2), it.clip_heard_to != null ? Number(it.clip_heard_to) : Number(it.clip_t2));
+    if (heardHere.has(key) || !spansCover(playedSpans[key], Number(it.clip_t1), to)) return;
+    markHeard(it, c);
   }
   // вид ответа: страница в облаке пишет свободный текст без kind — тогда это свой ответ
   const kindOf = (a) => a.kind || (a.option != null ? "option" : (a.text ? "free" : ""));
@@ -1124,6 +1143,15 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         if (!clipFailed.has(listenKey)) { clipFailed.add(listenKey); render(); }
       });
       c.append(au);
+    }
+    // общий звук соседних мест: какие карточки слушаются вместе с этой
+    const nos = !man.clips_removed && it.clip && !clipFailed.has(listenKey) ?
+      listenPartners(it).map(({p}) => cardNo(p.id)) : [];
+    if (nos.length) {
+      const n = document.createElement("p"); n.className = "side listen-with";
+      n.textContent = `Слушается вместе с ${nos.length > 1 ? "карточками" : "карточкой"} ${nos.map(x => "№" + x).join(", ")}: ` +
+        `в этом звуке и ${nos.length > 1 ? "их места" : "её место"} — прослушанное здесь засчитывается и там.`;
+      c.append(n);
     }
 
     const ctx = document.createElement("div"); ctx.className = "ctx";

@@ -328,7 +328,9 @@ class ClipTests(Case):
             self.assertEqual(Path(second).name, "r1.r2.mp3")
             self.assertEqual(Path(first).parent, Path(second).parent)
             self.assertEqual(self.item(jp, "r1")["history"][0]["clip"], first)
-            self.assertEqual((pd / second).read_text(encoding="utf-8"), "r1.r2.mp3@0.5")
+            card = self.item(jp, "r1")          # звук режется с запасом до места (place_pads)
+            start = round(card["t1"] - card["clip_t1"], 2)
+            self.assertEqual((pd / second).read_text(encoding="utf-8"), f"r1.r2.mp3@{start}")
             # пересборка (новая version): клипы прежней сборки на месте
             review_pack.build(jp, [question("r1", "вон", "Другая сборка"), question("r3", "тот")])
             self.assertTrue((pd / second).exists())
@@ -337,7 +339,9 @@ class ClipTests(Case):
             third = self.item(jp, "r1")["clip"]
             self.assertNotEqual(third, second)
             self.assertTrue(Path(third).name.startswith("r1.r2."))
-            self.assertEqual((pd / second).read_text(encoding="utf-8"), "r1.r2.mp3@0.5")
+            card = self.item(jp, "r1")          # звук режется с запасом до места (place_pads)
+            start = round(card["t1"] - card["clip_t1"], 2)
+            self.assertEqual((pd / second).read_text(encoding="utf-8"), f"r1.r2.mp3@{start}")
 
     def test_sqlite_clip_goes_to_the_pack_clip_folder(self):
         with files() as (jp, _md, _version):

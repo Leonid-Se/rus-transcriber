@@ -1,4 +1,4 @@
-"""П2-4: звук карточки на одно слово покрывает слово целиком, даже если оно длиннее PAD_AFTER.
+"""П2-4: звук карточки на одно слово покрывает слово целиком, даже если оно длиннее запаса после места.
 
 t1/t2 карточки (и её отпечаток) не меняются: меняется только конец нарезки звука."""
 import atexit
@@ -39,10 +39,10 @@ class ClipCoversPlaceWords(unittest.TestCase):
             jp, _md, _rid = DB.new_record(self, data, Path(tmp), "clip")
             calls = []
 
-            def cut(_src, t1, end, out):
-                calls.append((t1, end))
+            def cut(_src, start, stop, out):
+                calls.append((start, stop))
                 Path(out).write_bytes(b"synthetic clip")
-                return max(0.0, t1 - review_pack.PAD_BEFORE)
+                return max(0.0, start)
 
             with mock.patch.object(review_pack, "cut_clip", side_effect=cut):
                 review_pack.build(jp, QUESTION)
@@ -51,20 +51,20 @@ class ClipCoversPlaceWords(unittest.TestCase):
 
     def test_long_single_word_is_cut_to_its_end(self):
         card, calls = self.build(_data(13.56))
-        self.assertEqual(calls, [(10.0, 13.56)])
-        # место в манифесте прежнее: начало слова; положение места внутри клипа — от прежнего начала
+        # без наложения — PAD_DEFAULT: 1,5 с до места, 3,5 с после конца слова
+        self.assertEqual(calls, [(8.5, 17.06)])
+        # место в манифесте прежнее: начало слова; положение места внутри клипа — от начала клипа
         self.assertEqual((card["t1"], card["t2"]), (10.0, 10.0))
-        self.assertEqual((card["clip_t1"], card["clip_t2"]), (3.5, 3.5))
+        self.assertEqual((card["clip_t1"], card["clip_t2"]), (1.5, 1.5))
 
     def test_short_word_clip_ends_at_its_end(self):
-        # cut_clip получает конец слова; PAD_AFTER добавляет он сам
         card, calls = self.build(_data(10.3))
-        self.assertEqual(calls, [(10.0, 10.3)])
+        self.assertEqual(calls, [(8.5, 13.8)])
         self.assertEqual((card["t1"], card["t2"]), (10.0, 10.0))
 
     def test_word_end_60_seconds_later_is_capped(self):
         card, calls = self.build(_data(70.0))
-        self.assertEqual(calls, [(10.0, 10.0 + review_pack.MAX_WORD_TAIL)])
+        self.assertEqual(calls, [(8.5, 10.0 + review_pack.MAX_WORD_TAIL + 3.5)])
         self.assertEqual((card["t1"], card["t2"]), (10.0, 10.0))
 
     def test_card_fingerprint_does_not_depend_on_word_end(self):
@@ -78,7 +78,7 @@ class ClipCoversPlaceWords(unittest.TestCase):
         gap = [{"id": "r1", "t": 20.0, "t1": 20.0, "t2": 22.0, "gap": [20.0, 22.0], "speaker": "S",
                 "text": "", "reasons": ["missed"]}]
         _card, calls = self.build(_data(10.3, review=gap))
-        self.assertEqual(calls, [(20.0, 22.0)])
+        self.assertEqual(calls, [(18.5, 25.5)])          # пропуск — PAD_DEFAULT: 1,5 с до и 3,5 с после
 
     def test_interval_of_two_replies_ends_after_the_other_speakers_long_word(self):
         """T363-1: у пропуска и «модели расходятся» конец звука — по словам всего интервала, не одной реплики."""
@@ -96,7 +96,7 @@ class ClipCoversPlaceWords(unittest.TestCase):
                                             "speaker": "S", **extra}])
                 data["segments"] += segments
                 card, calls = self.build(data)
-                self.assertEqual(calls, [(20.0, 24.0)])
+                self.assertEqual(calls, [(18.5, 27.5)])
                 self.assertEqual((card["t1"], card["t2"]), (20.0, 22.0))
 
 

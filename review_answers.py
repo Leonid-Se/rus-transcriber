@@ -882,14 +882,14 @@ def _apply_free_locked(json_path, md_path, free, dry_run=False):
                 bad = any(not item["t1"] - 0.01 <= w["s"] <= item["t2"] + 0.01 for w in selected)
             if not bad:
                 # Совпадающие времена вне выбранного места могут стать неоднозначными опорами выравнивания.
-                window = F.window(all_words, item["t1"], item["t2"])
+                window = F.window(all_words, item["t1"], item["t2"], F.answer_span(item))   # окно card_edits
                 local_times = Counter(round(w["s"], 2) for w in window)
                 target_times = Counter(round(w["s"], 2) for w in selected)
                 bad = any(count > 1 and target_times[t] != 1 for t, count in local_times.items())
             reason = "слова карточки отсутствуют, изменили время или их ID неоднозначны"
         else:
             words = [w for s in data["segments"] for w in s.get("words") or []]
-            local = F.window(words, item["t1"], item["t2"])
+            local = F.window(words, item["t1"], item["t2"], F.answer_span(item))
             bad = any(times[round(w["s"], 2)] > 1 for w in local)
             reason = "старый пакет без ID: слова в окне имеют одинаковое время"
         if bad:

@@ -540,6 +540,66 @@ finally:
         self.assertIn("Аудио не найдено по новым путям у 1 из 1 записей", said)
         self.assertTrue(source.exists())
 
+    def test_wizard_refuses_a_path_it_cannot_create_in_words(self):
+        # П2-7: папку по введённому пути создать нельзя (здесь — внутри файла; у владельца — управляющий знак в
+        # пути) — мастер отказывает словами, без трассировки, и база не восстанавливается.
+        import recordings
+        import rt
+        from types import SimpleNamespace
+
+        place = self.base / "audio-place"
+        place.mkdir()
+        source = place / "Meeting.wav"
+        source.write_bytes(b"synthetic audio")
+        layout = recordings.document_layout(source)
+        layout["root"].mkdir()
+        root_id = self.store.register_root(layout["root"])
+        self.store.create_recording_with_document(
+            self.rid, recordings.normalize_location(source), dict(self.transcript, file=source.name),
+            self.review, uid(), self.ctx, root_id=root_id, generated_at="2026-12-07T00:00:00Z",
+            audio_path=source, document_paths=layout["paths"])
+        backup = self.base / "portable.sqlite3"
+        self.store.backup(backup)
+        blocker = self.base / "a-file"
+        blocker.write_bytes(b"not a folder")
+        bad = str(blocker / "sub\x01dir")
+
+        def answer(prompt):
+            if "[да/нет]" in prompt:
+                return "да"
+            return "1" if "номер" in prompt else bad
+
+        destination = self.base / "restored.sqlite3"
+        args = SimpleNamespace(backup=str(backup), dest=str(destination), root=[])
+        with mock.patch.object(rt, "ask", side_effect=answer), mock.patch.object(rt, "log"), \
+                mock.patch.object(rt, "human_ok") as human_ok, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(rt.core.CoreError) as caught:
+                rt.cmd_db_restore(args)
+        said = str(caught.exception)
+        self.assertIn("создать не удалось", said)
+        self.assertIn("\\x01", said)                    # невидимый знак назван, а не пропущен
+        self.assertIn("База не восстановлена", said)
+        human_ok.assert_not_called()
+        self.assertFalse(destination.exists())
+
+    def test_wizard_refuses_a_user_number_that_is_not_a_number(self):
+        # Тот же вид, что П2-7: нечисловой ответ на вопрос о номере пользователя — отказ словами, без трассировки.
+        import rt
+        from types import SimpleNamespace
+
+        info = {"path": "резерв", "recordings": 0, "roots": [{"root_id": "r", "path": str(self.base), "kind": "documents"}],
+                "users": [{"user_id": "u1", "display_name": "Первый"}, {"user_id": "u2", "display_name": "Второй"}],
+                "restore_guard_locked": True, "warning": []}
+        args = SimpleNamespace(backup="резерв", dest=str(self.base / "restored.sqlite3"), root=[f"r={self.base}"])
+        for reply in ("два", "", "3", "²"):
+            with self.subTest(reply=reply), mock.patch.object(rt.core, "inspect_backup", return_value=info), \
+                    mock.patch.object(rt, "ask", return_value=reply), mock.patch.object(rt, "human_ok") as human_ok, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(rt.core.CoreError) as caught:
+                    rt.cmd_db_restore(args)
+                self.assertIn("некорректный номер пользователя", str(caught.exception))
+                human_ok.assert_not_called()
+
     def test_model_step_header_dates_audio_from_its_place(self):
         # F356-1: в снимке стенограммы только имя аудио; модельный шаг берёт полный путь из места аудио,
         # иначе шапка свёртки теряет дату файла аудио.

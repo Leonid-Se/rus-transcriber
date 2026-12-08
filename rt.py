@@ -179,7 +179,14 @@ def cmd_db_restore(a):
             purpose = "места аудио" if root_id in audio else "восстановленных документов"
             if ask(f"Папка «{path}» не существует; создать для {purpose}? "
                    f"[да/нет]: ").lower() in ("да", "д", "y", "yes"):
-                Path(path).mkdir(parents=True, exist_ok=True)
+                try:
+                    Path(path).mkdir(parents=True, exist_ok=True)
+                except OSError as ex:      # опечатка или недопустимый знак в пути — отказ словами, не трассировка
+                    shown = "".join(c if c.isprintable() else f"\\x{ord(c):02x}" for c in path)
+                    raise core.CoreError(
+                        f"папку «{shown}» создать не удалось ({ex.strerror or ex}). Проверьте путь: нет ли опечатки "
+                        "или недопустимых знаков. База не восстановлена; запустите мастер снова с верным путём"
+                    ) from None
             else:
                 raise core.CoreError("пути документных корней должны существовать")
     users = info["users"]
@@ -188,7 +195,8 @@ def cmd_db_restore(a):
     else:
         for index, user in enumerate(users, 1):
             say(f"{index}. {user['display_name'] or '(без имени)'}")
-        choice = int(ask("Кому принадлежит восстановленная база? Введите номер: ")) - 1
+        answer = ask("Кому принадлежит восстановленная база? Введите номер: ")
+        choice = int(answer) - 1 if answer.isdecimal() else -1     # не число — отказ словами, не трассировка
         if not 0 <= choice < len(users):
             raise core.CoreError("некорректный номер пользователя")
         user_id = users[choice]["user_id"]

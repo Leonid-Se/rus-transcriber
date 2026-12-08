@@ -185,7 +185,8 @@ audio{width:100%;height:36px}
   const CLIP_FAILED = "Звук места не загрузился: файла клипа нет или он не открывается.";
   // шаг А: звук места не загрузился в этой сессии страницы («id#редакция») — кнопок прослушивания нет, как без клипа
   const clipFailed = new Set();
-  const clipFailedNote = () => Object.assign(document.createElement("p"), {className: "side clip-failed", textContent: CLIP_FAILED});
+  // clip_missing — звука нет и нарезать его не из чего (файла записи нет): надпись программы, что делать
+  const clipFailedNote = (text) => Object.assign(document.createElement("p"), {className: "side clip-failed", textContent: text || CLIP_FAILED});
   const playedSpans = {};          // «id#редакция» → слитые проигранные куски клипа в этой сессии страницы
   const heardHere = new Set();     // «id#редакция»: отрезок места проигран целиком в этой сессии
   const isListen = (o) => !!(o && o.decision && o.decision.listened);
@@ -1099,7 +1100,7 @@ audio{width:100%;height:36px}
     c.append(head);
 
     const listenKey = `${it.id}#${revOf(it)}`;
-    if (!man.clips_removed && it.clip && clipFailed.has(listenKey)) c.append(clipFailedNote());
+    if (!man.clips_removed && it.clip && (it.clip_missing || clipFailed.has(listenKey))) c.append(clipFailedNote(it.clip_missing));
     else if (!man.clips_removed && it.clip) {    // карточка без звука: нет исходной записи или клип не нарезался
       const au = document.createElement("audio"); au.controls = true; au.preload = "none"; au.src = it.clip;
       au.addEventListener("play", () => sendInteraction(it, "audio_play"));
@@ -1145,7 +1146,7 @@ audio{width:100%;height:36px}
     const state = document.createElement("div"); state.className = "state";
     if (stale) { c.append(staleView(it, a, state), state); return c; }
     // нет звука места (или он не загрузился) и место не прослушано раньше — кнопок прослушивания нет (раздел 10)
-    const canHear = !man.clips_removed && !!it.clip && !clipFailed.has(listenKey), heardNow = heardOf(it);
+    const canHear = !man.clips_removed && !!it.clip && !it.clip_missing && !clipFailed.has(listenKey), heardNow = heardOf(it);
     if (holdsApplied(it, a)) {
       const er = document.createElement("div"); er.className = "edit-row";
       const st = stateOf(it, a), noUndo = undoOf(it) === false, acts = appliedActions(it, a);

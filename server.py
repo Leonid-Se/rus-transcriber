@@ -97,7 +97,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.08.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.09.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -1559,7 +1559,10 @@ def apply_answers(job_id: str, drop_audio: bool = False) -> str:
     jp, md = _job_json(job_id)
     if not jp:
         return "Расшифровка не найдена или ещё не готова"
-    rep = core.apply_answers(job_id)
+    try:
+        rep = core.apply_answers(job_id)
+    except (core.CoreError, storage.StorageError) as ex:   # причина отказа — агенту, не «Error executing tool»
+        return core.say_error(ex)
     if drop_audio:
         rep["audio_removed"] = P.drop_audio(jp)
     return json.dumps(core.with_card_order(job_id, rep), ensure_ascii=False, indent=1)

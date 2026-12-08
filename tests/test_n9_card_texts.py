@@ -577,5 +577,92 @@ class T257cPlanTests(six.Case):
             self.assertFalse(transcript.place_unresolved(self.place_of(jp, "r1")))
 
 
+class P211ListenWordsPlanTests(six.Case):
+    def test_words_confirmed_by_listening_stay_in_the_plan_line(self):
+        """П2-11: у места «сбой прохода» нет word_ids; «Я прослушал: слова в стенограмме верны» слова оставляет,
+        и строка «в тексте будет» показывает их, а не «∅». Показ совпадает с тем, что сделает «Применить»."""
+        asr = {"id": "r5", "status": "open", "t": 3.0, "t1": 3.0, "t2": 3.2, "gap": [3.0, 3.2],
+               "speaker": None, "text": "", "reasons": ["asr"],
+               "asr_problem": {"model": "whisper", "state": "empty_unknown", "words_from": []}}
+        with files(six.result(extra_review=[asr]), six.questions() + [{"id": "r5", "options": [six.AS_IS]}]) \
+                as (jp, md, version):
+            self.press(jp, version, "Я прослушал: слова в стенограмме верны", aid="r5")
+            row = plan_rows(jp, md)["r5"]
+            self.assertEqual(row["group"], "change")
+            self.assertEqual(row["context"], {"before": "начало вот дальше", "center": "та", "after": ""})
+            before = self.texts(jp)
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r5"), "applied")
+            self.assertEqual(self.texts(jp), before)              # слово осталось, как показал список
+
+
+def overlapped(at=2.1):
+    """Место r2 «вот» (2,0–2,2) с word_ids и слово другого говорящего «угу» (at) внутри его интервала."""
+    data = six.result()
+    data["review"][1].update(t2=2.2)
+    data["segments"].append({"start": 2.1, "end": 2.3, "label": "speaker-2", "speaker": "Борис", "text": "угу",
+                             "words": [six.word("b1", "угу", at, at + 0.2)]})
+    data["speakers"], data["speaker_labels"] = ["Анна", "Борис"], ["speaker-1", "speaker-2"]
+    return data
+
+
+class T3685PlanMatchesApplyTests(six.Case):
+    """T368-5: строка «в тексте будет» совпадает с тем, что сделает «Применить», и при наложении: слово другого
+    говорящего внутри места ответ не трогает — показ его не теряет. Для каждого вида ответа."""
+    QS = six.questions()[:1] + [{"id": "r2", "question": "Проверьте", "recommended": 0,
+                                 "options": [six.AS_IS, {"label": "«вон»", "decision": {"text": "вон"}}]}] \
+        + six.questions()[2:]
+
+    @staticmethod
+    def plain(text):
+        """Строка без меток «Имя: » (их ставит «стало» своего ответа) — для сверки со словами результата."""
+        import re
+        return re.sub(r"(?:^|(?<=\s))[А-ЯЁA-Z][а-яёa-z]+: ", "", text)
+
+    def line(self, row):
+        return self.plain(" ".join(x for x in (row["context"]["before"], row["context"]["center"],
+                                               row["context"]["after"]) if x))
+
+    def check(self, jp, md, want_center, outcome="applied"):
+        row = plan_rows(jp, md)["r2"]
+        self.assertEqual(row["group"], "change", row)
+        self.assertEqual(self.plain(row["context"]["center"]), want_center)
+        shown = self.line(row)
+        self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r2"), outcome)
+        result = " ".join(w["w"] for w in sorted(self.flat(jp), key=lambda w: w["s"]))
+        self.assertIn(shown, result, "список перед «Применить» не совпал с результатом")
+
+    def test_choice_with_text(self):
+        with files(overlapped(), self.QS) as (jp, md, version):
+            self.press(jp, version, "«вон»", aid="r2")
+            self.check(jp, md, "вон угу")
+
+    def test_as_is(self):
+        with files(overlapped(), self.QS) as (jp, md, version):
+            self.press(jp, version, "Оставить как есть", aid="r2")
+            self.check(jp, md, "вот угу")
+
+    def test_free_text(self):
+        with files(overlapped(), self.QS) as (jp, md, version):
+            self.save(jp, version, aid="r2", text="вон")
+            self.check(jp, md, "вон угу")
+
+    def test_free_text_whose_result_window_holds_the_other_word(self):
+        """O368-1: слово другого говорящего в окне «стало» своего ответа (2,03 с) уже в нём — второй раз не
+        показывается ни в списке, ни в предпросмотре карточки."""
+        import review_page
+        with files(overlapped(at=2.03), self.QS) as (jp, md, version):
+            preview = review_page.preview_answer(jp, md, "r2", "вон")["context"]
+            self.assertEqual(self.plain(preview["center"]), "вон угу")
+            self.save(jp, version, aid="r2", text="вон")
+            self.check(jp, md, "вон угу")
+
+    def test_undo(self):
+        with files(overlapped(), self.QS) as (jp, md, version):
+            self.press(jp, version, "«вон»", aid="r2")
+            self.assertEqual(outcomes(core_apply.apply_answers(jp, md)).get("r2"), "applied")
+            self.save(jp, version, aid="r2", kind="revert")
+            self.check(jp, md, "вот угу", outcome="reverted")
+
+
 if __name__ == "__main__":
     unittest.main()

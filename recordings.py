@@ -485,11 +485,12 @@ def write_review_pack_state(document_path, state):
         store.close()
 
 
-def append_review_event(document_path, event, state=None):
+def append_review_event(document_path, event, state=None, same=None):
     """Записать событие карточки в таблицу событий (Х1): без ревизии разбора и без пересборки документа.
 
     state — состояние пакета, когда событие меняет прослушанные отрезки (heard): тогда в той же транзакции
-    пишется ревизия разбора. state=None — прослушанные отрезки не изменились."""
+    пишется ревизия разбора. state=None — прослушанные отрезки не изменились. same — поля повтора
+    (Store.append_review_event): повтор ничего не пишет и возвращает seq прежнего события."""
     if answer_draft_for(document_path) is not None:
         raise RuntimeError("card events are not written inside an answer draft")
     store, binding = open_for_document(document_path)
@@ -504,8 +505,8 @@ def append_review_event(document_path, event, state=None):
             if not changed:
                 expected = review = None
         result = store.append_review_event(recording_id, event, str(uuid.uuid4()), context,
-                                           expected_versions=expected, review=review)
-        return {"stored": True, **result}
+                                           expected_versions=expected, review=review, same=same)
+        return {"stored": not result.get("duplicate"), **result}
     finally:
         store.close()
 

@@ -569,8 +569,12 @@ def _add_answers(json_path, answers, source, trusted_actor="unknown", submission
             rows = tx.review_answer_rows(recording_id)
             decisions = {d["decision_id"]: d for d in tx.review_decision_rows(recording_id)}
             names = {u["user_id"]: u["display_name"] for u in tx.list_users()}
+            shows = {a["show_seq"]: tx.review_event(recording_id, a["show_seq"]) for a in answers
+                     if isinstance(a, dict) and type(a.get("show_seq")) is int and
+                     1 <= a["show_seq"] <= SQLITE_MAX_INT}
             rows_out, rep = answer_rows(answers, pack.get("manifest") or {}, rows, decisions,
-                                        pack.get("in_force") or {}, source, context, submission_id, names=names)
+                                        pack.get("in_force") or {}, source, context, submission_id, names=names,
+                                        shows=shows)
             return rows_out, {"report": rep}
 
         result = store.submit_review_answers(recording_id, request, submission_id, context, build=build)
@@ -584,9 +588,30 @@ def _add_answers(json_path, answers, source, trusted_actor="unknown", submission
     return rep
 
 
-def answer_rows(answers, man, rows, decisions, in_force, source, context, operation_id, *, names=None):
+SQLITE_MAX_INT = 2 ** 63 - 1       # номер показа больше — не номер строки: связи нет (NULL), ответ принимается
+
+
+def show_link(a, it, shows, context):
+    """show_seq ответа (Р5, TR-8): номер показа карточки, после которого дан ответ, — только если показ той же
+    карточки, места (place_uid), версии пакета и редакции, той же вкладки и того же участника, что автор ответа.
+    Иначе None: связь не пишется, ответ не отклоняется. У ответа не человека (MCP, облако, импорт) связи нет."""
+    user = context["author_ref"].get("user_id") if context["actor_kind"] == "human" else None
+    seq = a.get("show_seq")
+    event = (shows or {}).get(seq) if type(seq) is int else None
+    if not event or not user or not isinstance(a.get("session"), str):
+        return None
+    rev = a.get("rev") if a.get("rev") is not None else 1
+    if (event.get("type") == "card_visible" and event.get("id") == it["id"] and
+            event.get("place_uid") == it["place_uid"] and event.get("version") == a.get("version") and
+            event.get("rev", 1) == rev and event.get("session") == a["session"] and event.get("user_id") == user):
+        return seq
+    return None
+
+
+def answer_rows(answers, man, rows, decisions, in_force, source, context, operation_id, *, names=None, shows=None):
     """Строки одной отправки по текущему снимку (внутри транзакции): проверки кода места, редакции, метки выбора,
-    ссылки supersedes и chooses. -> (строки для записи, отчёт)."""
+    ссылки supersedes и chooses, связь с показом (shows — события показа по номерам из запроса, Р5).
+    -> (строки для записи, отчёт)."""
     items = {it["id"]: it for it in man.get("items") or []}
     cards = card_order(man)
     by_id = {r["answer_id"]: r for r in rows}
@@ -596,8 +621,12 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
                   context["author_ref"].get("user_id") else None)
 
     def base(a, it, rev, version):
-        return {"place_key": it["id"], "place_uid": it["place_uid"], "pack_version": version, "card_rev": rev,
-                "card_fp": hashlib.sha256(card_fp(it).encode("utf-8")).hexdigest(), "source": source}
+        row = {"place_key": it["id"], "place_uid": it["place_uid"], "pack_version": version, "card_rev": rev,
+               "card_fp": hashlib.sha256(card_fp(it).encode("utf-8")).hexdigest(), "source": source}
+        show = show_link(a, it, shows, context)
+        if show is not None:
+            row["show_seq"] = show
+        return row
 
     def reject(a, it, why, rev, version, payload=None, kind=None):
         rep["rejected"].append({"id": it["id"], "why": why, **({"version": a.get("version")} if version else {}),

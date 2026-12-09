@@ -51,7 +51,7 @@ class ReviewEvents(unittest.TestCase):
             self.assertTrue(review_pack.add_interaction_event(jp, "r1", version, "card_visible", SESSION)["stored"])
             self.assertTrue(review_pack.add_interaction_event(jp, "r1", version, "audio_play", SESSION)["stored"])
             again = review_pack.add_interaction_event(jp, "r1", version, "card_visible", SESSION)
-            self.assertEqual(again, {"stored": False, "duplicate": True})
+            self.assertEqual(again, {"stored": False, "duplicate": True, "seq": 1})      # Р5: seq прежнего показа
             after = head(jp)
             self.assertEqual(after["review_revision"], before["review_revision"])
             self.assertEqual([(e["id"], e["type"], e["session"]) for e in after["table"]],

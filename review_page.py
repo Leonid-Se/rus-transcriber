@@ -881,10 +881,15 @@ def main():
                     event = json.loads(body.decode("utf-8"))
                     if not isinstance(event, dict):
                         return self._send(400, {"error": "ожидается объект события"})
+                    # показ несёт участника (Р5, TR-8); вкладка, открытая до обновления, поля не шлёт — её показ
+                    # пишется без участника и с ответом не связывается. Присланный пустой — отказ как неизвестному
+                    participant = event.get("participant")
+                    if participant is not None and not isinstance(participant, str):
+                        return self._send(400, {"error": NO_PARTICIPANT})
                     with lock:
                         rep = P.add_interaction_event(
                             a.json_path, event.get("id"), event.get("version"),
-                            event.get("type"), event.get("session"), event.get("rev"))
+                            event.get("type"), event.get("session"), event.get("rev"), user_id=participant)
                     return self._send(200, rep)
                 if u == "api/voice":
                     q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}

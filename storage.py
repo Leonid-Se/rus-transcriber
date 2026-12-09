@@ -2441,11 +2441,13 @@ class Store:
             _restore_from=(source_revision, review_revision))
 
     def append_review_event(self, recording_id, event, operation_id, context, *,
-                            expected_versions=None, review=None):
+                            expected_versions=None, review=None, same=None):
         """Добавить событие карточки в таблицу событий без ревизии разбора.
 
         review — новый снимок разбора, когда событие меняет прослушанные отрезки (heard): тогда в той же
-        транзакции пишется ревизия разбора (как commit_change, с проверкой expected_versions)."""
+        транзакции пишется ревизия разбора (как commit_change, с проверкой expected_versions).
+        same — поля, по которым событие считается повтором (показ карточки, Р5): если у записи уже есть событие с
+        теми же значениями, ничего не пишется и возвращается его seq с duplicate=True."""
         _uuid(recording_id)
         _uuid(operation_id)
         _context(context)
@@ -2464,6 +2466,12 @@ class Store:
             if replay is not None:
                 return replay
             self._check_context_refs(context)
+            if same is not None:
+                for row in self.db.execute("SELECT seq, event_json FROM review_events WHERE recording_id=? "
+                                           "ORDER BY seq", (recording_id,)):
+                    old = _loads(row["event_json"])
+                    if all(old.get(key) == value for key, value in same.items()):
+                        return {"recording_id": recording_id, "seq": row["seq"], "duplicate": True}
             if review is not None:
                 # ревизия разбора — своей операцией, ключ выводится из ключа события: повтор события её не удвоит
                 self.commit_change(recording_id, expected_versions,
@@ -2485,6 +2493,12 @@ class Store:
         """События карточек записи из таблицы, по порядку записи."""
         return [_loads(row["event_json"]) for row in self.db.execute(
             "SELECT event_json FROM review_events WHERE recording_id=? ORDER BY seq", (recording_id,))]
+
+    def review_event(self, recording_id, seq):
+        """Событие карточки записи по номеру seq или None (связь показа с ответом, Р5)."""
+        row = self.db.execute("SELECT event_json FROM review_events WHERE recording_id=? AND seq=?",
+                              (recording_id, seq)).fetchone()
+        return _loads(row["event_json"]) if row else None
 
     # Блок Р: функции строк ответов и решений (Р1); логика места (действующий ответ, расхождение, выбор) —
     # review_answers.place_answers (Р2+Р3).

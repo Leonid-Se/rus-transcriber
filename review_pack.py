@@ -26,6 +26,7 @@
 Запуск отдельно (распознавание голосовых ответов, нужно отдельным процессом, чтобы сервер MCP не держал модель):
     python review_pack.py recognize <файл> [<файл> ...]   → JSON {файл: текст}
 """
+import contextlib
 import copy
 import hashlib
 import json
@@ -1473,8 +1474,13 @@ def answers_state(json_path, default=None):
     return _read_answers(json_path, {"answers": {}} if default is None else default)
 
 
-def add_interaction_event(json_path, aid, version, event_type, session, rev=None):
-    """Сохраняет локальный факт показа карточки или действия с её клипом (rev — редакция карточки на странице)."""
+def add_interaction_event(json_path, aid, version, event_type, session, rev=None, user_id=None):
+    """Сохраняет локальный факт показа карточки или действия с её клипом (rev — редакция карточки на странице).
+
+    Показ (card_visible, Р5, TR-8) несёт место (place_uid), вкладку (session) и участника (user_id — кто отвечает
+    на странице; неизвестный — отказ storage.Refused). Повтор показа — то же место, версия, редакция, вкладка и
+    участник — не пишется; ответ и для нового, и для повторного несёт seq события: страница отдаёт его с ответом
+    (show_seq). Показ без участника (старая вкладка) пишется, но для связи с ответом непригоден."""
     allowed = {"card_visible", "card_rendered", "audio_play", "audio_ended", "place_heard"}
     if event_type not in allowed:
         raise ValueError("неизвестное событие карточки")
@@ -1498,25 +1504,33 @@ def add_interaction_event(json_path, aid, version, event_type, session, rev=None
         if event_type == "place_heard":
             # отрезок берётся из карточки (manifest), не со страницы: страница только сообщает, что он проигран
             _note_heard(store, man, item)
-        events = store.setdefault("interaction_events", [])
-        if event_type == "card_visible" and any(
-                row.get("id") == aid and row.get("version") == version and row.get("rev", 1) == card_rev(item) and
-                row.get("type") == event_type and row.get("session") == session for row in events):
-            return {"stored": False, "duplicate": True}
         event = {"id": aid, "version": version, "diagnostic_id": item.get("diagnostic_id"),
                  "type": event_type, "session": session, "source": "local", "ts": _now()}
         if card_rev(item) != 1:
             event["rev"] = card_rev(item)
+        visible = event_type == "card_visible"
+        if visible and item.get("place_uid"):
+            event["place_uid"] = item["place_uid"]
+        if visible and user_id is not None:
+            event["user_id"] = user_id
+        # повтор показа отсекается в той же транзакции, что и запись (событие до Р5 — без места и участника —
+        # повтором нового не считается)
+        same = ({key: event.get(key) for key in ("type", "id", "version", "rev", "session", "place_uid", "user_id")}
+                if visible else None)
         # SQLite (Х1): событие — строка таблицы событий, без ревизии разбора; ревизия — только если изменились
-        # прослушанные отрезки (heard), в той же транзакции
+        # прослушанные отрезки (heard), в той же транзакции. Автор операции показа — участник (Р5)
         import recordings
-        rep = recordings.append_review_event(
-            json_path, event, store if store.get("heard") != heard_before else None)
+        with (recordings.operation_for_document(json_path, "human", user_id) if visible and user_id is not None
+              else contextlib.nullcontext()):
+            rep = recordings.append_review_event(
+                json_path, event, store if store.get("heard") != heard_before else None, same=same)
+        if rep.get("duplicate"):
+            return {"stored": False, "duplicate": True, "seq": rep["seq"]}
         if not rep.get("stored"):
             # событие не записано (резерв перед обновлением базы не удался); heard_saved — записаны ли
             # прослушанные отрезки этого события
             return {"stored": False, "warning": rep["warning"], "heard_saved": bool(rep.get("heard_saved"))}
-        return {"stored": True, "event": event}
+        return {"stored": True, "event": event, "seq": rep["seq"]}
 
 
 def _heard_carried(old_store, new_man):

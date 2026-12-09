@@ -170,7 +170,8 @@ class ReviewHTTP(unittest.TestCase):
         self.assertEqual(send("audio_ended")[0], 200)
         self.assertEqual(send("audio_play", "old")[0], 400)
         self.assertEqual(send("unexpected")[0], 400)
-        events = P.answers_state(self.jp)["interaction_events"]       # страница в базе событий не отдаёт
+        # страница в базе событий не отдаёт; сервер общий для тестов класса — события этой вкладки
+        events = [e for e in P.answers_state(self.jp)["interaction_events"] if e["session"] == "session-1234"]
         self.assertEqual([e["type"] for e in events], ["card_visible", "audio_play", "audio_ended"])
         self.assertTrue(all(e["diagnostic_id"] == "missed-0001" for e in events))
 
@@ -308,6 +309,30 @@ class ReviewHTTP(unittest.TestCase):
         self.assertEqual(status, 200, data)
         places = json.loads(self.request("api/answers")[1])["places"]
         self.assertIn("Тест-Б", [x["author"] for x in places["r1"]["answers"]])     # сервер — общий для тестов класса
+
+    def test_event_returns_seq_and_takes_participant(self):
+        """Р5 (TR-8): api/event отдаёт seq показа — и для повтора (тот же); участник не текстом — отказ."""
+        headers = {"Content-Type": "application/json"}
+        event = {"id": "r1", "version": "v1", "type": "card_visible", "session": "http-tab-r5",
+                 "participant": DB.participant_of(self.jp)}
+        status, data, _ = self.post("api/event", json.dumps(event).encode(), **headers)
+        self.assertEqual(status, 200, data)
+        first = json.loads(data)
+        self.assertIsInstance(first["seq"], int)
+        status, data, _ = self.post("api/event", json.dumps(event).encode(), **headers)
+        self.assertEqual((status, json.loads(data)), (200, {"stored": False, "duplicate": True, "seq": first["seq"]}))
+        from review_page import NO_PARTICIPANT
+        status, data, _ = self.post("api/event", json.dumps(dict(event, participant=7)).encode(), **headers)
+        self.assertEqual((status, json.loads(data)["error"]), (400, NO_PARTICIPANT))
+        # T378-4: присланный пустой участник — отказ как неизвестному; без поля (старая вкладка) — показ без участника
+        import storage
+        status, data, _ = self.post("api/event", json.dumps(dict(event, participant="", session="http-tab-r5-empty")
+                                                             ).encode(), **headers)
+        self.assertEqual((status, json.loads(data)["error"]), (400, storage.PARTICIPANT_UNKNOWN))
+        old = {k: v for k, v in event.items() if k != "participant"}
+        status, data, _ = self.post("api/event", json.dumps(dict(old, session="http-tab-r5-old")).encode(), **headers)
+        self.assertEqual(status, 200, data)
+        self.assertNotIn("user_id", json.loads(data)["event"])
 
     def test_new_routes_enforce_origin_and_version(self):
         payload = json.dumps({"id": "r1", "version": "old", "text": "пример"}).encode()

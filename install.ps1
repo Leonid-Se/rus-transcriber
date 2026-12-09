@@ -882,7 +882,7 @@ if (HasNonAscii $Target) {
           "Запустите с латинским путём, например:  .\install.ps1 -Target C:\rus-transcriber")
 }
 foreach ($od in @($env:OneDrive, $env:OneDriveConsumer, $env:OneDriveCommercial)) {
-    if ($od -and $Target.StartsWith($od, [StringComparison]::OrdinalIgnoreCase)) {
+    if ($od -and ($Target -ieq $od.TrimEnd("\") -or $Target.StartsWith($od.TrimEnd("\") + "\", [StringComparison]::OrdinalIgnoreCase))) {
         Fail "Папка внутри OneDrive ($od). Синхронизация сломает окружение Python. Выберите другое место."
     }
 }

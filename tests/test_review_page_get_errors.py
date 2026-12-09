@@ -39,7 +39,7 @@ review_page.main()
             with stderr.open("w+", encoding="utf-8") as log:
                 proc = subprocess.Popen(
                     [sys.executable, "-B", "-c", script, str(flag), str(root / "recording.json"), str(status)],
-                    cwd=str(PROJECT), env=os.environ.copy(), stdin=subprocess.PIPE,
+                    cwd=str(PROJECT), env=dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8"), stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL, stderr=log)
                 try:
                     for _ in range(100):

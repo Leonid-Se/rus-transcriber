@@ -29,6 +29,17 @@
 
 
 `--plan` печатает раскладку и ожидаемую нагрузку групп, ничего не запуская.
+
+Для частых полных прогонов после больших правок (одна команда, без обёрток):
+
+    python -B tests/run_parallel.py --sandbox --durations-out durations.txt   # новая песочница, секунды по тестам в файл
+    python -B tests/run_parallel.py --sandbox --rerun-failed ПЕСОЧНИЦА/last-failed.txt   # повторить только упавшее
+    python -B tests/run_parallel.py --sandbox --changed origin/main           # первый круг по диффу; приёмка — полный прогон
+
+`--sandbox [КОРЕНЬ]` — корень прогона создаётся новым в КОРНЕ (по умолчанию во временной папке системы) с `data/` и
+`tmp/`; результат песочницы тот же (убирается после успеха, остаётся после неудачи, путь печатается). `last-failed.txt`
+(упавшие модули, по одному в строке) пишется в песочницу при любой неудаче. `--durations-out ФАЙЛ` пишет секунды по
+тестам независимо от `-v`. Каждая группа по завершении печатает строку с числом тестов, секундами и остатком групп.
 `--modules-file ФАЙЛ` запускает только названные модули (по одному в строке; выборка PR — `tests/select_tests.py`).
 Сверка с `discover` при этом прежняя: весь список модулей и число тестов каждого запущенного модуля.
 """
@@ -373,6 +384,21 @@ def skipped_whole(text):
     return SETUP_SKIPPED.findall(text)
 
 
+FAILED_TEST = re.compile(r"^(?:FAIL|ERROR): \S+ \(([\w.]+)\)", re.M)      # у subTest после скобок ещё «[msg]» или «(i=1)»
+
+
+def failed_modules_of(bad_runs, known):
+    """Модули упавших тестов по строкам `FAIL:`/`ERROR:`; группа без итога (убита, вылетела) — все её модули."""
+    names = set()
+    for r in bad_runs:
+        found = set()
+        for test_id in FAILED_TEST.findall(r.output):
+            parts = test_id.split(".")
+            found.add(parts[-1] if "_FailedTest" in parts else parts[0])      # не загрузился модуль: имя — последнее
+        names |= (found & set(known)) if found and r.summary else set(r.modules)
+    return sorted(names)
+
+
 def shown_output(r, verbose):
     """Вывод группы для людей: без строк «… ok» подробного режима, который включён ради сверки (иначе — как есть)."""
     if verbose:
@@ -417,20 +443,49 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
     ap.add_argument("--no-count", action="store_true", help="не сверять число тестов с discover")
     ap.add_argument("--strict-tmp", action="store_true", help="остаток во временной папке группы — отказ")
     ap.add_argument("--modules-file", metavar="ФАЙЛ", help="запустить только эти модули (по одному в строке)")
+    ap.add_argument("--sandbox", nargs="?", const="", metavar="КОРЕНЬ",
+                    help="новая песочница прогона (data/ и tmp/) во временной папке системы или в КОРНЕ: убирается после "
+                         "успеха, остаётся после неудачи")
+    ap.add_argument("--durations-out", metavar="ФАЙЛ", help="записать секунды по тестам в файл (независимо от -v)")
+    ap.add_argument("--rerun-failed", metavar="ФАЙЛ", help="прогнать только модули из last-failed.txt прошлого прогона")
+    ap.add_argument("--changed", nargs="?", const="origin/main", metavar="БАЗА",
+                    help="модули по диффу БАЗА..HEAD (только закоммиченное; по умолчанию origin/main) через tests/select_tests.py; только для "
+                         "первого круга, приёмка — полный прогон")
     args = ap.parse_args(argv)
 
     repo = Path(repo)
     tests_dir = repo / "tests"
     table_path = Path(args.table) if args.table else tests_dir / "parallel_durations.json"
     all_modules = modules = list_modules(tests_dir)
-    if args.modules_file:
-        if args.sequential:
-            print("--modules-file не сочетается с --sequential", file=out)
+    pickers = [f for f, v in (("--modules-file", args.modules_file), ("--rerun-failed", args.rerun_failed),
+                              ("--changed", args.changed)) if v]
+    if len(pickers) > 1:
+        print(f"{' и '.join(pickers)} не сочетаются друг с другом", file=out)
+        return 2
+    if pickers and args.sequential:
+        print(f"{pickers[0]} не сочетается с --sequential", file=out)
+        return 2
+    if args.changed:
+        try:
+            import select_tests
+            chosen, full, reasons = select_tests.select(
+                repo, select_tests.changed_files(repo, args.changed, "HEAD"), durations=load_table(table_path)[0])
+        except Exception as exc:                  # сбой выбора не должен молча сузить прогон
+            print(f"--changed: выбор не удался ({exc}); запустите полный набор", file=out)
             return 2
-        chosen = sorted(set(Path(args.modules_file).read_text(encoding="utf-8").split()))
+        print("Набор по диффу: " + ("ПОЛНЫЙ" if full else "выборка") + "".join("\n  " + r for r in reasons), file=out)
+        chosen = sorted(set(chosen) & set(all_modules))
+        modules = chosen or modules
+    elif pickers:
+        flag, path = ("--modules-file", args.modules_file) if args.modules_file else ("--rerun-failed", args.rerun_failed)
+        try:
+            chosen = sorted(set(Path(path).read_text(encoding="utf-8").split()))
+        except OSError as exc:
+            print(f"{flag}: файл не читается ({exc})", file=out)
+            return 2
         unknown = [m for m in chosen if m not in all_modules]
         if unknown or not chosen:
-            print("--modules-file: " + (f"нет в наборе: {', '.join(unknown)}" if unknown else "список пуст"), file=out)
+            print(f"{flag}: " + (f"нет в наборе: {', '.join(unknown)}" if unknown else "список пуст"), file=out)
             return 2
         modules = chosen
     seed = None
@@ -476,9 +531,16 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
             say(f"FAILED (run problems={len(plan_problems)})")
             return 2
 
-    root = Path(tempfile.mkdtemp(prefix="rt-par-"))
+    if args.sandbox is not None and args.sandbox:
+        Path(args.sandbox).mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="rt-par-", dir=args.sandbox or None))
+    if args.sandbox is not None:                   # песочница прогона: свои data/ и tmp/ у самого запускателя
+        for sub_dir in ("data", "tmp"):
+            (root / sub_dir).mkdir(exist_ok=True)
+        say(f"песочница прогона: {root}")
     tree_before = tree_state(repo)
-    extra = (["-v"] if args.verbose else []) + (["--durations", "0"] if args.update_table or args.durations else [])
+    want_times = args.update_table or args.durations or bool(args.durations_out)
+    extra = (["-v"] if args.verbose else []) + (["--durations", "0"] if want_times else [])
     runs, counter, clean = [], None, False
     try:
         if args.sequential:
@@ -501,13 +563,20 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
         if counter:
             counter.start()
         deadline = started + args.timeout
-        for r in runs:
-            r.wait(deadline)
-            s = r.summary
-            say(f"{r.label}: " + ("не уложилась в %d с, убита" % args.timeout if r.timed_out else
-                                  "нет итоговой строки unittest" if not s else
-                                  f"Ran {s['ran']} за {s['seconds']:.1f} с, {'OK' if s['ok'] else 'FAILED'}")
-                + f" (по часам {r.seconds:.1f} с)")
+        pending = list(runs)
+        while pending:                              # строка прогресса — в порядке завершения, не запуска
+            now = time.time()
+            ready = [r for r in pending if r.proc.poll() is not None] or (pending if now >= deadline else [])
+            for r in ready:
+                pending.remove(r)
+                r.wait(deadline)
+                s = r.summary
+                say(f"{r.label}: " + ("не уложилась в %d с, убита" % args.timeout if r.timed_out else
+                                      "нет итоговой строки unittest" if not s else
+                                      f"Ran {s['ran']} за {s['seconds']:.1f} с, {'OK' if s['ok'] else 'FAILED'}")
+                    + f" (по часам {r.seconds:.1f} с); осталось групп: {len(pending)}")
+            if pending and not ready:
+                time.sleep(0.2)
         if counter:
             counter.wait(time.time() + args.timeout)
         wall = time.time() - started
@@ -561,6 +630,15 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
             problems.append("дерево репозитория изменилось за время запуска: " + "; ".join(changed[:5]))
 
         bad = [r for r in runs if r.timed_out or not r.summary or not r.summary["ok"] or r.returncode != 0]
+        if args.durations_out:
+            times = {}
+            for r in runs:
+                times.update(test_durations(r.output))
+            Path(args.durations_out).write_text(
+                "".join(f"{secs:.3f} {test_id}\n" for test_id, secs in sorted(times.items(), key=lambda kv: (-kv[1], kv[0]))),
+                encoding="utf-8", newline="\n")
+            say(f"секунды по тестам записаны: {args.durations_out}")
+        failed_modules = failed_modules_of(bad, modules)
         if args.update_table and not bad and not problems:
             times = {}
             for r in runs:
@@ -593,6 +671,11 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
         if not args.sequential:
             say(f"групп {len(runs)}" + (f", seed {seed}" if seed is not None else "") +
                 "; суммарное время групп " + f"{sum(r.seconds for r in runs):.0f} с")
+        if failed and not failed_modules:           # упало не в тесте (нарушение запуска): повтор — весь выбор
+            failed_modules = sorted(modules)
+        if failed:
+            (root / "last-failed.txt").write_text("".join(m + "\n" for m in failed_modules), encoding="utf-8", newline="\n")
+            say(f"упавшие модули: {root / 'last-failed.txt'} (повтор: --rerun-failed)")
         clean = not failed
         return 1 if failed else 0
     finally:

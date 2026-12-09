@@ -520,5 +520,129 @@ class RunTests(Synthetic):
         self.assertEqual(sorted(data["modules"]), ["test_a", "test_b"])
 
 
+class ConvenienceFlagsTests(Synthetic):
+    def two_modules(self, bad=False):
+        self.module("test_good")
+        self.module("test_broken", fail_module() if bad else OK_MODULE)
+
+    def test_sandbox_is_created_under_the_given_root_with_data_and_tmp_and_removed_after_success(self):
+        self.two_modules()
+        base = Path(tempfile.mkdtemp(prefix="rt-runpar-base-"))
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        code, text = self.run_launcher("--jobs", "2", "--sandbox", str(base / "new"))
+        self.assertEqual(code, 0, text)
+        shown = re.search(r"песочница прогона: (.+)", text)
+        self.assertIsNotNone(shown, text)
+        shown = Path(shown.group(1))
+        self.assertEqual(shown.parent, base / "new")
+        self.assertFalse(shown.exists(), "после успеха песочница убирается")
+
+    def test_sandbox_without_root_uses_the_system_temp_and_stays_after_failure_with_the_failed_list(self):
+        self.two_modules(bad=True)
+        code, text = self.run_launcher("--jobs", "2", "--sandbox")
+        self.assertEqual(code, 1, text)
+        left = self.left_sandboxes(text)
+        self.assertEqual(len(left), 1, text)
+        self.assertEqual(left[0].parent.resolve(), Path(tempfile.gettempdir()).resolve())
+        self.assertTrue((left[0] / "data").is_dir() and (left[0] / "tmp").is_dir())
+        self.assertEqual((left[0] / "last-failed.txt").read_text(encoding="utf-8").split(), ["test_broken"])
+
+    def test_rerun_failed_runs_only_the_modules_of_the_list(self):
+        self.two_modules(bad=True)
+        code, text = self.run_launcher("--jobs", "2")
+        listed = self.left_sandboxes(text)[0] / "last-failed.txt"
+        self.assertTrue(listed.is_file(), text)
+        self.module("test_broken")                         # «исправили»: повтор зелёный и берёт только упавший модуль
+        code, text = self.run_launcher("--rerun-failed", str(listed))
+        self.assertEqual(code, 0, text)
+        self.assertRegex(text, r"Ran 2 tests in [\d.]+s")
+        self.assertIn("модулей 1 из 2 (выборка)", text)
+
+    def test_rerun_failed_with_a_missing_or_foreign_list_is_refused(self):
+        self.two_modules()
+        code, text = self.run_launcher("--rerun-failed", str(self.repo / "no-such.txt"))
+        self.assertEqual(code, 2, text)
+        listed = self.repo / "list.txt"
+        listed.write_text("test_nothing\n", encoding="utf-8")
+        code, text = self.run_launcher("--rerun-failed", str(listed))
+        self.assertEqual(code, 2, text)
+        self.assertIn("нет в наборе", text)
+
+    def test_group_without_a_summary_puts_all_its_modules_into_the_failed_list(self):
+        self.module("test_dies", "import os\nimport unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+                                 "        os._exit(7)\n")
+        code, text = self.run_launcher("--jobs", "1")
+        self.assertEqual(code, 1, text)
+        self.assertEqual((self.left_sandboxes(text)[0] / "last-failed.txt").read_text(encoding="utf-8").split(), ["test_dies"])
+
+    def test_subtest_failures_of_two_modules_in_one_group_are_both_in_the_failed_list(self):
+        sub = ("import unittest\n\n\nclass T(unittest.TestCase):\n    def test_x(self):\n"
+               "        for i in range(2):\n            with self.subTest(i=i):\n                self.assertEqual(i, 5)\n")
+        self.module("test_sub_a", sub)
+        self.module("test_sub_b", sub)
+        self.module("test_plain", fail_module())
+        self.module("test_fine")
+        code, text = self.run_launcher("--jobs", "1")
+        self.assertEqual(code, 1, text)
+        self.assertEqual((self.left_sandboxes(text)[0] / "last-failed.txt").read_text(encoding="utf-8").split(),
+                         ["test_plain", "test_sub_a", "test_sub_b"])
+
+    def test_durations_out_is_written_without_verbose_even_when_a_group_fails(self):
+        self.two_modules(bad=True)
+        target = self.repo / "durations.txt"
+        code, text = self.run_launcher("--jobs", "2", "--durations-out", str(target))
+        self.assertEqual(code, 1, text)
+        lines = target.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any(line.split()[1].startswith("test_good.") for line in lines), lines)
+        self.assertRegex(lines[0], r"^\d+\.\d{3} test_")
+
+    def test_update_table_is_not_written_when_a_group_fails(self):
+        self.two_modules(bad=True)
+        self.table(test_good=1.0, test_broken=1.0)
+        table = self.repo / "tests" / "parallel_durations.json"
+        before = table.read_text(encoding="utf-8")
+        code, text = self.run_launcher("--jobs", "2", "--update-table")
+        self.assertEqual(code, 1, text)
+        self.assertEqual(table.read_text(encoding="utf-8"), before)
+
+    def test_progress_line_after_each_group_names_the_group_and_the_groups_left(self):
+        for name in ("test_a", "test_b", "test_c"):
+            self.module(name)
+        code, text = self.run_launcher("--jobs", "3")
+        self.assertEqual(code, 0, text)
+        lefts = re.findall(r"^g\d: Ran \d+ за [\d.]+ с, OK \(по часам [\d.]+ с\); осталось групп: (\d)$", text, re.M)
+        self.assertEqual(sorted(lefts), ["0", "1", "2"], text)
+
+    def test_conflicting_pickers_are_refused(self):
+        self.two_modules()
+        listed = self.repo / "list.txt"
+        listed.write_text("test_good\n", encoding="utf-8")
+        code, text = self.run_launcher("--modules-file", str(listed), "--rerun-failed", str(listed))
+        self.assertEqual(code, 2, text)
+        code, text = self.run_launcher("--changed", "--sequential")
+        self.assertEqual(code, 2, text)
+
+    def test_changed_runs_the_modules_chosen_by_select_tests_and_says_why(self):
+        self.two_modules()
+        fake = mock.Mock()
+        fake.changed_files.return_value = ["test_good.py"]
+        fake.select.return_value = (["test_good"], False, ["изменён тест test_good"])
+        with mock.patch.dict(sys.modules, {"select_tests": fake}):
+            code, text = self.run_launcher("--changed", "base-ref")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(fake.changed_files.call_args.args[1], "base-ref")
+        self.assertIn("Набор по диффу: выборка", text)
+        self.assertIn("модулей 1 из 2 (выборка)", text)
+
+    def test_changed_with_a_failure_of_the_selection_is_refused_not_narrowed(self):
+        self.two_modules()
+        fake = mock.Mock()
+        fake.changed_files.side_effect = RuntimeError("нет git")
+        with mock.patch.dict(sys.modules, {"select_tests": fake}):
+            code, text = self.run_launcher("--changed")
+        self.assertEqual(code, 2, text)
+        self.assertIn("--changed: выбор не удался", text)
+
+
 if __name__ == "__main__":
     unittest.main()

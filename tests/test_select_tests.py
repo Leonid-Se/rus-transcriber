@@ -2,7 +2,9 @@
 
 Проверки — на синтетическом «репозитории» во временной папке; плюс сверка ядра с настоящим набором.
 """
+import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -13,10 +15,18 @@ import select_tests as st
 REAL_ROOT = Path(__file__).resolve().parent.parent
 
 
+def remove_tree(path):
+    """Удаляет папку, в том числе с `.git`: файлы объектов только для чтения Windows иначе не отдаёт (ignore_errors их оставлял)."""
+    def clear_readonly(func, target, *_):
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+    shutil.rmtree(path, onerror=clear_readonly)
+
+
 class Synthetic(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="rt-select-"))
-        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.addCleanup(remove_tree, self.root)
         (self.root / "tests").mkdir()
         for name in st.ALWAYS + st.DOCS:
             self.make_test(name)

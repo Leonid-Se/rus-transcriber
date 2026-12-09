@@ -17,7 +17,7 @@ $ast = [Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens,
 Check "installer parses" (-not $errs)
 $wanted = @("Read-RuntimeSpec", "WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
             "Get-RuntimeIdentity", "Read-VerifiedRuntimeIdentity", "Save-RuntimeInstallReport", "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
-            "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv",
+            "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv", "Find-EnvironmentDonor", "Copy-EnvironmentPackages",
             "Get-ReservedRuntimePath", "Save-PreviousRuntimePair", "Restore-PreviousRuntimePair", "Remove-InterruptedEnvironment")
 $moduleFile = Join-Path (Split-Path $Script -Parent) "install-runtime.psm1"
 $moduleAst = [Management.Automation.Language.Parser]::ParseFile($moduleFile, [ref]$tokens, [ref]$errs)
@@ -294,6 +294,47 @@ if (Test-Path "$venv\pyvenv.cfg") {
         Get-InstallEnvironment $program (Copy-Spec $spec @{ SqliteVersion = "0.0.1" })
     }) -and (Test-FileHash "$runtime\DLLs\sqlite3.dll" "SHA256" $spec.SqliteDllSha256) -and (Test-Path "$venv\Lib\site-packages\existing.txt"))
 }
+
+# ---------- новая среда из пакетов готовой установки этого компьютера (без скачивания) ----------
+if ((Get-InstallEnvironment $program $spec) -eq "ok") {
+    $donorHashes = @(Get-ChildItem $program -Recurse -Force -File | Get-FileHash | ForEach-Object { $_.Path + $_.Hash }) -join ","
+    $second = Join-Path $base "second"
+    $secondRuntime = Join-Path $second "runtime"; $secondVenv = Join-Path $second ".venv"
+    Check "donor: own folder is not a donor" ($null -eq (Find-EnvironmentDonor @($program) $program $spec))
+    Check "donor: another Python version is not a donor" ($null -eq (Find-EnvironmentDonor @($program) $second (Copy-Spec $spec @{ PythonVersion = "3.13.99" })))
+    Check "donor: missing folder is skipped, the ready installation is found" ((Find-EnvironmentDonor @("", (Join-Path $base "nothing"), $program) $second $spec) -eq $program)
+    Set-Content (Join-Path $program "install-operation.json") "{}"
+    Check "donor: installation in progress is not a donor" ($null -eq (Find-EnvironmentDonor @($program) $second $spec))
+    Remove-Item (Join-Path $program "install-operation.json")
+    try {
+        $state2 = Get-InstallEnvironment $second $spec
+        $null = Initialize-PrivateRuntime $secondRuntime (Join-Path $second "cache\runtime-dl") $spec
+        Initialize-PrivateVenv $secondVenv (Join-Path $secondRuntime "python.exe") $state2 -WithoutPip
+        Check "donor: venv without pip is not ready yet" ((Get-VenvState $secondVenv $secondRuntime $spec.PythonVersion) -eq "foreign")
+        $copied = Copy-EnvironmentPackages $program $secondVenv
+        $facts2 = Get-RuntimeFacts "$secondVenv\Scripts\python.exe" $spec.SqliteDllPath
+        Check "donor: packages copied, the new venv runs on its own runtime" ($copied -gt 0 -and
+            (Get-Content "$secondVenv\Lib\site-packages\existing.txt") -eq "keep" -and
+            (Get-InstallEnvironment $second $spec) -eq "ok" -and $facts2.base -ieq $secondRuntime -and $facts2.dll_ok)
+        Check "donor: a finished copy leaves no copying mark" (-not (Test-Path "$secondVenv\rus-transcriber-copying"))
+        Check "donor: a second copy into a filled venv is refused" (Throws { Copy-EnvironmentPackages $program $secondVenv })
+        # обрыв посреди копирования: метка осталась, папка pip уже есть — среда всё равно недостроена
+        Set-Content "$secondVenv\rus-transcriber-copying" ""
+        Check "donor: an interrupted copy (mark left, pip present) is not ok" ((Get-VenvState $secondVenv $secondRuntime $spec.PythonVersion) -eq "foreign")
+        Remove-InterruptedEnvironment $second $true $spec
+        Check "donor: an interrupted copy is removed on a clean retry" (-not (Test-Path -LiteralPath $secondVenv) -and (Test-Path -LiteralPath $secondRuntime))
+    } catch { Check "donor: $($_.Exception.Message)" $false }
+    $outsideDonor = Join-Path $base "outside-donor"; New-Item -ItemType Directory $outsideDonor | Out-Null; Set-Content "$outsideDonor\user.txt" "keep"
+    $donorLink = Join-Path $venv "Lib\site-packages\linked"
+    cmd /c mklink /J "$donorLink" "$outsideDonor" | Out-Null
+    try {
+        $third = Join-Path $base "third\.venv\Lib\site-packages"; New-Item -ItemType Directory $third -Force | Out-Null
+        Check "donor: a junction inside the donor stops the copy and is not followed" ((Throws { Copy-EnvironmentPackages $program (Join-Path $base "third\.venv") }) -and
+            -not (Test-Path (Join-Path $third "linked\user.txt")))
+    } finally { cmd /c rmdir "$donorLink" | Out-Null }
+    $donorAfter = @(Get-ChildItem $program -Recurse -Force -File | Get-FileHash | ForEach-Object { $_.Path + $_.Hash }) -join ","
+    Check "donor: the ready installation is only read" ($donorAfter -eq $donorHashes)
+} else { Check "donor: the ready installation for the donor checks was built" $false }
 
 # чужая папка распаковки SQLite в кэше не удаляется (своя папка с уникальным именем)
 $dl2 = Join-Path $base "dl2"; $foreign = Join-Path $dl2 ("sqlite-" + $spec.SqliteVersion + "-unpacked"); New-Item -ItemType Directory $foreign -Force | Out-Null; Set-Content (Join-Path $foreign "mine.txt") "keep"

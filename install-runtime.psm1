@@ -269,6 +269,8 @@ function Get-VenvState([string]$VenvDir, [string]$RuntimeDir, [string]$PythonVer
         elseif ($l -match '^\s*version\s*=\s*(.+?)\s*$') { $ver = $Matches[1] }
     }
     if (-not $pyHome) { return "foreign" }
+    # метка копирования пакетов готовой среды (Copy-EnvironmentPackages): копирование не дошло до конца
+    if (Test-Path -LiteralPath (Join-Path $VenvDir "rus-transcriber-copying")) { return "foreign" }
     if ($pyHome -notmatch '^(?:[a-z]:\\|\\\\)') { return "foreign" }
     try { $a = [IO.Path]::GetFullPath($pyHome).TrimEnd("\") } catch { return "foreign" }
     $b = [IO.Path]::GetFullPath($RuntimeDir).TrimEnd("\")
@@ -330,12 +332,69 @@ function Initialize-PrivateRuntime([string]$RuntimeDir, [string]$DownloadDir, $S
     return $true
 }
 
-function Initialize-PrivateVenv([string]$VenvDir, [string]$RuntimePy, [string]$State) {
+function Initialize-PrivateVenv([string]$VenvDir, [string]$RuntimePy, [string]$State, [switch]$WithoutPip) {
     if ($State -eq "missing") {
         if (Test-Path -LiteralPath $VenvDir) { throw "Папка $VenvDir появилась во время установки; она оставлена на месте." }
-        & $RuntimePy -I -B -m venv $VenvDir | Out-Host
+        $venvArgs = @("-I", "-B", "-m", "venv")
+        if ($WithoutPip) { $venvArgs += "--without-pip" }
+        & $RuntimePy @venvArgs $VenvDir | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "Не удалось создать .venv (код $LASTEXITCODE)." }
     }
+}
+# Готовая среда другой установки на этом компьютере, из которой можно взять пакеты вместо скачивания: тот же
+# закреплённый Python с SQLite, .venv на нём и с pip, нет начатой установки (install-operation.json), нет ссылок.
+# Кандидат только читается: проверка запускает его Python с -I -B -S, как проверку своей среды. Нет годного — $null.
+function Find-EnvironmentDonor([string[]]$Candidates, [string]$Target, $Spec) {
+    $own = [IO.Path]::GetFullPath($Target).TrimEnd("\")
+    foreach ($candidate in $Candidates) {
+        if (-not $candidate) { continue }
+        try {
+            $dir = [IO.Path]::GetFullPath($candidate).TrimEnd("\")
+            if ($dir -ieq $own -or (Test-Path -LiteralPath (Join-Path $dir "install-operation.json"))) { continue }
+            foreach ($relative in @(".venv\pyvenv.cfg", ".venv\Scripts\python.exe", ".venv\Lib\site-packages", "runtime\python.exe")) {
+                Assert-NoInstallLinks (Join-Path $dir $relative)
+            }
+            $runtime = Join-Path $dir "runtime"
+            if ((Get-VenvState (Join-Path $dir ".venv") $runtime $Spec.PythonVersion) -ne "ok") { continue }
+            if (-not (Test-RuntimeOk $runtime $Spec (Join-Path $dir ".venv\Scripts\python.exe"))) { continue }
+            return $dir
+        } catch { continue }
+    }
+    return $null
+}
+# Копирует пакеты (Lib\site-packages) готовой среды $Donor в только что созданную без pip .venv. Пишет только в
+# $VenvDir\Lib\site-packages и метку $VenvDir\rus-transcriber-copying, ничего не перезаписывает; ссылку
+# (junction/symlink) в среде-источнике не обходит, а останавливается. Пока метка есть, .venv недостроена (Get-VenvState
+# — foreign): при обрыве повтор чистой установки её убирает, а не берёт частично скопированные пакеты.
+function Copy-EnvironmentPackages([string]$Donor, [string]$VenvDir) {
+    $ErrorActionPreference = "Stop"
+    $from = Join-Path $Donor ".venv\Lib\site-packages"
+    $to = Join-Path $VenvDir "Lib\site-packages"
+    Assert-NoInstallLinks $to
+    if (@(Get-ChildItem -LiteralPath $to -Force).Count) { throw "Папка $to не пуста: пакеты готовой среды не копируются." }
+    $marker = Join-Path $VenvDir "rus-transcriber-copying"
+    [IO.File]::WriteAllText($marker, "")
+    $pending = New-Object Collections.Generic.Stack[string]
+    $pending.Push("")
+    $count = 0
+    while ($pending.Count) {
+        $relative = $pending.Pop()
+        $source = if ($relative) { Join-Path $from $relative } else { $from }
+        if ([IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) {
+            throw "$source — ссылка (junction/symlink): пакеты готовой среды не копируются."
+        }
+        [void][IO.Directory]::CreateDirectory($(if ($relative) { Join-Path $to $relative } else { $to }))
+        foreach ($entry in [IO.Directory]::GetFileSystemEntries($source)) {
+            $name = if ($relative) { Join-Path $relative ([IO.Path]::GetFileName($entry)) } else { [IO.Path]::GetFileName($entry) }
+            $attributes = [IO.File]::GetAttributes($entry)
+            if ($attributes -band [IO.FileAttributes]::Directory) { $pending.Push($name); continue }
+            if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$entry — ссылка: пакеты готовой среды не копируются." }
+            [IO.File]::Copy($entry, (Join-Path $to $name), $false)
+            $count++
+        }
+    }
+    [IO.File]::Delete($marker)
+    return $count
 }
 # Остатки прерванного запуска той же операции (вызывается только при открытой записи prepare-app/switch-app и под
 # блокировкой). runtime.new строится только под такой записью — она своя; на чистой установке своя и .venv (папка
@@ -404,5 +463,5 @@ function Restore-PreviousRuntimePair([string]$Program, [string]$Name) {
 }
 
 Export-ModuleMember -Function Read-RuntimeSpec, Get-InstallEnvironment, Initialize-PrivateRuntime,
-    Initialize-PrivateVenv, Save-RuntimeInstallReport, Get-VenvState, Get-RuntimeFacts, Test-RuntimeOk, Assert-NoInstallLinks,
+    Initialize-PrivateVenv, Find-EnvironmentDonor, Copy-EnvironmentPackages, Save-RuntimeInstallReport, Get-VenvState, Get-RuntimeFacts, Test-RuntimeOk, Assert-NoInstallLinks,
     Save-PreviousRuntimePair, Restore-PreviousRuntimePair, Remove-InterruptedEnvironment

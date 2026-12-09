@@ -27,6 +27,9 @@
       -AllowUnreviewedSource ставить из клона с незакоммиченными изменениями или из коммита,
                              которого нет в origin/main и на котором нет тега
       -SkipSelfCheck         не запускать самопроверку в конце
+      -EnvironmentFrom <папка>  при создании новой среды взять пакеты у готовой установки в этой папке (полный путь);
+                             без флага — у установки в папке по умолчанию %LOCALAPPDATA%\rus-transcriber,
+                             если там тот же Python с SQLite. Пакеты тогда не скачиваются; та установка только читается
       Код выхода 2 — программа опубликована, но не завершено подключение или самопроверка.
 
   powershell -ExecutionPolicy Bypass -File .\install.ps1 -AcceptanceCopyOnly -Target <sandbox>\program
@@ -57,6 +60,7 @@ param(
     [switch]$AllowUnreviewedSource,
     [switch]$SkipSelfCheck,
     [switch]$KeepStaleFiles,
+    [string]$EnvironmentFrom = "",
     [string]$ExtraFiles = "Show"
 )
 $LaunchParameters = $PSBoundParameters     # для команды повтора: параметры запуска как их задал человек
@@ -367,6 +371,11 @@ if (-not $Target) {
 }
 try { $Target = Get-CanonicalInstallPath $Target }
 catch { Fail $_.Exception.Message }
+# Откуда можно взять пакеты для новой среды вместо скачивания (только чтение; годность проверяется на шаге 5)
+if ($EnvironmentFrom) {
+    try { $donorCandidates = @(Get-CanonicalInstallPath $EnvironmentFrom) }
+    catch { Fail $_.Exception.Message }
+} else { $donorCandidates = @(Join-Path $env:LOCALAPPDATA $Name) }
 # До любой записи, замка и восстановления прерванной установки: на слишком длинном пути pip падает
 # (без длинных путей Windows) или библиотеки потом не загружаются (с ними). Удаление программы не ограничено.
 if (-not $Uninstall -and -not $AcceptanceCopyOnly) {
@@ -1017,8 +1026,9 @@ if ($AcceptanceCopyOnly) {
     exit 0
 }
 
-# все кэши — внутри папки программы
-$env:PIP_CACHE_DIR = Join-Path $Target "cache\pip"
+# кэш скачанных пакетов pip — общий для установок этого пользователя (обычное место pip): повторная установка
+# не скачивает их снова; кэши моделей — внутри папки программы
+$env:PIP_CACHE_DIR = Join-Path $env:LOCALAPPDATA "pip\Cache"
 $env:HF_HOME       = Join-Path $Target "cache\huggingface"
 $env:TORCH_HOME    = Join-Path $Target "cache\torch"
 
@@ -1035,8 +1045,32 @@ function Get-PkgVersions([string[]]$names) {
     }
     return $map
 }
-try { Initialize-PrivateVenv $venvDir $runtimePy $venvState }
-catch { Fail $_.Exception.Message }
+$donor = $null
+if ($venvState -eq "missing") {
+    $donor = Find-EnvironmentDonor $donorCandidates $Target $RuntimeSpec
+    if ($EnvironmentFrom -and -not $donor) {
+        Fail "В $($donorCandidates[0]) нет готовой среды на Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion) или там идёт установка. Ничего не изменено в ней; уберите -EnvironmentFrom, чтобы скачать пакеты."
+    }
+}
+if ($donor) {
+    try {
+        Initialize-PrivateVenv $venvDir $runtimePy $venvState -WithoutPip
+        $copied = Copy-EnvironmentPackages $donor $venvDir
+        Write-Host "  пакеты взяты у готовой установки $donor ($copied файлов): заново не скачиваются" -ForegroundColor Green
+    } catch {
+        $why = $_.Exception.Message
+        # .venv создана этим запуском (её не было): недокопированную убираем, Delete не заходит в ссылки
+        try { if (Test-Path -LiteralPath $venvDir) { [IO.Directory]::Delete($venvDir, $true) } }
+        catch { Fail "Пакеты готовой установки скопировать не удалось ($why), и недокопированную $venvDir убрать не удалось: $($_.Exception.Message)" }
+        if ($EnvironmentFrom) { Fail "Пакеты из $donor скопировать не удалось: $why" }
+        Write-Host "  пакеты готовой установки $donor скопировать не удалось ($why) — ставлю обычным путём" -ForegroundColor Yellow
+        $donor = $null
+    }
+}
+if (-not $donor) {
+    try { Initialize-PrivateVenv $venvDir $runtimePy $venvState }
+    catch { Fail $_.Exception.Message }
+}
 & $py -m pip install --upgrade pip wheel; Check-Pip "pip"
 
 Step "6/11" "PyTorch (процессор), pyannote, GigaAM, MCP"

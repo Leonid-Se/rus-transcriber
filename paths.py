@@ -4,7 +4,7 @@
     <папка программы>\\cache\\torch         кэш PyTorch                   (TORCH_HOME)
     <папка программы>\\cache\\gigaam        модели GigaAM для PyTorch
     <папка программы>\\cache\\openvino      скомпилированные под Arc/NPU модели
-    <папка программы>\\cache\\pip           кэш установщика                (PIP_CACHE_DIR)
+    <папка программы>\\cache\\pip           кэш pip процессов программы    (PIP_CACHE_DIR; установщик — %LOCALAPPDATA%\\pip\\Cache)
 
 Данные пользователя лежат отдельно от программы, в DATA_DIR (не вложена в папку программы):
     RUS_TRANSCRIBER_DATA, иначе <домашняя папка>\\AppData\\Roaming\\rus-transcriber-data

@@ -80,6 +80,7 @@
   "test_hypotheses_save": 4.3,
   "test_import_isolation_guard": 5.7,
   "test_install_layout": 5.3,
+  "test_install_full_path": 4.0,
   "test_install_path_limit": 5.1,
   "test_install_runtime": 34.3,
   "test_install_stale": 10.3,

@@ -272,6 +272,11 @@ function Select-ClaudeConfig {
 }
 function Get-CanonicalInstallPath([string]$Path) {
     $ErrorActionPreference = "Stop"
+    # Только полный путь «буква:\…». «D:папка» Windows читает от текущей папки диска D:, «папка» — от текущей папки
+    # оболочки: Git Bash съедает обратные слэши, и D:\lab\x\prog без этой проверки становился папкой D:\labxprog.
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') {
+        throw "Укажите полный путь с буквой диска и «\» после неё, например D:\rus-transcriber: $Path. Ничего не изменено."
+    }
     $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     if ($resolved -notmatch '^[A-Za-z]:\\[^\\]' -or $resolved.Substring(3) -match '[:*?"<>|\x00-\x1f]') {
         throw "Укажите отдельную папку на локальном диске Windows: $Path."

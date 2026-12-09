@@ -342,17 +342,18 @@ def resolve_document(store, document_path):
     return {"recording_id": row["recording_id"], "kind": row["kind"], **binding}
 
 
-def operation_context(store, actor_kind):
-    """Захватить автора/инициатора из единственной активной локальной identity."""
+def operation_context(store, actor_kind, user_id=None):
+    """Захватить автора/инициатора из единственной активной локальной identity; user_id — участник действия
+    человека (страница, голосовой разбор), без него — пользователь установки."""
     identity = store.current_identity()
-    return store.capture_context(identity["installation_id"], actor_kind)
+    return store.capture_context(identity["installation_id"], actor_kind, user_id)
 
 
 @contextmanager
-def operation_scope(store, actor_kind):
+def operation_scope(store, actor_kind, user_id=None):
     """Передать происхождение текущей операции вложенным transcript API."""
     key = os.path.normcase(str(store.path)) if store.path is not None else id(store)
-    token = _OPERATION_CONTEXT.set((key, operation_context(store, actor_kind)))
+    token = _OPERATION_CONTEXT.set((key, operation_context(store, actor_kind, user_id)))
     try:
         yield
     finally:
@@ -360,10 +361,10 @@ def operation_scope(store, actor_kind):
 
 
 @contextmanager
-def operation_for_document(document_path, actor_kind):
+def operation_for_document(document_path, actor_kind, user_id=None):
     store, binding = open_for_document(document_path)
     try:
-        with operation_scope(store, actor_kind):
+        with operation_scope(store, actor_kind, user_id):
             yield binding
     finally:
         store.close()

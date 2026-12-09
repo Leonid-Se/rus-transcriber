@@ -53,6 +53,9 @@ from review_answers import (  # noqa: F401
     place_seq,
     place_skip_why,
     in_force_answer,
+    add_participant,
+    participant_by_name,
+    participants,
     place_summary,
     read_pack_state,
     row_answer,
@@ -243,6 +246,18 @@ _ANSWER_PRIVATE = ("applied_answer", "keep_request")
 # облачный голос идёт через audio_id, страница поле audio не читает.
 # human_note — примечание человека на карточке противоречия (PR 13б): остаётся на этом компьютере
 _ANSWER_LOCAL = _ANSWER_PRIVATE + ("audio", "human_note")
+# Кто отвечал и решал (участник, пользователь установки: код и имя) — только на ноутбуке (Р4, решение Архитектора №7):
+# облачная выгрузка убирает эти поля на любой глубине — в ответах, применённых ответах, истории карточек и исходах мест
+_CLOUD_PEOPLE = frozenset(("author_ref", "initiated_by", "author_user_id", "user_name_snapshot", "confirmed_by"))
+
+
+def _without_people(value):
+    """Копия данных для облака без полей, по которым видно, кто отвечал и решал (_CLOUD_PEOPLE)."""
+    if isinstance(value, dict):
+        return {k: _without_people(v) for k, v in value.items() if k not in _CLOUD_PEOPLE}
+    if isinstance(value, list):
+        return [_without_people(v) for v in value]
+    return value
 
 
 # Состояние сбойного прохода (asr_problem.state) в вопросе карточки — по-русски; служебное имя не выводится.
@@ -1436,13 +1451,14 @@ def places_report(json_path, state=None):
     state = state if state is not None else answers_state(json_path)
     man = state.get("manifest") or {}
     numbers = card_order(man)
+    names = participants(json_path)[0]              # на ноутбуке ответы — с именами участников (Р4)
     rows = []
     for item in man.get("items") or []:
         aid = item["id"]
         place = (state.get("places") or {}).get(aid)
         if place is None:
             continue
-        summary = place_summary(place)
+        summary = place_summary(place, names=names)
         row = {"id": aid, "card": numbers.get(aid), "state": summary["state"],
                "state_ru": STATE_RU.get(summary["state"], summary["state"]), "place_seq": summary["place_seq"],
                "answers": summary["answers"]}
@@ -1612,6 +1628,7 @@ def cloud_bundle(json_path, artifact_url=None):
     out.pop("audio_sha256", None)                    # отпечаток звука нужен только ноутбуку
     out.pop("install_label", None)                   # имя папки данных — примета ноутбука
     out.pop("page_key", None)                        # O367-3: хэш пути — тоже; облаку цвет даёт page_color
+    out = _without_people(out)                       # O377-1: имена и коды участников — только на ноутбуке
     cd = pd / "cloud"
     cd.mkdir(exist_ok=True)
     _write(cd / "manifest.json", out)
@@ -1631,9 +1648,7 @@ def cloud_bundle(json_path, artifact_url=None):
 
 
 def _cloud_place(place):
-    summary = place_summary(place)
-    for row in summary["answers"]:
-        row.pop("author_user_id", None)
+    summary = place_summary(place)                   # без имён; коды участников убирает _without_people
     if summary["state"] == "diverged":
         summary["why"] = "ответы расходятся, решите на ноутбуке"
     return summary

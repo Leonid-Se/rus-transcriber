@@ -28,7 +28,7 @@ APPLY_RETRIES = 3
 ANSWERS_CHANGING = "Ответы меняются прямо сейчас — нажмите «Применить» ещё раз"
 
 
-def apply_answers(jp, md, *, actor="human", seen=None):
+def apply_answers(jp, md, *, actor="human", seen=None, user_id=None):
     """Применить ответы к указанной паре файлов готовой задачи.
 
     После применения (и после фиксации в sqlite) карточки ответов с исходом applied_open получают новую
@@ -39,13 +39,14 @@ def apply_answers(jp, md, *, actor="human", seen=None):
     Применение держит `conspect.write_lock`. При записи сверяются ожидаемые ревизии, чтобы изменения из другой
     операции сохранились. Проигравшая операция получает `storage.Conflict`.
 
-    actor — вид автора решения (план Р, SV-6): страница и rt — human (пользователь установки), MCP — model.
+    actor — вид автора решения (план Р, SV-6): страница и rt — human, MCP — model. user_id — участник, нажавший
+    «Применить» на странице (Р4, А1); без него автор-человек — пользователь установки (rt).
     seen {rN: метка} — метки мест, которые видел вход: место с другой меткой не применяется. Пока собирается
     черновик, ответ может прийти: тогда запись отказывает и черновик собирается заново, до APPLY_RETRIES раз."""
     import storage
     for _ in range(APPLY_RETRIES):
         try:
-            report = _apply_once(jp, md, actor=actor, seen=seen)
+            report = _apply_once(jp, md, actor=actor, seen=seen, user_id=user_id)
             break
         except storage.Conflict as ex:
             if str(ex) != LABELS_CHANGED:
@@ -131,7 +132,7 @@ def _place_labels(state):
     return {aid: place["place_seq"] for aid, place in (state.get("places") or {}).items()}
 
 
-def _apply_once(jp, md, *, actor="human", seen=None):
+def _apply_once(jp, md, *, actor="human", seen=None, user_id=None):
     import conspect
     import storage
     import recordings
@@ -145,7 +146,7 @@ def _apply_once(jp, md, *, actor="human", seen=None):
             # то же соединение, без второго; место, чья метка изменилась после просмотра, не входит (OR-1)
             state = review_answers.pack_state(store, binding["recording_id"], seen=seen)
             expected = state["_expected_versions"]
-            context = recordings.operation_context(store, actor)
+            context = recordings.operation_context(store, actor, user_id)
             manifest = state.get("manifest") or {}
             labels = _place_labels(state)
             source = _answer_source_snapshot(store, binding["recording_id"], manifest)
@@ -160,7 +161,8 @@ def _apply_once(jp, md, *, actor="human", seen=None):
                 report = _apply_locked(jp, md)
                 candidate = recordings.merge_answer_draft(draft["data"], draft["state"])
                 decisions = draft["state"].get("_new_decisions") or None
-            _skipped_places(report, state, labels)
+            names = {u["user_id"]: u["display_name"] for u in store.list_users()}
+            _skipped_places(report, state, labels, names)
             if candidate == initial and not decisions:
                 return _answers_synced(store, binding["recording_id"], jp, report)
             def verify_guard(transaction_store):
@@ -195,19 +197,27 @@ def _apply_once(jp, md, *, actor="human", seen=None):
         store.close()
 
 
-def _skipped_places(report, state, labels):
+def _skipped_places(report, state, labels, names=None):
     """Места, которые «Применить» пропустило по исходу (расхождение, ждёт подтверждения, метка изменилась после
-    просмотра) — в отчёт строкой с номером и причиной (SV-3: выводится из того же чтения, что черновик)."""
+    просмотра) — в отчёт строкой с номером и причиной (SV-3: выводится из того же чтения, что черновик). У места,
+    где после просмотра пришёл ответ, причина называет автора самого нового ответа места (names — участники)."""
+    import review_answers
     import review_pack
     numbers = review_pack.card_order(state.get("manifest"))
+    uids = {it["id"]: it.get("place_uid") for it in (state.get("manifest") or {}).get("items") or []}
     rows = []
     for aid, place in sorted((state.get("places") or {}).items(), key=lambda pair: numbers.get(pair[0]) or 0):
         outcome = ("place_changed" if aid in (state.get("_skip") or ()) and place["state"] == review_pack.PLACE_READY
                    else "diverged" if place["state"] == review_pack.PLACE_DIVERGED
                    else "waiting_confirmation" if place["state"] == review_pack.PLACE_WAITING else None)
         if outcome:
-            rows.append({"id": aid, "card": numbers.get(aid), "outcome": outcome,
-                         "why": review_pack.OUTCOME_REASONS[outcome]})
+            why = review_pack.OUTCOME_REASONS[outcome]
+            if outcome == "place_changed":
+                newest = max((r for r in state.get("_answer_rows") or [] if r["place_uid"] == uids.get(aid)),
+                             key=lambda r: r["seq"], default=None)
+                why = review_answers.PLACE_CHANGED_WHY.format(
+                    who=review_answers.author_label(newest, names) if newest else "другого участника")
+            rows.append({"id": aid, "card": numbers.get(aid), "outcome": outcome, "why": why})
     if rows:
         report["skipped_places"] = rows
         report["outcomes"] = sorted((report.get("outcomes") or []) + rows,

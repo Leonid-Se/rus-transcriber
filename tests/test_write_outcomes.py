@@ -471,7 +471,7 @@ class OneRussianTextEverywhere(unittest.TestCase):
                 address = urlsplit(url)
                 conn = http.client.HTTPConnection("127.0.0.1", address.port, timeout=10)
                 try:
-                    conn.request("POST", address.path + "api/apply", body=json.dumps({"version": "v1", "seen": {}}).encode(),
+                    conn.request("POST", address.path + "api/apply", body=json.dumps({"version": "v1", "seen": {}, "participant": "любой"}).encode(),
                                  headers={"Origin": f"http://127.0.0.1:{address.port}",
                                           "Content-Type": "application/json"})
                     response = conn.getresponse()

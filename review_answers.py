@@ -500,14 +500,15 @@ def _same(a, b):
            (b.get("kind"), b.get("option"), (b.get("text") or "").strip() if b.get("kind") == "free" else None)
 
 
-def add_answers(json_path, answers, source, *, trusted_actor="unknown", submission_id=None):
+def add_answers(json_path, answers, source, *, trusted_actor="unknown", submission_id=None, user_id=None):
     """Одна отправка ответов (план Р, 2.3): строки review_answers одной транзакцией. submission_id — ключ отправки,
     который создаёт отправитель до первой попытки (страница — submit_id, MCP — submission_id): повтор с ним —
-    прежний результат. Без ключа у импорта он выводится из записи и списка ответов, иначе — новый."""
+    прежний результат. Без ключа у импорта он выводится из записи и списка ответов, иначе — новый. user_id —
+    участник-автор ответа человека (страница, голосовой разбор; Р4), без него — пользователь установки."""
     import recordings
     if trusted_actor not in ("human", "unknown"):
         raise ValueError("invalid answer actor")
-    with recordings.operation_for_document(json_path, trusted_actor):
+    with recordings.operation_for_document(json_path, trusted_actor, user_id):
         with _answers_lock(json_path):
             return _add_answers(json_path, answers, source, trusted_actor, submission_id)
 
@@ -567,8 +568,9 @@ def _add_answers(json_path, answers, source, trusted_actor="unknown", submission
             pack = (current.get("undo") or {}).get("review_pack") or {}
             rows = tx.review_answer_rows(recording_id)
             decisions = {d["decision_id"]: d for d in tx.review_decision_rows(recording_id)}
+            names = {u["user_id"]: u["display_name"] for u in tx.list_users()}
             rows_out, rep = answer_rows(answers, pack.get("manifest") or {}, rows, decisions,
-                                        pack.get("in_force") or {}, source, context, submission_id)
+                                        pack.get("in_force") or {}, source, context, submission_id, names=names)
             return rows_out, {"report": rep}
 
         result = store.submit_review_answers(recording_id, request, submission_id, context, build=build)
@@ -582,7 +584,7 @@ def _add_answers(json_path, answers, source, trusted_actor="unknown", submission
     return rep
 
 
-def answer_rows(answers, man, rows, decisions, in_force, source, context, operation_id):
+def answer_rows(answers, man, rows, decisions, in_force, source, context, operation_id, *, names=None):
     """Строки одной отправки по текущему снимку (внутри транзакции): проверки кода места, редакции, метки выбора,
     ссылки supersedes и chooses. -> (строки для записи, отчёт)."""
     items = {it["id"]: it for it in man.get("items") or []}
@@ -689,7 +691,9 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
         # «пропуск» ответом не считается (SR-8) и потому не выбор: он снимает только прежний ответ своего автора
         choosing = seen is not None and ans["kind"] != "skip"
         if choosing and seen != current["place_seq"]:
-            rep["rejected"].append({"id": aid, "why": CHOICE_STALE.format(n=n)})
+            newest = max((r for r in uid_rows if r["seq"] > seen), key=lambda r: r["seq"], default=None)
+            who = author_label(newest, names) if newest else "другого участника"
+            rep["rejected"].append({"id": aid, "why": CHOICE_STALE.format(n=n, who=who)})
             continue
         row = {**base(a, it, rev, a["version"]), "payload": ans}
         if note:
@@ -1474,7 +1478,8 @@ DIVERGED_WHY = "ответы расходятся — выберите отве�
 WAITING_WHY = "ждёт подтверждения человеком: ответ без автора"
 PLACE_CHANGED = "№{n} изменилась после вашего ответа — ответьте заново"
 PACK_BEFORE_R = "пакет собран до блока Р — обновите страницу"
-CHOICE_STALE = "№{n}: пришёл новый ответ — проверьте выбор"
+CHOICE_STALE = "№{n}: пришёл новый ответ ({who}) — проверьте выбор"
+PLACE_CHANGED_WHY = "не применена: пришёл новый ответ ({who}) после просмотра — проверьте выбор"
 SEEN_STALE = "№{n}: пришёл новый ответ — проверьте выбор"
 # Поля ответа, которые хранятся столбцами строки, а не в payload.
 _ROW_FIELDS = ("id", "source", "rev", "answer_id", "seq", "actor_kind", "human_note", "seen_place_seq", "place_uid",
@@ -1586,13 +1591,59 @@ def place_answers(rows, item, in_force=None, *, version=None, by_id=None):
     return out
 
 
-def place_summary(result, man=None):
-    """Исход места для страницы, MCP, rt и облака: без строк целиком — авторы, время, выбор, метка."""
-    def who(r):
-        return ("участник" if r.get("author_user_id") else
-                "облачная страница" if (r.get("payload") or {}).get("page_id") else "без автора")
+def author_label(row, names=None):
+    """Кто ответил — для человека: имя участника (names {user_id: имя} — участники базы, только на ноутбуке; Р4),
+    без имён — «участник»; облачная страница; ответ без автора (импорт, MCP)."""
+    user = row.get("author_user_id")
+    if user:
+        return (names or {}).get(user) or "участник"
+    return "облачная страница" if (row.get("payload") or {}).get("page_id") else "без автора"
+
+
+def participants(json_path):
+    """Участники базы записи — для показа на ноутбуке (страница, MCP, rt); в облако их имена не идут.
+    -> ({user_id: имя}, user_id пользователя установки)"""
+    import recordings
+    store, _ = recordings.open_for_document(json_path)
+    try:
+        return ({u["user_id"]: u["display_name"] for u in store.list_users()},
+                store.current_identity()["user_id"])
+    finally:
+        store.close()
+
+
+def participant_by_name(json_path, name):
+    """Участник по имени (голосовой разбор, Р4): имя без крайних пробелов и без учёта регистра; пустое — None
+    (пользователь установки). Нет такого — storage.Refused со списком имён."""
+    import storage
+    if not isinstance(name, str) or not name.strip():
+        return None
+    names = participants(json_path)[0]
+    want = " ".join(name.split()).casefold()
+    found = [uid for uid, n in names.items() if " ".join(n.split()).casefold() == want]
+    if not found:
+        raise storage.Refused(f"Участник «{name.strip()}» не найден; есть: " + ", ".join(sorted(names.values())))
+    return found[0]
+
+
+def add_participant(json_path, name):
+    """«Добавить участника» на странице (Р4, OR-2): в базу записи; отказ — storage.Refused с текстом для человека."""
+    import recordings
+    import storage
+    if not isinstance(name, str):
+        raise storage.Refused(storage.PARTICIPANT_EMPTY)
+    store, _ = recordings.open_for_document(json_path)
+    try:
+        return store.add_participant(name)
+    finally:
+        store.close()
+
+
+def place_summary(result, man=None, names=None):
+    """Исход места для страницы, MCP, rt и облака: без строк целиком — авторы, время, выбор, метка. names — имена
+    участников (participant_names); облако их не получает."""
     return {"state": result["state"], "place_seq": result["place_seq"],
-            "answers": [{"answer_id": r["answer_id"], "author": who(r), "author_kind": r["author_kind"],
+            "answers": [{"answer_id": r["answer_id"], "author": author_label(r, names), "author_kind": r["author_kind"],
                          "author_user_id": r.get("author_user_id"), "source": r["source"],
                          "ts": (r.get("payload") or {}).get("ts") or r.get("created_at"),
                          "kind": (r.get("payload") or {}).get("kind"), "option": (r.get("payload") or {}).get("option"),

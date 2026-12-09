@@ -97,7 +97,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.09.3"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.09.4"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -1329,18 +1329,26 @@ def start_review_page(job_id: str, port: int = 8765) -> str:
 
 
 @_local_voice_tool()
-def start_voice_review(job_id: str, seconds: float = 5.0, ids: str = "") -> str:
+def start_voice_review(job_id: str, seconds: float = 5.0, ids: str = "", participant: str = "") -> str:
     """Голосовой разбор на ноутбуке без экрана: озвучка вопроса и вариантов (голос Windows, Irina),
     клип, запись ответа после сигнала (seconds), распознавание GigaAM и сопоставление с вариантами.
     Понимает «первый/второй…» (и рядом с подтверждением: «верно, второй»), имя из варианта, «повтори»,
     «пропусти», «оставь человеку»; остальное — свой ответ, в том числе «да», «верно», «согласен» без
     номера: их разбирает та же таблица коротких ответов, что и набранный текст (рекомендацию они не
     выбирают; чтобы принять её, назовите номер). ids — только эти места (через запятую), иначе все без
-    ответа. Возвращает job_id; ход — transcription_status."""
+    ответа. participant — имя участника, который отвечает голосом (как в «Кто отвечает?» на странице карточек);
+    без него ответы — от пользователя установки. Возвращает job_id; ход — transcription_status."""
+    import review_pack
+    import storage
     jp, _ = _job_json(job_id)
     if not jp:
         return "Расшифровка не найдена или ещё не готова"
-    args = ["--seconds", str(float(seconds))] + (["--ids", ids] if ids else [])
+    try:
+        user_id = review_pack.participant_by_name(jp, participant)
+    except storage.Refused as ex:
+        return str(ex)
+    args = (["--seconds", str(float(seconds))] + (["--ids", ids] if ids else [])
+            + (["--participant", user_id] if user_id else []))
     return json.dumps({"job_id": _launch("voice_review.py", args, jp, "voice")}, ensure_ascii=False)
 
 

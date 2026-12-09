@@ -58,6 +58,7 @@ SAFE_ERRORS = (
 
 
 GENERIC_ERROR = "не удалось обработать запрос"
+NO_PARTICIPANT = "не выбран участник — обновите страницу и выберите, кто отвечает"
 # T277b-2: записано частично — сервер называет такие случаи сам; страница пишет их как есть, без «Не удалось применить»
 PARTIAL_WRITE = ("Записано в базу, но", "Ответы сохранены в БД;", "Ответы сохранены, но")
 
@@ -68,6 +69,9 @@ def safe_error(ex):
     code = type(ex).__name__
     import core
     import documents
+    import storage
+    if isinstance(ex, storage.Refused):
+        return str(ex)       # отказ с текстом для человека (участник: пустое имя, повтор, не найден)
     if isinstance(ex, (documents.NotWritten, documents.NotSynced)):
         return str(ex)       # исход записи по-русски: имя файла и следующий шаг, пути и текст ответов в нём нет
     if code == "Conflict" and type(ex).__module__ == "storage" and str(ex) in (
@@ -127,7 +131,10 @@ def answers_payload(json_path):
         store.pop("interaction_events", None)
         store.pop("interaction_events_dropped", None)
     # блок Р: исход каждого места (готово, расхождение, ждёт подтверждения), ответы и метка — для показа и выбора
-    store["places"] = {aid: P.place_summary(place) for aid, place in (store.get("places") or {}).items()}
+    names, store["default_participant"] = P.participants(json_path)
+    store["places"] = {aid: P.place_summary(place, names=names) for aid, place in (store.get("places") or {}).items()}
+    # Р4: «Кто отвечает?» — участники базы (по имени); по умолчанию — пользователь установки
+    store["participants"] = [{"user_id": k, "name": v} for k, v in names.items()]
     for key in [k for k in store if k.startswith("_") and k != "_expected_versions"] + ["decisions", "in_force"]:
         store.pop(key, None)
     return store
@@ -790,7 +797,8 @@ def main():
             u = self._path(post=True)
             if u is None:
                 return
-            if u not in ("api/answer", "api/voice", "api/apply", "api/preview", "api/plan", "api/event"):
+            if u not in ("api/answer", "api/voice", "api/apply", "api/preview", "api/plan", "api/event",
+                         "api/participant"):
                 return self._refuse(404, {"error": "не найдено"})
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             types = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/wav": "wav"}
@@ -838,10 +846,13 @@ def main():
                     seen = obj.get("seen")
                     if not isinstance(seen, dict) or any(type(v) is not int for v in seen.values()):
                         return self._send(400, {"error": "нет меток мест: обновите список перед «Применить»"})
+                    if not isinstance(obj.get("participant"), str):
+                        return self._send(400, {"error": NO_PARTICIPANT})
                     import core
                     import core_apply
-                    with lock:
-                        rep = core_apply.apply_answers(a.json_path, a.markdown, seen=seen)
+                    with lock:     # автор решения — участник, выбранный на странице (Р4, А1)
+                        rep = core_apply.apply_answers(a.json_path, a.markdown, seen=seen,
+                                                       user_id=obj["participant"])
                         # Н-9, PR В: слова места изменились — по месту сразу новая редакция карточки
                         rep = core.refresh_unapplicable_cards(a.json_path, rep)
                     return self._send(200, rep)
@@ -854,10 +865,18 @@ def main():
                     submit_id = ans.pop("submit_id", None)      # ключ нажатия (план Р, 2.3): повтор — прежний итог
                     if submit_id is not None and not _is_uuid(submit_id):
                         return self._send(400, {"error": "неверный ключ отправки"})
+                    participant = ans.pop("participant", None)  # автор ответа — выбранный участник (Р4, А1)
+                    if not isinstance(participant, str):
+                        return self._send(400, {"error": NO_PARTICIPANT})
                     with lock:
                         rep = P.add_answers(a.json_path, [ans], "local", trusted_actor="human",
-                                            submission_id=submit_id)
+                                            submission_id=submit_id, user_id=participant)
                     return self._send(200, rep)
+                if u == "api/participant":                  # Р4, OR-2: «Добавить участника»; ролей нет
+                    obj = json.loads(body.decode("utf-8"))
+                    with lock:
+                        user = P.add_participant(a.json_path, obj.get("name") if isinstance(obj, dict) else None)
+                    return self._send(200, {"user_id": user["user_id"], "name": user["display_name"]})
                 if u == "api/event":
                     event = json.loads(body.decode("utf-8"))
                     if not isinstance(event, dict):

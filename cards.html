@@ -41,6 +41,9 @@ button.chip[aria-pressed="true"]{background:var(--fg);color:var(--bg);border-col
 /* номер карточки — первым в шапке, всегда: по нему человек отмечает карточку и читает отчёт «Применить» */
 .head .no{font:700 1.1rem var(--f-mono);font-variant-numeric:tabular-nums}
 .who{font-weight:600}
+.who-bar{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;font-size:.9rem}
+.who-bar select,.who-bar input{font:inherit;padding:3px 6px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--fg)}
+.conflict .row{margin-top:6px}
 .reasons{display:flex;gap:4px;flex-wrap:wrap;margin-left:auto}
 .ctx{display:grid;gap:4px;font-size:.93rem;min-width:0}
 .ctx .side{color:var(--muted)}
@@ -129,6 +132,13 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         <button class="chip" id="f-open" aria-pressed="true">без ответа</button>
         <button class="chip" id="f-all" aria-pressed="false">все</button>
       </div>
+    </div>
+    <div class="who-bar" id="who-bar" hidden>
+      <label for="who">Кто отвечает?</label>
+      <select id="who"></select>
+      <span id="who-add" hidden><input id="who-name" type="text" maxlength="80" placeholder="Имя участника" aria-label="Имя участника">
+        <button class="btn" id="who-ok" type="button">Добавить</button></span>
+      <span class="sub" id="who-note" aria-live="polite"></span>
     </div>
     <div class="note" id="mode-note" hidden></div>
     <p class="sub" id="portion-note" hidden></p>
@@ -448,7 +458,51 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   const FREE_STATUS = "не применён — ответ шире карточки";
   // T295-5: у отказа своя записанная причина, не «карточку не сверить» (её говорит плашка 9.3)
   const ownRefusal = (it, a) => stateOf(it, a) === "apply_conflict" && !!whyOf(it) && whyOf(it) !== SOURCE_WHY;
-  const CONFLICT_TEXT_LOCAL = "ответы расходятся — ваш ответ на этой карточке станет выбором";
+  const CONFLICT_TEXT_LOCAL = "ответы расходятся — выберите ответ или напишите свой и решите";
+  const DECIDE_TEXT = "Ваш следующий ответ на этой карточке решит место";
+  // Р4 (план Р, А1, OR-2): «Кто отвечает?» — участник выбирается на странице ноутбука и запоминается во вкладке; с ним
+  // уходит каждый ответ и «Применить». Явный выбор при расхождении — кнопками «Выбрать ответ …» и «Написать свой и
+  // решить» (раздел 3): только такой ответ несёт метку места; обычный ответ расхождение не снимает.
+  const WHO_KEY = "rt-participant", ADD_WHO = "__add__";
+  let participants = [], defaultParticipant = null;
+  // карточки в режиме «Написать свой и решить» → метка места в момент включения режима (O377-2): ответ, пришедший
+  // пока человек пишет свой, делает выбор устаревшим — «проверьте выбор»
+  const deciding = new Map();
+  // выбор участника — в памяти страницы и во вкладке (sessionStorage — чтобы пережить перезагрузку). Хранилище
+  // недоступно — выбор держится в памяти и не подменяется молча пользователем установки (T377-4)
+  let chosenWho = null;
+  function participant() {
+    let id = chosenWho;
+    if (id === null) { try { id = sessionStorage.getItem(WHO_KEY); } catch (_) {} }
+    return participants.some(p => p.user_id === id) ? id : defaultParticipant;
+  }
+  function rememberParticipant(id) { chosenWho = id; try { sessionStorage.setItem(WHO_KEY, id); } catch (_) {} }
+  let shownWho = "";
+  function showParticipants() {         // список перестраивается, только если изменился: открытый выбор не закрывается
+    if (!LOCAL || !participants.length) return;
+    const cur = participant(), sig = JSON.stringify([participants, cur]);
+    if (sig === shownWho) return;
+    shownWho = sig; $("who-bar").hidden = false;
+    const sel = $("who");
+    sel.replaceChildren(...participants.map(p => new Option(p.name, p.user_id)), new Option("Добавить участника…", ADD_WHO));
+    sel.value = cur;
+  }
+  async function addParticipant() {
+    const name = $("who-name").value;
+    try {
+      const j = await post("api/participant", {name});
+      participants = [...participants, {user_id: j.user_id, name: j.name}].sort((x, y) => x.name.localeCompare(y.name, "ru"));
+      rememberParticipant(j.user_id);
+      $("who-name").value = ""; $("who-add").hidden = true; $("who-note").textContent = "Отвечает: " + j.name;
+      showParticipants();
+    } catch (e) { $("who-note").textContent = "Не добавлен: " + e.message; }
+  }
+  const WHOSE = {"облачная страница": "облачной страницы", "участник": "участника"};     // «Выбрать ответ …»
+  function choiceOf(x) {               // ответ другого автора — тем же выбором (вариант, свой текст, «оставить человеку»)
+    if (x.kind === "free") return {text: x.text || ""};
+    if (x.kind === "option" || x.kind === "recommended") return {option: x.option ?? 0};
+    return {kind: x.kind};
+  }
   const CONFLICT_TEXT_CLOUD = "ответы расходятся — выберите ответ на странице карточек на ноутбуке";
   const PENDING_NO_UNDO_STATUS = "новый ответ — не внесётся";
   // К-В3: отказ замены приходит исходом undo_conflict, но человек не отменял ответ, а менял его. К-В4: новый ответ
@@ -558,16 +612,22 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
           await reloadManifest(() => seq === loadSeq);
           if (seq !== loadSeq) return answers;
         }
+        participants = s.participants || []; defaultParticipant = s.default_participant || null; showParticipants();
         man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.places = s.places || {}; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; man.portion = s.portion; live = pick(Object.values(s.answers || {}));
         const merged = merge(); resolveLost(merged); return merged; },
       async answer(a) {
-        // код места — из показанной карточки (SV-1); ключ нажатия (2.3); на месте с чужим ответом (расходятся или ждёт
-        // подтверждения) ответ — выбор с меткой (O373-2); совпавший с ожидающим программа считает его подтверждением
+        // код места — из показанной карточки (SV-1); ключ нажатия (2.3); автор — выбранный участник (Р4). Явный выбор
+        // («Выбрать ответ …», «Написать свой и решить») на месте с чужим ответом несёт метку места, которую видел
+        // человек; совпавший с единственным ожидающим ответом программа считает его подтверждением
         const it = (man.items || []).find(x => x.id === a.id) || {};
-        const body = {...a, place_uid: it.place_uid, submit_id: newKey()};
+        const {choose, ...rest} = a;
+        const body = {...rest, place_uid: it.place_uid, submit_id: newKey(), participant: participant()};
         const place = placeOf(a.id);
-        if (place && (place.state === "diverged" || place.state === "waiting")) body.seen_place_seq = place.place_seq;
-        return reloadAfter(this, await post("api/answer", body));
+        if ((choose || deciding.has(a.id)) && place && (place.state === "diverged" || place.state === "waiting"))
+          body.seen_place_seq = choose ? place.place_seq : deciding.get(a.id);
+        const j = await post("api/answer", body);
+        if (!(j.rejected || []).length) deciding.delete(a.id);
+        return reloadAfter(this, j);
       },
       async event(e) {
         const r = await fetch("api/event", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(e)});
@@ -584,7 +644,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
       async apply() {
         // метки мест, которые показал список перед «Применить» (OR-1): изменившееся место не применится
         const seen = planLabels || placeLabels(); planLabels = null;
-        return reloadAfter(this, await post("api/apply", {version: man.version, seen}));
+        return reloadAfter(this, await post("api/apply", {version: man.version, seen, participant: participant()}));
       },
       async plan() {
         const r = await fetch("api/plan", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({version: man.version})});
@@ -1010,7 +1070,9 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   const cardCache = new Map();
   const cardSig = (it) => JSON.stringify([man.version, revOf(it), answers[it.id] || null, (man.answer_states || {})[it.id] || null,
     editing.has(it.id), (man.conflicts || []).some(c => c.id === it.id), !!man.clips_removed, api && api.voiceMode, heardOf(it),
-    conditionOf(it), clipFailed.has(`${it.id}#${revOf(it)}`), cardNo(it.id)]);
+    conditionOf(it), clipFailed.has(`${it.id}#${revOf(it)}`), cardNo(it.id),
+    // исход места (ответы авторов, метка) и режим «Написать свой и решить» — карточка показывает их (Р4)
+    (man.places || {})[it.id] || null, deciding.get(it.id) ?? null]);
   // Черновик — набранное в поле своего ответа и в примечании — хранится отдельно от элемента карточки (T280-1…4):
   // он не пропадает, пока поля на карточке нет (она стала неприменимой), и не переходит к другому месту после пересборки
   // пакета (ключ — id и версия пакета). Новая редакция того же места черновик получает: «ваш текст остался в поле» (К-17).
@@ -1218,8 +1280,34 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     if (!a && place && (place.state === "diverged" || place.state === "waiting")) {
       // спорное или ждущее место: действующего ответа нет — показать ответы места (только чтение) и что делать
       const w = document.createElement("div"); w.className = "m conflict";
-      const list = (place.answers || []).map(x => `${x.author}: ${x.kind === "free" ? "«" + (x.text || "") + "»" : x.kind === "option" || x.kind === "recommended" ? "вариант " + ((x.option ?? 0) + 1) : x.kind}`).join("; ");
+      const said = x => x.kind === "free" ? "«" + (x.text || "") + "»" : x.kind === "option" || x.kind === "recommended" ? "вариант " + ((x.option ?? 0) + 1) : x.kind === "human" ? "оставить человеку" : x.kind;
+      const list = (place.answers || []).map(x => `${x.author}: ${said(x)}`).join("; ");
       w.textContent = (place.state === "diverged" ? (LOCAL ? CONFLICT_TEXT_LOCAL : CONFLICT_TEXT_CLOUD) : "ждёт подтверждения человеком") + (list ? ` (${list})` : "");
+      if (LOCAL) {          // Р4: явный выбор — ответ автора как есть или свой ответ, который решит место
+        const row = document.createElement("div"); row.className = "row";
+        // одинаковые подписи (два ответа облачных страниц или без автора) различаются ответом и временем (O377-5);
+        // на время отправки кнопки выбора заблокированы: второй щелчок не шлёт второй выбор (O377-4)
+        const whose = x => `Выбрать ответ ${WHOSE[x.author] || x.author}`;
+        const twice = new Set((place.answers || []).map(whose).filter((t, i, all) => all.indexOf(t) !== i));
+        const picks = [];
+        (place.answers || []).forEach(x => {
+          const b = document.createElement("button"); b.className = "btn"; b.type = "button";
+          b.textContent = whose(x) + (twice.has(whose(x)) ? ` (${said(x)}, ${when(x.ts)})` : "");
+          b.title = `${x.author}: ${said(x)}`;
+          b.onclick = async () => {
+            if (picks.some(p => p.disabled)) return;
+            picks.forEach(p => { p.disabled = true; });
+            try { await send(it, {...choiceOf(x), choose: true}, state); } finally { picks.forEach(p => { p.disabled = false; }); }
+          };
+          picks.push(b); row.append(b);
+        });
+        const d = document.createElement("button"); d.className = deciding.has(it.id) ? "btn primary" : "btn"; d.type = "button";
+        d.textContent = deciding.has(it.id) ? "Не решать своим ответом" : "Написать свой и решить";
+        d.onclick = () => { if (deciding.has(it.id)) deciding.delete(it.id); else deciding.set(it.id, place.place_seq); render(); };
+        row.append(d);
+        w.append(row);
+        if (deciding.has(it.id)) { const n = document.createElement("div"); n.className = "sub"; n.textContent = DECIDE_TEXT; w.append(n); }
+      }
       c.append(w);
     }
     const state = document.createElement("div"); state.className = "state";
@@ -1564,6 +1652,13 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
 
   $("f-open").onclick = () => { showAll = false; $("f-open").setAttribute("aria-pressed", "true"); $("f-all").setAttribute("aria-pressed", "false"); render(); };
   $("f-all").onclick = () => { showAll = true; $("f-all").setAttribute("aria-pressed", "true"); $("f-open").setAttribute("aria-pressed", "false"); render(); };
+  $("who").onchange = () => {
+    const v = $("who").value;
+    if (v === ADD_WHO) { $("who-add").hidden = false; $("who").value = participant(); $("who-name").focus(); return; }
+    rememberParticipant(v); $("who-add").hidden = true; $("who-note").textContent = "";
+  };
+  $("who-ok").onclick = addParticipant;
+  $("who-name").onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); addParticipant(); } };
   $("apply").onclick = async () => {
     // T257-5: подтверждение — по списку, посчитанному сейчас, а не по показанному раньше (функция — у списка)
     // T257b-2: список не посчитался — подтверждение говорит, что списка нет

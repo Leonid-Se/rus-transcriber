@@ -167,6 +167,17 @@ class SnapshotTimeout(Conflict):
     pass
 
 
+class Refused(ValueError):
+    """Отказ, текст которого — для человека (по-русски, без путей и данных): страница и MCP показывают его как есть."""
+
+
+PARTICIPANT_EMPTY = "Имя участника пустое — введите имя"
+PARTICIPANT_EXISTS = "Участник {name} уже есть — выберите его в списке"
+PARTICIPANT_UNKNOWN = "Участник не найден — выберите его в списке «Кто отвечает?»"
+PARTICIPANT_RESTORED = ("Восстановленная копия базы не активирована: участника добавить нельзя — сначала подключите "
+                        "копию в мастере восстановления")
+
+
 class UnsupportedSchema(StorageError):
     pass
 
@@ -1841,6 +1852,31 @@ class Store:
             self.db.execute("INSERT INTO local_users VALUES (?, ?, ?, ?)", (ident, display_name, now, now))
         return ident
 
+    def list_users(self):
+        """Участники базы (local_users) по имени. -> [{"user_id", "display_name"}]"""
+        return [dict(row) for row in self.db.execute(
+            "SELECT user_id, display_name FROM local_users ORDER BY display_name COLLATE NOCASE, created_at")]
+
+    def add_participant(self, display_name):
+        """Новый участник со страницы карточек (план Р, OR-2): имя без крайних пробелов, не пустое и не совпадающее
+        с именем другого участника без учёта регистра (иначе в отчёте два неразличимых имени). Ролей нет.
+        -> {"user_id", "display_name"}; отказ — Refused с текстом для человека."""
+        if not isinstance(display_name, str):
+            raise ValueError("name must be text")
+        name = " ".join(display_name.split())
+        if not name:
+            raise Refused(PARTICIPANT_EMPTY)
+        ident = str(uuid.uuid4())
+        with self._transaction():
+            if self.db.execute("SELECT locked FROM restore_guard WHERE id=1").fetchone()[0]:
+                raise Refused(PARTICIPANT_RESTORED)
+            for (existing,) in self.db.execute("SELECT display_name FROM local_users"):
+                if " ".join(existing.split()).casefold() == name.casefold():
+                    raise Refused(PARTICIPANT_EXISTS.format(name=existing))
+            now = _now()
+            self.db.execute("INSERT INTO local_users VALUES (?, ?, ?, ?)", (ident, name, now, now))
+        return {"user_id": ident, "display_name": name}
+
     def rename_user(self, user_id, display_name):
         _uuid(user_id)
         if not isinstance(display_name, str):
@@ -1908,15 +1944,28 @@ class Store:
                 return row["root_id"]
             raise
 
-    def capture_context(self, installation_id, actor_kind):
+    def capture_context(self, installation_id, actor_kind, user_id=None):
+        """Контекст действия. user_id — участник, выбранный для этого действия (страница, голосовой разбор; план Р,
+        А1): только у действия человека; без него — пользователь установки. Неизвестный участник — Refused."""
         _uuid(installation_id)
         if actor_kind not in ACTOR_KINDS:
             raise ValueError("invalid actor kind")
+        if user_id is not None and actor_kind != "human":
+            raise ValueError("participant is only for a human action")
         row = self.db.execute("SELECT u.user_id, u.display_name FROM installations i "
                               "JOIN local_users u ON u.user_id=i.current_user_id "
                               "WHERE i.installation_id=? AND i.active=1", (installation_id,)).fetchone()
         if row is None:
             raise KeyError(installation_id)
+        if user_id is not None:
+            try:
+                _uuid(user_id)
+            except (ValueError, TypeError):
+                raise Refused(PARTICIPANT_UNKNOWN) from None
+            row = self.db.execute("SELECT user_id, display_name FROM local_users WHERE user_id=?",
+                                  (user_id,)).fetchone()
+            if row is None:
+                raise Refused(PARTICIPANT_UNKNOWN)
         known = {"user_id": row["user_id"], "user_name_snapshot": row["display_name"]}
         unknown = {"user_id": None, "user_name_snapshot": None}
         return {"actor_kind": actor_kind, "author_ref": known if actor_kind == "human" else unknown,

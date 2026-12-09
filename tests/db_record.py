@@ -71,6 +71,12 @@ def answer_for(json_path, answer):
     return out
 
 
+def participant_of(json_path):
+    """Код пользователя установки — участник, которого страница выбирает по умолчанию (Р4)."""
+    import review_pack
+    return review_pack.participants(json_path)[1]
+
+
 def answers_for(json_path, answers):
     """Список ответов теста с кодами мест из пакета (см. answer_for); не список — как есть (проверка отказа)."""
     if not isinstance(answers, list):

@@ -118,7 +118,8 @@ class ReviewHTTP(unittest.TestCase):
         self.assertIsInstance(json.loads(self.request("api/answers")[1])["heard_ids"], list)
 
     def test_host_origin_token_and_content_type(self):
-        payload = json.dumps(DB.answer_for(self.jp, {"id": "r1", "version": "v1", "option": 0})).encode()
+        payload = json.dumps(DB.answer_for(self.jp, {"id": "r1", "version": "v1", "option": 0,
+                                                     "participant": DB.participant_of(self.jp)})).encode()
         origin = f"http://127.0.0.1:{self.url.port}"
         self.assertEqual(self.request("api/answers", headers={"Host": "evil.example"})[0], 403)
         self.assertEqual(self.request("api/answer", "POST", payload,
@@ -145,8 +146,8 @@ class ReviewHTTP(unittest.TestCase):
         self.assertEqual(json.loads(data)["heard"], "первый")
         self.assertEqual(json.loads(data)["match"], {"kind": "option", "option": 0})
         self.assertEqual(self.request("api/answers")[1], before)
-        answer = json.dumps(DB.answer_for(self.jp, {"id": "r1", "version": "v1", "text": "первый",
-                                                    "heard": True})).encode()
+        answer = json.dumps(DB.answer_for(self.jp, {"id": "r1", "version": "v1", "text": "первый", "heard": True,
+                                                    "participant": DB.participant_of(self.jp)})).encode()
         self.assertEqual(self.post("api/answer", answer, **{"Content-Type": "application/json"})[0], 200)
         store = json.loads(self.request("api/answers")[1])
         self.assertEqual(store["answers"]["r1"]["kind"], "option")
@@ -283,6 +284,31 @@ class ReviewHTTP(unittest.TestCase):
         self.assertEqual((status, headers["connection"]), (413, "close"))
         self.assertLess(seconds, 1.5)                         # тело, которого никто не ждёт, сервер не дожидается
 
+    def test_participant_route_and_answer_without_participant(self):
+        """Р4: «Добавить участника» — POST api/participant (повтор имени — отказ с текстом); ответ без участника —
+        отказ «обновите страницу», ничего не записано; ответ с добавленным участником — от его имени."""
+        headers = {"Content-Type": "application/json"}
+        status, data, _ = self.post("api/participant", json.dumps({"name": "Тест-Б"}).encode(), **headers)
+        self.assertEqual(status, 200, data)
+        added = json.loads(data)
+        self.assertEqual(added["name"], "Тест-Б")
+        status, data, _ = self.post("api/participant", json.dumps({"name": " тест-б "}).encode(), **headers)
+        self.assertEqual((status, json.loads(data)["error"]), (400, "Участник Тест-Б уже есть — выберите его в списке"))
+        self.assertEqual(self.post("api/participant", json.dumps({"name": "x"}).encode(),
+                                   **{"Content-Type": "text/plain"})[0], 415)
+        store = json.loads(self.request("api/answers")[1])
+        self.assertIn({"user_id": added["user_id"], "name": "Тест-Б"}, store["participants"])
+        answer = DB.answer_for(self.jp, {"id": "r1", "version": "v1", "option": 0})
+        status, data, _ = self.post("api/answer", json.dumps(answer).encode(), **headers)
+        from review_page import NO_PARTICIPANT
+        self.assertEqual((status, json.loads(data)["error"]), (400, NO_PARTICIPANT))
+        self.assertEqual(json.loads(self.request("api/answers")[1])["answers"], store["answers"])
+        status, data, _ = self.post("api/answer", json.dumps(dict(answer, participant=added["user_id"])).encode(),
+                                    **headers)
+        self.assertEqual(status, 200, data)
+        places = json.loads(self.request("api/answers")[1])["places"]
+        self.assertIn("Тест-Б", [x["author"] for x in places["r1"]["answers"]])     # сервер — общий для тестов класса
+
     def test_new_routes_enforce_origin_and_version(self):
         payload = json.dumps({"id": "r1", "version": "old", "text": "пример"}).encode()
         for route in ("api/preview", "api/apply", "api/event"):
@@ -296,11 +322,11 @@ class ReviewHTTP(unittest.TestCase):
         jp = self.jp
         headers = {"Content-Type": "application/json"}
         def post(route, obj):
-            # блок Р: ответ несёт код места показанной карточки, «Применить» — метки мест из списка
+            # блок Р: ответ несёт код места показанной карточки, «Применить» — метки мест из списка; оба — участника
             if route == "api/answer":
-                obj = DB.answer_for(jp, obj)
+                obj = DB.answer_for(jp, dict(obj, participant=DB.participant_of(jp)))
             if route == "api/apply":
-                obj = dict(obj, seen=P.places_report(jp)["labels"])
+                obj = dict(obj, seen=P.places_report(jp)["labels"], participant=DB.participant_of(jp))
             code, body, _ = self.post(route, json.dumps(obj).encode(), **headers)
             self.assertEqual(code, 200, body)
             return json.loads(body)

@@ -183,21 +183,86 @@ class Drafts(unittest.TestCase):
           if (freeOf(second).value !== "прежний текст") throw Error("текст не остался в поле: " + JSON.stringify(freeOf(second).value));
         ''')
 
-    def test_answer_on_card_with_other_answer_carries_place_label(self):
-        """O373-2: ответ на карточку с чужим ответом (ждёт подтверждения или расходятся) несёт метку места — это выбор;
-        на готовой карточке метки нет."""
+    def test_only_explicit_choice_carries_place_label(self):
+        """Р4 (план Р, раздел 3): обычный ответ метки места не несёт и расхождение не снимает; явный выбор («Выбрать
+        ответ …», «Написать свой и решить») на карточке с чужим ответом (ждёт подтверждения или расходятся) несёт
+        метку, на готовой — нет. С каждым ответом уходит выбранный участник; служебное «choose» на сервер не уходит."""
         self.run_page(r'''
           const it = item({place_uid: "u1"}); man.items = [it]; reset();
-          const sent = [];
+          const sent = [], store = {};
+          globalThis.sessionStorage = {getItem: (k) => k in store ? store[k] : null, setItem: (k, v) => { store[k] = String(v); }};
+          const people = [{user_id: "p-a", name: "Тест-А"}, {user_id: "p-b", name: "Тест-Б"}];
           global.fetch = async (url, opts) => { if (url === "api/answer") sent.push(JSON.parse(opts.body));
-                                                return {ok: true, status: 200, json: async () => ({answers: {}, accepted: []})}; };
+                                                return {ok: true, status: 200, json: async () => ({answers: {}, accepted: [],
+                                                  participants: people, default_participant: "p-a"})}; };
           api = localApi();
-          for (const [state, seq] of [["waiting", 7], ["diverged", 8], ["ready", 9]]) {
-            man.places = {c1: {state, place_seq: seq}};
-            await api.answer({id: "c1", version: man.version, option: 1});
-          }
+          participants = people; defaultParticipant = "p-a";
+          sessionStorage.setItem(WHO_KEY, "p-b");
+          const places = [["waiting", 7], ["diverged", 8], ["ready", 9]];
+          for (const choose of [false, true])
+            for (const [state, seq] of places) {
+              man.places = {c1: {state, place_seq: seq}};
+              await api.answer({id: "c1", version: man.version, option: 1, ...(choose ? {choose} : {})});
+            }
+          deciding.set("c1", 10);                  // режим включён при метке 10, потом пришёл ответ: метка 11
+          man.places = {c1: {state: "diverged", place_seq: 11}};
+          await api.answer({id: "c1", version: man.version, option: 0});
           const labels = sent.map(b => b.seen_place_seq);
-          if (JSON.stringify(labels) !== JSON.stringify([7, 8, undefined])) throw Error("метки: " + JSON.stringify(labels));
+          if (JSON.stringify(labels) !== JSON.stringify([undefined, undefined, undefined, 7, 8, undefined, 10]))
+            throw Error("метки: " + JSON.stringify(labels));
+          if (deciding.has("c1")) throw Error("режим «решить» остался после принятого ответа");
+          if (sent.some(b => b.participant !== "p-b" || "choose" in b)) throw Error("участник или choose: " + JSON.stringify(sent));
+          sessionStorage.setItem(WHO_KEY, "чужой");
+          await api.answer({id: "c1", version: man.version, option: 0});
+          if (sent.at(-1).participant !== "p-a") throw Error("неизвестный участник не заменён участником установки");
+        ''')
+
+    def test_diverged_card_offers_explicit_choice(self):
+        """Р4: на спорной карточке — ответы с именами и кнопки «Выбрать ответ <имя>» (тот же вариант или текст, явный
+        выбор) и «Написать свой и решить» (режим: следующий ответ карточки решит место; кнопка снимает режим)."""
+        self.run_page(r'''
+          const it = item({place_uid: "u1"}); man.items = [it]; reset();
+          man.places = {c1: {state: "diverged", place_seq: 5, answers: [
+            {author: "Тест-А", kind: "option", option: 1}, {author: "Тест-Б", kind: "free", text: "тот"}]}};
+          const sent = [];
+          api = {voiceMode: null, answer: async (a) => { sent.push(a); return {accepted: [{}]}; }, load: async () => answers};
+          let c = cardFor(it);
+          if (!c.querySelector(".conflict").textContent.includes("Тест-Б: «тот»")) throw Error("нет ответа с именем");
+          press(c, "Выбрать ответ Тест-Б");
+          press(c, "Выбрать ответ Тест-Б");          // O377-4: второй щелчок во время отправки не шлёт второй выбор
+          await new Promise(r => setImmediate(r));
+          if (sent.length !== 1) throw Error("двойной щелчок отправил " + sent.length);
+          press(c, "Выбрать ответ Тест-А");
+          await new Promise(r => setImmediate(r));
+          const got = sent.map(a => [a.text, a.option, a.choose]);
+          if (JSON.stringify(got) !== JSON.stringify([["тот", undefined, true], [undefined, 1, true]])) throw Error("выбор: " + JSON.stringify(got));
+          press(c, "Написать свой и решить");
+          if (!deciding.has("c1")) throw Error("режим «решить» не включён");
+          c = cardFor(it);
+          if (!c.textContent.includes(DECIDE_TEXT)) throw Error("нет подсказки режима");
+          press(c, "Не решать своим ответом");
+          if (deciding.has("c1")) throw Error("режим не снят");
+          // O377-5: два ответа облачных страниц — подписи кнопок различаются ответом и временем
+          man.places = {c1: {state: "diverged", place_seq: 6, answers: [
+            {author: "облачная страница", kind: "option", option: 0, ts: "2026-12-09T10:00:00Z"},
+            {author: "облачная страница", kind: "option", option: 1, ts: "2026-12-09T10:05:00Z"}]}};
+          c = cardFor(it);
+          const labels = [];
+          const walkAll = (n) => { for (const x of n.children) { if (x.tag === "button" && x.textContent.startsWith("Выбрать ответ")) labels.push(x.textContent); walkAll(x); } };
+          walkAll(c);
+          if (labels.length !== 2 || labels[0] === labels[1] || !labels[0].startsWith("Выбрать ответ облачной страницы (вариант 1"))
+            throw Error("подписи: " + JSON.stringify(labels));
+        ''')
+
+    def test_participant_choice_survives_unavailable_storage(self):
+        """T377-4: хранилище вкладки недоступно (исключение) — выбор участника держится в памяти страницы, а не
+        подменяется молча пользователем установки."""
+        self.run_page(r'''
+          globalThis.sessionStorage = {getItem() { throw new Error("SecurityError"); }, setItem() { throw new Error("SecurityError"); }};
+          participants = [{user_id: "p-a", name: "Тест-А"}, {user_id: "p-b", name: "Тест-Б"}]; defaultParticipant = "p-a";
+          if (participant() !== "p-a") throw Error("по умолчанию — не участник установки");
+          rememberParticipant("p-b");
+          if (participant() !== "p-b") throw Error("выбор потерян: " + participant());
         ''')
 
     def test_unknown_outcome_is_not_confirmed_by_another_revision(self):

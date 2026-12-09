@@ -491,7 +491,7 @@ class PageErrors(unittest.TestCase):
                 self.assertTrue(url, "тестовая страница не запустилась")
                 u = urlsplit(url)
                 for route, body in (("api/apply", {"version": "v1"}),
-                                    ("api/answer", {"id": "r1", "version": "v1", "option": 0})):
+                                    ("api/answer", {"id": "r1", "version": "v1", "option": 0, "participant": "любой"})):
                     with self.subTest(route=route):
                         conn = http.client.HTTPConnection("127.0.0.1", u.port, timeout=10)
                         try:

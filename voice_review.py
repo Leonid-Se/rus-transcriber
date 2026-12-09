@@ -48,6 +48,7 @@ def main():
     ap.add_argument("--status")
     ap.add_argument("--seconds", type=float, default=5.0)
     ap.add_argument("--ids", default="")
+    ap.add_argument("--participant", default=None)      # код участника, который отвечает (Р4); иначе — пользователь установки
     a = ap.parse_args()
     st = Status(a.status)
     try:
@@ -96,7 +97,7 @@ def main():
             if ans is None:
                 V.speak("Пропускаю.")
                 continue
-            rep = P.add_answers(a.json_path, [ans], "local", trusted_actor="human")
+            rep = P.add_answers(a.json_path, [ans], "local", trusted_actor="human", user_id=a.participant)
             acc = rep["accepted"][0] if rep["accepted"] else None
             if acc and acc.get("kind") in ("option", "recommended"):
                 V.speak(f"Принято: {acc['answer']}.")

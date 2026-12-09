@@ -24,6 +24,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 import core  # noqa: E402
+import db_record  # noqa: E402
 import core_apply  # noqa: E402
 import documents  # noqa: E402
 import freeform  # noqa: E402
@@ -114,7 +115,7 @@ def files(data=None, qs=None):
         root = Path(temp)
         db, audio = root / "state.sqlite3", root / "sample.wav"
         audio.write_bytes(b"synthetic")
-        data = copy.deepcopy(data or result())
+        data = db_record.with_place_uids(copy.deepcopy(data or result()))
         data["file"] = str(audio)
         layout = recordings.document_layout(audio)
         layout["root"].mkdir()
@@ -126,7 +127,7 @@ def files(data=None, qs=None):
                 root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
                 rid = str(uuid.uuid4())
                 recordings.commit_worker_result(
-                    store, data, audio, root_id, recordings.operation_context(store, "model"),
+                    store, db_record.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
                     recording_id=rid, operation_id=str(uuid.uuid4()),
                     generated_at="2026-11-16T00:00:00Z", document_paths=targets)
                 recordings.materialize_recording(store, rid)
@@ -152,7 +153,7 @@ class Case(unittest.TestCase):
         Case._ts += 1
         answer = {"id": aid, "version": version, "ts": f"2026-11-24T10:{Case._ts // 60:02d}:"
                   f"{Case._ts % 60:02d}", **played_for_listen(jp, aid, row)}
-        return review_pack.add_answers(jp, [answer], "local", trusted_actor="human")
+        return review_pack.add_answers(jp, [db_record.answer_for(jp, answer)], "local", trusted_actor="human")
 
     def press(self, jp, version, label, aid="r1"):
         item = next(i for i in review_pack.manifest(jp)["items"] if i["id"] == aid)

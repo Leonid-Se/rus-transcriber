@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 import core
+import db_record  # noqa: E402
 import llm_provider
 import model_tasks
 import recordings
@@ -328,7 +329,7 @@ class SectionsWorkflowTests(unittest.TestCase):
         data = {"file": str(self.source), "duration": "00:20:00", "speakers": ["Спикер 1", "Спикер 2"],
                 "quality": {}, "review": [], "review_done": True, "segments": segments}
         recordings.commit_worker_result(
-            self.store, data, self.source, root_id, recordings.operation_context(self.store, "model"),
+            self.store, db_record.with_place_uids(data), self.source, root_id, recordings.operation_context(self.store, "model"),
             recording_id=recording_id, operation_id=str(uuid.uuid4()),
             generated_at="2026-01-01T00:00:00Z", document_paths=paths)
         recordings.materialize_recording(self.store, recording_id)

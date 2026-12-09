@@ -58,7 +58,7 @@ class ReviewTables(unittest.TestCase):
             cls.rid = rid = str(uuid.uuid4())
             store.create_recording(rid, "synthetic/review", {"segments": [
                 {"segment_id": "s1", "speaker": None, "words": [{"word_id": "w1", "w": "пример"}]}]},
-                {"review": [], "answers": {}}, str(uuid.uuid4()), ctx)
+                {"review": []}, str(uuid.uuid4()), ctx)
             cls.u1, cls.u2 = str(uuid.uuid4()), str(uuid.uuid4())
             first = store.submit_review_answers(rid, [answer("r1", cls.u1), answer("r2", cls.u2)],
                                                 str(uuid.uuid4()), ctx)
@@ -71,11 +71,11 @@ class ReviewTables(unittest.TestCase):
                 cls.applied = store._insert_review_decision(rid, {
                     "kind": "applied", "place_key": "r1", "place_uid": cls.u1, "answer_ids": [cls.a3],
                     "outcome": {"applied": True}}, cls.op)["decision_id"]
-                cls.attempt = store._insert_review_decision(rid, {
-                    "kind": "attempt", "place_key": "r2", "place_uid": cls.u2, "answer_ids": [cls.a2],
-                    "outcome": {"skipped": "ответы расходятся"}}, cls.op)["decision_id"]
+                cls.reverted = store._insert_review_decision(rid, {
+                    "kind": "reverted", "place_key": "r2", "place_uid": cls.u2, "answer_ids": [cls.a2],
+                    "outcome": {"outcome": "reverted"}}, cls.op)["decision_id"]
             store.commit_change(rid, {"source_revision": 1, "review_revision": 1}, str(uuid.uuid4()), ctx,
-                                review={"review": [], "answers": {}, "undo": {"review_pack": {
+                                review={"review": [], "undo": {"review_pack": {
                                     "decisions": [cls.applied], "in_force": {"r1": cls.applied}}}})
             with store._transaction():
                 cls.restored = store._insert_review_decision(rid, {
@@ -241,21 +241,35 @@ class ReviewTables(unittest.TestCase):
         self.refused("review answer reference mismatch",
                      ("UPDATE review_answers SET supersedes_answer_id=? WHERE answer_id=?", (self.a3, self.a1)))
 
+    def test_withdraw_row_references_are_checked(self):
+        """O373-7: строка снятия (возврат версии) ссылается только на прежние ответы своего места."""
+        def withdraw(ids):
+            return f'{{"kind": "{storage.WITHDRAW_KIND}", "answer_ids": {ids}}}'
+        for ids, message in ((f'["{self.a1}"]', None),
+                             (f'["{self.a2}"]', "review answer reference mismatch"),      # чужое место
+                             (f'["{str(uuid.uuid4())}"]', "review answer reference mismatch"),  # нет такого
+                             ("[]", "review answer is malformed")):
+            with self.subTest(ids=ids):
+                statement = ("UPDATE review_answers SET payload=? WHERE answer_id=?", (withdraw(ids), self.a3))
+                if message is None:
+                    storage.validate_copy(self.copy(statement))
+                else:
+                    self.refused(message, statement)
+
     def test_snapshot_summary_is_checked(self):
-        """Итог снимка: решения той же записи, без attempt/restored; в силе — последнее решение места из списка."""
+        """Итог снимка: решения той же записи, без restored; в силе — последнее решение места из списка."""
         def snapshot(pack):
             store = storage.open_store(path)
             try:
                 store.commit_change(self.rid, {"source_revision": 1, "review_revision": 2}, str(uuid.uuid4()),
-                                    self.ctx, review={"review": [], "answers": {}, "undo": {"review_pack": pack}})
+                                    self.ctx, review={"review": [], "undo": {"review_pack": pack}})
             finally:
                 store.close()
             with self.assertRaises(storage.StorageError) as caught:
                 storage.validate_copy(path)
             self.assertEqual(str(caught.exception), "review snapshot decisions mismatch")
 
-        for pack in ({"decisions": [self.attempt], "in_force": {}},
-                     {"decisions": [self.restored], "in_force": {}},
+        for pack in ({"decisions": [self.restored], "in_force": {}},
                      {"decisions": [str(uuid.uuid4())], "in_force": {}},
                      {"decisions": [self.applied], "in_force": {"r2": self.applied}},
                      {"decisions": [], "in_force": {"r1": self.applied}}):

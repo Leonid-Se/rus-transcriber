@@ -24,6 +24,8 @@ recordings = six.recordings
 review_pack = six.review_pack
 files = six.files
 import storage  # noqa: E402
+import db_record  # noqa: E402
+import review_answers  # noqa: E402
 
 SESSION = "page-session-1"
 
@@ -55,7 +57,7 @@ class ReviewEvents(unittest.TestCase):
             self.assertEqual([(e["id"], e["type"], e["session"]) for e in after["table"]],
                              [("r1", "card_visible", SESSION), ("r1", "audio_play", SESSION)])
             self.assertNotIn("interaction_events", after["payload"])
-            state = recordings.read_review_pack_state(jp)
+            state = review_answers.read_pack_state(jp)
             self.assertEqual(state["interaction_events"], after["table"])
             self.assertEqual(storage.validate_copy(after["db"])["integrity"], "ok")
 
@@ -104,8 +106,8 @@ class ReviewEvents(unittest.TestCase):
         """Новый формат: после событий и «Применить» в разборе нет списка событий, события — только в таблице."""
         with files() as (jp, md, version):
             review_pack.add_interaction_event(jp, "r1", version, "card_visible", SESSION)
-            review_pack.add_answers(jp, [{"id": "r2", "version": version, "option": 0,
-                                          "ts": "2026-11-25T10:00:00"}], "local", trusted_actor="human")
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r2", "version": version, "option": 0,
+                                          "ts": "2026-11-25T10:00:00"}]), "local", trusted_actor="human")
             core_apply.apply_answers(jp, md)
             now = head(jp)
             self.assertNotIn("interaction_events", now["payload"])

@@ -11,6 +11,8 @@ import unittest
 from unittest import mock
 
 import test_pause_buttons_short_answers as six     # первым: задаёт папку данных и путь к программе
+import db_record  # noqa: E402
+import review_answers  # noqa: E402
 from test_pause_buttons_short_answers import AS_IS, SILENCE, files
 import test_own_answer_closes_disagreement as own  # noqa: E402
 import test_contradiction_card as cc  # noqa: E402
@@ -33,10 +35,10 @@ class Base(six.Case):
         six.Case._ts += 1
         answer = {"id": aid, "version": version, "ts": f"2026-11-24T10:{six.Case._ts // 60:02d}:"
                   f"{six.Case._ts % 60:02d}", **six.played_for_listen(jp, aid, row)}
-        rep = review_pack.add_answers(jp, [answer], "cloud")
+        rep = review_pack.add_answers(jp, db_record.answers_for(jp, [answer]), "cloud")
         # ответ облака применяется после отдельного подтверждения человека — как confirm_review_answers
         with recordings.operation_for_document(jp, "human"):
-            state = recordings.read_review_pack_state(jp)
+            state = review_answers.read_pack_state(jp)
             if aid in state["answers"] and state["answers"][aid].get("source") == "cloud":
                 state["answers"][aid]["confirmation_context"] = recordings.context_for_document(jp)
                 review_pack._write_answers(jp, state)
@@ -62,7 +64,9 @@ class Base(six.Case):
 
 
 class ConflictOfLaptopAndCloud(Base):
-    """К-23, К-11: более поздний из расходившихся ответов применён и учтён как применённый; человек его проверяет."""
+    """Блок Р (было К-23, К-11: более поздний ответ применялся с пометкой «проверьте»): ответы ноутбука и облака
+    расходятся — карточка не применяется и названа в отчёте, остальное применяется; ответ на ноутбуке с меткой места
+    (выбор) решает её. Подробнее — tests/test_block_r_answers.py."""
 
     def conflicted(self, jp, md, version):
         """Ноутбук «как есть» на r4, позже облако «Заменить на «тот»» → «Применить»."""
@@ -71,124 +75,35 @@ class ConflictOfLaptopAndCloud(Base):
         self.assertTrue(self.conflicts(jp, "r4"))
         return core_apply.apply_answers(jp, md)
 
-    def test_later_answer_is_applied_and_counted(self):
+    def test_diverged_card_is_skipped_and_words_stay(self):
         with files() as (jp, md, version):
             rep = self.conflicted(jp, md, version)
             row = self.outcomes(rep)["r4"]
-            self.assertEqual(row["outcome"], "applied_check", rep.get("outcomes"))
-            self.assertIn("раньше на это место был другой ответ (1: Оставить как есть)", row.get("detail", ""))
-            self.assertEqual(self.word(jp, "w5")["w"], "тот")
-            state = self.state(jp)
-            self.assertIn("r4", state["applied_answers"])
-            self.assertIn("r4", state["undo_snapshots"])
-            self.assertEqual(self.place_of(jp, "r4")["status"], "human")
-            view = self.states(jp)["r4"]
-            self.assertEqual(view["state"], "applied_check")
-            self.assertIn("раньше на это место был другой ответ", view.get("detail", ""))
-
-    def test_repeated_apply_keeps_the_check_card_and_undo(self):
-        """Ф-К-1: повтор «Применить» — applied_check, не applied_open: редакция и снимок на месте, событий нет."""
-        with files() as (jp, md, version):
-            self.conflicted(jp, md, version)
-            before = self.state(jp)
-            rep = core_apply.apply_answers(jp, md)
-            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
-            self.assertEqual(self.card(jp, "r4")["rev"], 1)
-            after = self.state(jp)
-            self.assertEqual(after["undo_snapshots"]["r4"], before["undo_snapshots"]["r4"])
-            self.assertEqual(after["application_events"], before["application_events"])
-            self.assertFalse(rep.get("replaced_cards"))
-
-    def test_undo_returns_words_and_open_place(self):
-        with files() as (jp, md, version):
-            self.conflicted(jp, md, version)
-            self.save(jp, version, "r4", kind="revert")
-            rep = core_apply.apply_answers(jp, md)
-            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "reverted", rep.get("outcomes"))
+            self.assertEqual(row["outcome"], "diverged", rep.get("outcomes"))
+            self.assertIn("ответы расходятся", row["why"])
             self.assertEqual(self.word(jp, "w5")["w"], "та")
-            self.assertEqual(self.place_of(jp, "r4")["status"], "open")
+            self.assertNotIn("r4", self.state(jp)["applied_answers"])
+            self.assertEqual(self.states(jp)["r4"]["state"], "diverged")
 
-    def test_confirmation_closes_the_place_and_keeps_the_snapshot(self):
-        """Ф-К-2: «Ответ верен — оставить» (тот же ответ с ноутбука) — место закрыто человеком, отмена прежняя."""
+    def test_laptop_choice_decides_the_card(self):
         with files() as (jp, md, version):
             self.conflicted(jp, md, version)
-            snapshot = self.state(jp)["undo_snapshots"]["r4"]
-            self.press(jp, version, REPLACE, "r4")
-            self.assertEqual(self.states(jp)["r4"]["state"], "saved")
+            label = review_pack.places_report(jp)["labels"]["r4"]
+            n = self.option(jp, "r4", REPLACE)
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r4", "version": version, "option": n,
+                                                                    "seen_place_seq": label}]),
+                                    "local", trusted_actor="human")
             self.assertFalse(self.conflicts(jp, "r4"))
-            rep = self.apply(jp, md)
+            rep = core_apply.apply_answers(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
-            self.assertEqual(self.place_of(jp, "r4")["status"], "resolved")
-            kept = self.state(jp)["undo_snapshots"]["r4"]
-            # участки «до» прежние; «после» у строки места — уже с подтверждением (иначе отмена отказала бы).
-            # К-В4, было: формат 2, менялся только отпечаток «after»; стало: формат 3, строки «после» участков места
-            self.assertEqual(kept["format"], 3)
-            self.assertEqual({k: v for k, v in kept.items() if k != "review_patches"},
-                             {k: v for k, v in snapshot.items() if k != "review_patches"})
-            self.assertEqual([p["restore"] for p in kept["review_patches"]],
-                             [p["restore"] for p in snapshot["review_patches"]])
-            self.assertNotEqual(kept["review_patches"], snapshot["review_patches"])
-            self.assertEqual(self.states(jp)["r4"]["state"], "applied")
-            self.save(jp, version, "r4", kind="revert")
-            core_apply.apply_answers(jp, md)
-            self.assertEqual(self.word(jp, "w5")["w"], "та")
-
-    def test_agent_or_cloud_repeat_is_not_a_confirmation(self):
-        with files() as (jp, md, version):
-            self.conflicted(jp, md, version)
-            self.cloud(jp, version, "r4", option=self.option(jp, "r4", REPLACE))
-            self.assertEqual(self.states(jp)["r4"]["state"], "applied_check")
-            rep = core_apply.apply_answers(jp, md)
-            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
-            self.assertEqual(self.place_of(jp, "r4")["status"], "human")
-
-    def test_new_laptop_answer_clears_the_conflict(self):
-        with files() as (jp, md, version):
-            self.conflicted(jp, md, version)
-            self.press(jp, version, AS_IS["label"], "r4")
-            self.assertFalse(self.conflicts(jp, "r4"))
-            self.assertEqual(self.states(jp)["r4"]["state"], "pending_new")
-
-    def test_answers_that_do_not_clear_the_conflict(self):
-        """Ф-К-3: ответ старше сохранённого и ответ без подтверждённого автора конфликт не снимают."""
-        with files() as (jp, md, version):
-            self.conflicted(jp, md, version)
-            review_pack.add_answers(jp, [{"id": "r4", "version": version, "ts": "2026-11-01T00:00:00",
-                                          "option": 0}], "local", trusted_actor="human")
-            self.assertTrue(self.conflicts(jp, "r4"), "ответ, проигравший по времени, снял конфликт")
-            review_pack.add_answers(jp, [{"id": "r4", "version": version, "option": 0}], "local")
-            self.assertTrue(self.conflicts(jp, "r4"), "ответ без подтверждённого автора снял конфликт")
-
-    def test_keep_after_revert_returns_the_check(self):
-        """«Не отменять» после «Подготовить отмену» возвращает состояние «проверьте»."""
-        with files() as (jp, md, version):
-            self.conflicted(jp, md, version)
-            self.save(jp, version, "r4", kind="revert")
-            self.save(jp, version, "r4", kind="keep")
-            self.assertEqual(self.states(jp)["r4"]["state"], "applied_check")
-
-    def test_laptop_over_cloud_not_yet_applied_keeps_the_conflict(self):
-        """Ф-К-4, узкий вариант: страница могла не показать ответ облака — расхождение записывается."""
-        with files() as (jp, md, version):
-            self.cloud(jp, version, "r4", option=self.option(jp, "r4", REPLACE))
-            self.press(jp, version, AS_IS["label"], "r4")
-            self.assertEqual(len(self.conflicts(jp, "r4")), 1)
-
-    def test_listen_button_as_later_answer_is_left_for_human(self):
-        """Ф-К-8: кнопка прослушивания при расхождении не применяется — left_for_human, не чужой отказ."""
-        with files(own.result()) as (jp, md, version):
-            self.press(jp, version, QUIET, "r3")
-            self.cloud(jp, version, "r3", option=self.option(jp, "r3", WORDS))
-            rep = core_apply.apply_answers(jp, md)
-            self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "left_for_human", rep.get("outcomes"))
-
-    def test_own_text_as_later_answer_is_applied_check(self):
-        with files() as (jp, md, version):
-            self.press(jp, version, AS_IS["label"], "r4")
-            self.cloud(jp, version, "r4", text="тот")
-            rep = core_apply.apply_answers(jp, md)
-            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
             self.assertEqual(self.word(jp, "w5")["w"], "тот")
+
+    def test_plain_answer_without_label_does_not_decide(self):
+        """Ответ без метки места (не со страницы спорной карточки) расхождение не снимает."""
+        with files() as (jp, md, version):
+            self.conflicted(jp, md, version)
+            self.cloud(jp, version, "r4", option=self.option(jp, "r4", REPLACE))
+            self.assertTrue(self.conflicts(jp, "r4"))
 
 
 class ListenFingerprintOfAsrCards(Base):
@@ -519,7 +434,7 @@ class PageParts(unittest.TestCase):
                  applied_answers:{r1:["option",1,null]}};
           if (cardStatus(one,a) !== "применён — проверьте: ответы ноутбука и облака расходились") throw Error(cardStatus(one,a));
           if (!holdsApplied(one,a)) throw Error("нет кнопок применённого ответа");
-          if (!hasConflict(one) || !CONFLICT_TEXT.includes("расходились")) throw Error("строка конфликта");
+          if (!hasConflict(one) || !CONFLICT_TEXT_LOCAL.includes("расходятся")) throw Error("строка конфликта");
           if (JSON.stringify(confirmAnswer(one)) !== '{"option":1}') throw Error(JSON.stringify(confirmAnswer(one)));
           man.answer_states.r1.state = "listen_mismatch";
           if (cardStatus(one,a) !== "не применён — ответ не совпадает со словами") throw Error(cardStatus(one,a));

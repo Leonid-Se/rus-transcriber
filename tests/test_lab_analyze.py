@@ -198,7 +198,7 @@ def make_source_db(path, rid, audio):
                                 {"id": "r4", "t": 1.5, "by": "claude", "before": {"text": "x"}, "after": {"text": "четыре"}}]}
         review = {"review": [{"id": "r1", "t": 0.5, "t1": 0.5, "t2": 0.5, "status": "resolved"},
                              {"id": "r2", "t": 1.9, "t1": 1.9, "t2": 1.9, "status": "resolved"},
-                             {"id": "r5", "t": 2.5, "t1": 2.5, "t2": 2.5, "status": "open"}], "answers": {}}
+                             {"id": "r5", "t": 2.5, "t1": 2.5, "t2": 2.5, "status": "open"}]}
         store.create_recording_with_document(rid, os.path.normcase(os.path.abspath(audio)), transcript, review,
                                              str(uuid.uuid4()), ctx, root_id=root_id, generated_at="t")
     finally:

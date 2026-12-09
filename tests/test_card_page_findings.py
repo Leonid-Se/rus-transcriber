@@ -19,6 +19,7 @@ if "paths" not in sys.modules:
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import test_pause_buttons_short_answers as six  # noqa: E402
+import db_record  # noqa: E402
 from test_pause_buttons_short_answers import files  # noqa: E402
 import test_contradiction_card as cc  # noqa: E402
 from test_cards_drafts import DOM, page as draft_page  # noqa: E402
@@ -127,8 +128,8 @@ class RepeatIsNotAnAnswer(six.Case):
             self.press(jp, version, REPLACE, "r4")
             core_apply.apply_answers(jp, md)
             before = review_pack.answers_state(jp)
-            rep = review_pack.add_answers(jp, [{"id": "r4", "version": version, "kind": "repeat", "text": "ещё раз",
-                                                "ts": "2026-11-24T23:00:00"}], "cloud")
+            rep = review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r4", "version": version, "kind": "repeat", "text": "ещё раз",
+                                                "ts": "2026-11-24T23:00:00"}]), "cloud")
             self.assertEqual(rep["accepted"][0]["note"], review_pack.REPEAT_NOT_STORED)
             after = review_pack.answers_state(jp)
             self.assertEqual(after["answers"]["r4"], before["answers"]["r4"])
@@ -147,9 +148,7 @@ class UndoWithoutSnapshot(six.Case):
         with files() as (jp, md, version):
             self.applied(jp, md, version)
             self.assertNotIn("undo", review_pack.answer_states(jp)["r4"])
-            state = review_pack.answers_state(jp)
-            state["undo_snapshots"].pop("r4")
-            review_pack._write_answers(jp, state)
+            db_record.set_undo_snapshot(jp, "r4", None)      # снимок отмены — в строке решения (план Р)
             self.assertIs(review_pack.answer_states(jp)["r4"]["undo"], False)
 
     def test_later_edit_detail_keeps_the_button(self):

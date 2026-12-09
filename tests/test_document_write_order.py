@@ -32,7 +32,7 @@ def transcript(value):
     return {"segments": [{"segment_id": "s", "speaker": "А", "words": [{"word_id": "w", "w": value}]}]}
 
 
-REVIEW = {"review": [{"id": "r", "word_ids": ["w"]}], "answers": {}}
+REVIEW = {"review": [{"id": "r", "word_ids": ["w"]}]}
 
 
 class Env:

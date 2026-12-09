@@ -34,6 +34,7 @@ if HAVE_LAB:
     import lab_work  # noqa: E402
 
 import core  # noqa: E402
+import db_record  # noqa: E402
 import core_apply  # noqa: E402
 import hypotheses  # noqa: E402
 import recordings  # noqa: E402
@@ -127,7 +128,7 @@ class Source:
             root_id, targets = recordings.prepare_new_layout(self.store, layout["root"], layout["paths"])
             rid = str(uuid.uuid4())
             recordings.commit_worker_result(
-                self.store, result_data(audio, sha), audio, root_id, recordings.operation_context(self.store, "model"),
+                self.store, db_record.with_place_uids(result_data(audio, sha)), audio, root_id, recordings.operation_context(self.store, "model"),
                 recording_id=rid, operation_id=str(uuid.uuid4()), generated_at="2026-11-25T00:00:00Z",
                 document_paths=targets)
             recordings.materialize_recording(self.store, rid)
@@ -136,8 +137,8 @@ class Source:
             for k, (aid, row) in enumerate(answers.items()):
                 actor = row.pop("_actor", "human")
                 where = row.pop("_source", "local")
-                review_pack.add_answers(jp, [{"id": aid, "version": pack["version"],
-                                              "ts": f"2026-11-25T10:00:{k:02d}", **row}], where,
+                review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": aid, "version": pack["version"],
+                                              "ts": f"2026-11-25T10:00:{k:02d}", **row}]), where,
                                         trusted_actor=actor)
             try:
                 core_apply.apply_answers(jp, md)

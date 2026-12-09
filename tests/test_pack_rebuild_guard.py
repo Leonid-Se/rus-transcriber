@@ -17,6 +17,7 @@ from unittest import mock
 
 import test_pause_buttons_short_answers as six
 from test_pause_buttons_short_answers import files
+import db_record  # noqa: E402
 
 core = six.core
 review_pack = six.review_pack
@@ -200,9 +201,7 @@ class Allowed(Base):
     def test_applied_without_snapshot_is_not_counted_as_undo_lost(self):
         with files() as (jp, md, version):
             self.applied_r4(jp, md, version)
-            state = review_pack.answers_state(jp)
-            state.pop("undo_snapshots", None)
-            review_pack._write_answers(jp, state)
+            db_record.set_undo_snapshot(jp, "r4", None)      # снимок отмены — в строке решения (план Р)
             self.assertEqual(self.rebuild(jp)["undo_lost"], 0)
 
     def test_unapplicable_answer_does_not_block_and_is_listed(self):
@@ -277,9 +276,9 @@ class HistoryAfterRebuild(Base):
             payload = shown["payload"]
             pack = payload["undo"]["review_pack"]
             self.assertEqual(pack["manifest"]["version"], version)
-            self.assertEqual(payload["answers"]["r4"], old["answers"]["r4"])
-            self.assertIn("r4", review_pack._applied_map({"answers": payload["answers"], **{
-                k: pack[k] for k in ("applied_answers", "applied_at") if k in pack}}))
+            # ответы — строки review_answers (план Р): прежняя ревизия хранит решение в силе, оно — на тот же ответ
+            decided = {d["decision_id"]: d for d in review_pack.answers_state(jp)["_decision_rows"]}
+            self.assertEqual(decided[pack["in_force"]["r4"]]["outcome"]["answer_id"], old["answers"]["r4"]["answer_id"])
             self.assertEqual(self.word(jp, "w5")["w"], "тот", "применённое снято пересборкой")
 
 

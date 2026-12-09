@@ -70,7 +70,7 @@ def make_store(path, recordings=2, extra=None):
             store.create_recording(rid, "synthetic/hyp", {"segments": [{"segment_id": "s1", "speaker": None,
                                                                        "words": [{"word_id": "w1", "w": "пример"}]}],
                                                           **fields},
-                                   {"review": [], "answers": {}}, str(uuid.uuid4()), ctx)
+                                   {"review": []}, str(uuid.uuid4()), ctx)
     finally:
         store.close()
     return ids
@@ -138,7 +138,8 @@ VOCAB = {"replace": {"борька": "Борис"}}         # словарь с�
 def no_seconds(obj):
     """Без замеров времени (*_sec, в том числе elapsed_sec попыток в диагностике): они меняются от прогона к прогону."""
     if isinstance(obj, dict):
-        return {k: no_seconds(v) for k, v in obj.items() if not str(k).endswith("_sec")}
+        # и без кода появления места (блок Р): случайный UUID у каждого места
+        return {k: no_seconds(v) for k, v in obj.items() if not str(k).endswith("_sec") and k != "place_uid"}
     if isinstance(obj, list):
         return [no_seconds(v) for v in obj]
     return obj

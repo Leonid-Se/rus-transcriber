@@ -79,6 +79,7 @@ from urllib.parse import unquote, urlsplit
 
 import confirm
 import core
+import db_record  # noqa: E402
 import documents
 import paths
 import recordings
@@ -250,7 +251,7 @@ class ScreenCase(unittest.TestCase):
         data = {"file": str(source), "duration": "00:00:06", "speakers": ["Спикер 1"], "quality": {},
                 "review": [], "review_done": False, "segments": segments}
         recordings.commit_worker_result(
-            self.store, data, source, root_id, recordings.operation_context(self.store, "model"),
+            self.store, db_record.with_place_uids(data), source, root_id, recordings.operation_context(self.store, "model"),
             recording_id=ident, operation_id=str(uuid.uuid4()),
             generated_at="2026-01-01T00:00:00Z", document_paths=relatives)
         recordings.materialize_recording(self.store, ident)

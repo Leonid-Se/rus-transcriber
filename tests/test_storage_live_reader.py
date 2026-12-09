@@ -22,6 +22,7 @@ from pathlib import Path
 from unittest import mock
 
 import core
+import db_record  # noqa: E402
 import core_screen
 import paths
 import recordings
@@ -357,7 +358,7 @@ class LiveReaderUpperLevel(unittest.TestCase):
                 "segments": [{"start": 0, "end": 2, "speaker": "Спикер 1",
                               "words": [{"w": "слово", "s": 0, "e": 1}, {"w": "второе", "s": 1, "e": 2}]}]}
         recordings.commit_worker_result(
-            store, data, source, root_id, recordings.operation_context(store, "model"), recording_id=ident,
+            store, db_record.with_place_uids(data), source, root_id, recordings.operation_context(store, "model"), recording_id=ident,
             operation_id=str(uuid.uuid4()), generated_at="2026-01-01T00:00:00Z", document_paths=doc_paths)
         recordings.materialize_recording(store, ident)
         return ident

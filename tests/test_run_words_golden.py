@@ -206,6 +206,10 @@ def canonical(data, calls):
     """Канонический вид: значения замеров времени скрыты, порядок ключей сохранён."""
     value = copy.deepcopy(data)
     value["_timing"] = {k: ("<time>" if k in TIME_KEYS else v) for k, v in value["_timing"].items()}
+    # блок Р: код появления места — случайный UUID v4 у каждого места; в отпечаток не входит, но обязан быть
+    for place in value.get("review") or []:
+        if not isinstance(place.pop("place_uid", None), str):
+            raise AssertionError(f"место без place_uid: {place.get('id')}")
     return json.dumps({"data": value, "models": calls.models, "status": calls.status},
                       ensure_ascii=False, separators=(",", ":"), default=str)
 

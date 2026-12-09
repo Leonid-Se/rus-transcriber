@@ -1,5 +1,6 @@
 """Независимый от клиента путь карточек; только синтетические данные."""
 import atexit
+import json
 import os
 import shutil
 import tempfile
@@ -50,6 +51,27 @@ class ReviewCLI(unittest.TestCase):
             with self.subTest(cmd=cmd), patch.object(core, name, return_value={}) as call, patch.object(rt, "out"):
                 self.assertEqual(rt.main([cmd, "demo"]), 0)
                 self.assertEqual(call.call_args.args[0], "demo")
+
+    def test_review_apply_seen_labels(self):
+        """План Р, приёмка 2 (г): `rt review-apply --seen` берёт метки из вывода `rt review-answers --json` или
+        словаря {rN: метка}; иное — отказ без «Применить»."""
+        folder = Path(tempfile.mkdtemp(prefix="review_cli_seen_"))
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        cases = [({"labels": {"r4": 3}, "places": []}, {"r4": 3}), ({"r4": 3}, {"r4": 3}),
+                 ({"r4": "3"}, None), ({"r4": True}, None), (["r4"], None)]
+        for data, seen in cases:
+            path = folder / "seen.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.subTest(data=data), patch.object(core, "apply_answers", return_value={}) as call, \
+                    patch.object(core, "with_card_order", side_effect=lambda _job, rep: rep), \
+                    patch.object(rt, "out"), patch.object(rt, "say"):
+                code = rt.main(["review-apply", "demo", "--seen", str(path)])
+                if seen is None:
+                    self.assertEqual(code, 1)
+                    call.assert_not_called()
+                else:
+                    self.assertEqual(code, 0)
+                    self.assertEqual(call.call_args.kwargs["seen"], seen)
 
     def test_missing_pack_does_not_launch(self):
         with patch.object(core, "_done_json", return_value={"json": "demo.json"}), \

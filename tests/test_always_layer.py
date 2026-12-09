@@ -28,6 +28,7 @@ import hypotheses
 import hypstore
 import paths
 import recordings
+import db_record  # noqa: E402
 import runinfo
 import storage
 import worker
@@ -229,7 +230,7 @@ class StoredRecordTests(S.Sandbox):
                 "segments": [{"start": 0, "end": 1, "speaker": "Спикер 1",
                               "words": [{"w": "слово", "s": 0, "e": 1}]}]}
         recordings.commit_worker_result(
-            self.store, data, self.source, root_id, recordings.operation_context(self.store, "model"),
+            self.store, db_record.with_place_uids(data), self.source, root_id, recordings.operation_context(self.store, "model"),
             recording_id=ident, operation_id=str(uuid.uuid4()),
             generated_at="2026-01-01T00:00:00Z", document_paths=doc_paths)
         stored = recordings.load_recording(self.store, ident)

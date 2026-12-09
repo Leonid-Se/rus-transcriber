@@ -422,7 +422,9 @@ class HumanNoteTests(Base):
             self.assertEqual(data["edits"][-1].get("human_note"), self.NOTE)
             self.assertNotIn(self.NOTE, " ".join(w["w"] for s in data["segments"] for w in s["words"]))
             self.assertNotIn(self.NOTE, md.read_text(encoding="utf-8"))
-            self.assertNotIn(self.NOTE, json.dumps(six.documents._public_review(data), ensure_ascii=False))
+            state = review_pack.answers_state(jp)      # ответы и решения — строки таблиц (план Р)
+            rows = {"answers": state["_answer_rows"], "decisions": state["_decision_rows"]}
+            self.assertNotIn(self.NOTE, json.dumps(six.documents._public_review(data, rows), ensure_ascii=False))
             bundle = review_pack.cloud_bundle(jp)
             cloud = (six.Path(bundle["base"]) / bundle["files"]["manifest.json"]).read_text(encoding="utf-8")
             self.assertNotIn(self.NOTE, cloud)

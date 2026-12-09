@@ -23,10 +23,10 @@ r4: клип есть; GET 200, audio/mpeg, 128044 байт, Content-Length: 128
 
 ## Ответы со страницы
 
-r1 — вариант 2: [200, {"accepted": [{"answer": "2: шли", "id": "r1", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "total": 3}]
-r3 — свой текст «ладненько» (не совпадает с вариантом): [200, {"accepted": [{"answer": "свой ответ: ладненько", "id": "r3", "kind": "free"}], "answered": 2, "conflicts": [], "free": [{"id": "r3", "text": "ладненько"}], "rejected": [], "total": 3}]
-r4 — вариант 1: [200, {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 3, "conflicts": [], "free": [], "rejected": [], "total": 3}]
-ответ со старой версией пакета: [200, {"accepted": [], "answered": 3, "conflicts": [], "free": [], "rejected": [{"id": "r1", "version": "old", "why": "ответ на прежнюю версию вопросов"}], "total": 3}]
+r1 — вариант 2: [200, {"accepted": [{"answer": "2: шли", "id": "r1", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 3}]
+r3 — свой текст «ладненько» (не совпадает с вариантом): [200, {"accepted": [{"answer": "свой ответ: ладненько", "id": "r3", "kind": "free"}], "answered": 2, "conflicts": [], "free": [{"id": "r3", "text": "ладненько"}], "rejected": [], "submission_id": "<id>", "total": 3}]
+r4 — вариант 1: [200, {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 3, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 3}]
+ответ со старой версией пакета: [200, {"accepted": [], "answered": 3, "conflicts": [], "free": [], "rejected": [{"id": "r1", "version": "old", "why": "ответ на прежнюю версию вопросов"}], "submission_id": "<id>", "total": 3}]
 GET api/answers: 200
    ответ r1: {"kind": "option", "option": 1, "version": "<версия пакета>"}
    ответ r3: {"kind": "free", "text": "ладненько", "version": "<версия пакета>"}
@@ -38,6 +38,7 @@ GET api/answers: 200
 ## Список перед «Применить» (api/plan)
 
 200
+labels: {"r1": 4, "r3": 2, "r4": 3}
 rows: [{"context": {"after": "домой вчера ну", "before": "мы", "center": "шли"}, "group": "change", "id": "r1"}, {"context": {"after": "тогда до завтро", "before": "домой вчера ну", "center": "Борис: ладненько"}, "group": "change", "id": "r3", "warnings": [], "was_now": "Борис: ладна → Борис: ладненько"}, {"context": {"after": "", "before": "ладна тогда до", "center": "завтра"}, "group": "change", "id": "r4"}]
 
 ## «Применить» на странице (api/apply)

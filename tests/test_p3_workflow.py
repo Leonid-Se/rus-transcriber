@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 import core
+import db_record  # noqa: E402
 import documents
 import model_tasks
 import recordings
@@ -48,7 +49,7 @@ class WorkflowTests(unittest.TestCase):
         if speaker_names:
             data["speaker_names"] = speaker_names
         recordings.commit_worker_result(
-            self.store, data, self.source, root_id, recordings.operation_context(self.store, "model"),
+            self.store, db_record.with_place_uids(data), self.source, root_id, recordings.operation_context(self.store, "model"),
             recording_id=ident, operation_id=str(uuid.uuid4()),
             generated_at="2026-01-01T00:00:00Z", document_paths=paths)
         recordings.materialize_recording(self.store, ident)
@@ -1203,7 +1204,7 @@ class WorkflowTests(unittest.TestCase):
         with mock.patch.object(paths, "STATE_DB", dbpath), \
                 mock.patch.object(review_pack, "cut_clip", return_value=0):
             pack = review_pack.build(jp, [{"id": "r2", "options": [{"label": "Оставить как есть", "decision": {}}]}])
-            review_pack.add_answers(jp, [{"id": "r2", "version": pack["version"], "text": "услышал слово"}],
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r2", "version": pack["version"], "text": "услышал слово"}]),
                                     "local", trusted_actor="human")
             saved = review_pack.answers_state(jp)["answers"]["r2"]
             self.assertEqual(saved["text"], "услышал слово")

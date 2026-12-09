@@ -80,7 +80,7 @@ class ListeningTests(unittest.TestCase):
         self.assertEqual(man["items"][0]["diagnostic_id"], "missed-0001")
         self.assertEqual(man["items"][0]["automation_diagnostic"]["candidate"]["decision"], "warning")
         # played — место прослушано на странице (раздел 10)
-        review_pack.add_answers(self.jp, [{"id": "r1", "version": man["version"], "option": 1, "played": True}],
+        review_pack.add_answers(self.jp, DB.answers_for(self.jp, [{"id": "r1", "version": man["version"], "option": 1, "played": True}]),
                                 "local", trusted_actor="human")
         stored = review_pack.answers_state(self.jp)
         self.assertEqual(stored["answers"]["r1"]["diagnostic_id"], "missed-0001")
@@ -102,7 +102,7 @@ class ListeningTests(unittest.TestCase):
         with patch.object(review_pack, "cut_clip", return_value=0):
             review_pack.build(self.jp, [{"id": "r1", "options": [{"label": "OK", "decision": {}}]}])
         man = review_pack.manifest(self.jp)
-        review_pack.add_answers(self.jp, [{"id": "r1", "version": man["version"], "option": option, "played": True}],
+        review_pack.add_answers(self.jp, DB.answers_for(self.jp, [{"id": "r1", "version": man["version"], "option": option, "played": True}]),
                                 "local", trusted_actor="human")
         return man
 
@@ -181,7 +181,7 @@ class ListeningTests(unittest.TestCase):
         stored = review_pack.answers_state(self.jp)
         self.assertEqual(stored["application_events"][-1]["diagnostic_id"], "missed-0001")
         self.assertEqual(stored["application_events"][-1]["action"], "applied")
-        review_pack.add_answers(self.jp, [{"id": "r1", "version": man["version"], "kind": "revert"}],
+        review_pack.add_answers(self.jp, DB.answers_for(self.jp, [{"id": "r1", "version": man["version"], "kind": "revert"}]),
                                 "local", trusted_actor="human")
         core_apply.apply_answers(self.jp, self.md)
         item = transcript.load(self.jp)["review"][0]

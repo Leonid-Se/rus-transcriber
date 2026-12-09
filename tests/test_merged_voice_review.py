@@ -5,6 +5,7 @@ from unittest import mock
 import test_voices_audit_d_check as fixture
 
 import core
+import db_record  # noqa: E402
 import review_answers
 import review_pack
 import settings
@@ -108,13 +109,13 @@ class MergedVoiceReviewTests(unittest.TestCase):
 
             before = read_words()
             review_answers.add_answers(
-                jl, [reply("Борис говорит здесь только слово")], "local", trusted_actor="human")
+                jl, db_record.answers_for(jl, [reply("Борис говорит здесь только слово")]), "local", trusted_actor="human")
             core.apply_answers(job)
             self.assertEqual(read_words(), before)
             [pending] = transcript.load(jl)["review"]
             self.assertEqual(pending["status"], "human")
 
-            review_answers.add_answers(jl, [reply("Борис")], "local", trusted_actor="human")
+            review_answers.add_answers(jl, db_record.answers_for(jl, [reply("Борис")]), "local", trusted_actor="human")
             core.apply_answers(job)
             after = read_words()
             self.assertEqual([(t, word) for _, t, word in after], [(t, word) for _, t, word in before])
@@ -169,8 +170,9 @@ class MergedVoiceReviewTests(unittest.TestCase):
                 self.assertEqual(spans, {"Анна": [(20.0, 30.0)]})
                 plain, merged = review(None, margins), review(spans, margins)
                 self.assertEqual(len(merged), 2)
-                self.assertEqual([{k: v for k, v in it.items() if k not in ("merged_voice", "note")}
-                                  for it in merged], plain)
+                # place_uid — случайный код появления места (блок Р): у двух сборок разный
+                self.assertEqual([{k: v for k, v in it.items() if k not in ("merged_voice", "note", "place_uid")}
+                                  for it in merged], [{k: v for k, v in it.items() if k != "place_uid"} for it in plain])
                 self.assertTrue(all(it["merged_voice"] for it in merged))
                 self.assertEqual(review(spans, [0.9] * 10), [], "уверенные слова группы ушли в разбор")
         two = {"Анна": [(20.0, 23.0), (26.0, 30.0)]}
@@ -193,5 +195,9 @@ class MergedVoiceReviewTests(unittest.TestCase):
         [annotated] = review({"Анна": [(0.8, 1.1), (1.8, 2.1)]})
         self.assertTrue(annotated.pop("merged_voice"))
         self.assertIn("объединённой", annotated.pop("note"))
+        annotated.pop("place_uid")           # случайный код появления места (блок Р)
+        original.pop("place_uid")
         self.assertEqual(annotated, original)
-        self.assertEqual(review({"Анна": [(0.8, 1.1)]}), [original])
+        [same] = review({"Анна": [(0.8, 1.1)]})
+        same.pop("place_uid")
+        self.assertEqual(same, original)

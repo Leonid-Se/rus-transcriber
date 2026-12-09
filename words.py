@@ -1128,6 +1128,8 @@ def review_items(segments, min_gap_words=1, missed=None, name_of=None):
                       "text": "", "alt_ctc": None, "reasons": ["missed"],
                       "note": f"речь {round(e - s, 1)} с без распознанных слов"})
     items.sort(key=lambda it: it["t"])
+    import transcript
     for k, it in enumerate(items, 1):
         it["id"] = f"r{k}"
+        it["place_uid"] = transcript.new_place_uid()
     return items

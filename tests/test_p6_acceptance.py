@@ -276,7 +276,7 @@ class P6ScaleProfileTests(unittest.TestCase):
                         for i in range(word_count)
                     ]
                     transcript = {"segments": [{"segment_id": "s1", "speaker": None, "words": words}]}
-                    review = {"review": [], "answers": {}}
+                    review = {"review": []}
                     tracemalloc.start()
                     started = time.perf_counter()
                     store.create_recording_with_document(

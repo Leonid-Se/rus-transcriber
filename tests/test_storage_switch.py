@@ -19,6 +19,7 @@ from unittest import mock
 import buildinfo
 import paths
 import recordings
+import review_answers
 import settings
 import storage
 
@@ -86,7 +87,7 @@ class OpenForDocumentTests(Isolated):
         self.assertNotIsInstance(caught.exception, storage.Conflict)
         self.assertIn("программа не читает", str(caught.exception))          # S281-2: общий текст отказа
         with self.assertRaises(storage.StorageError):
-            recordings.read_review_pack_state(document)
+            review_answers.read_pack_state(document)
 
     def test_path_outside_database_is_conflict_with_redirect_hint(self):
         recordings.initialize_store(self.db, display_name="").close()
@@ -96,7 +97,7 @@ class OpenForDocumentTests(Isolated):
         self.assertIn("not registered", str(caught.exception))
         self.assertIn("не перенесена в базу", str(caught.exception))       # подсказка find_migrated
         with self.assertRaises(storage.Conflict):
-            recordings.read_review_pack_state(document)
+            review_answers.read_pack_state(document)
 
 
 class LegacyFilesHintWithoutDatabaseTests(Isolated):

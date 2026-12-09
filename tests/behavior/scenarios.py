@@ -410,13 +410,17 @@ def s17(ctx):
             g.line(f"   Range за концом файла: {status}, Content-Range: {heads.get('content-range')}")
     g.section("Ответы со страницы")
     g.line("r1 — вариант 2: " + kit.dump(page.json("api/answer", "POST",
-                                                   {"id": "r1", "version": version, "option": 1})))
+                                                   {"id": "r1", "version": version, "option": 1,
+                                                    "place_uid": kit.place_uid(jp, "r1")})))
     g.line("r3 — свой текст «ладненько» (не совпадает с вариантом): "
-           + kit.dump(page.json("api/answer", "POST", {"id": "r3", "version": version, "text": "ладненько"})))
+           + kit.dump(page.json("api/answer", "POST", {"id": "r3", "version": version, "text": "ладненько",
+                                                       "place_uid": kit.place_uid(jp, "r3")})))
     g.line("r4 — вариант 1: " + kit.dump(page.json("api/answer", "POST",
-                                                   {"id": "r4", "version": version, "option": 0})))
+                                                   {"id": "r4", "version": version, "option": 0,
+                                                    "place_uid": kit.place_uid(jp, "r4")})))
     g.line("ответ со старой версией пакета: " + kit.dump(page.json("api/answer", "POST",
-                                                                   {"id": "r1", "version": "old", "option": 0})))
+                                                                   {"id": "r1", "version": "old", "option": 0,
+                                                                    "place_uid": kit.place_uid(jp, "r1")})))
     status, view = page.json("api/answers")
     g.line(f"GET api/answers: {status}")
     view = view if isinstance(view, dict) else {}
@@ -435,7 +439,9 @@ def s17(ctx):
     else:
         g.line(plan)
     g.section("«Применить» на странице (api/apply)")
-    status, applied = page.json("api/apply", "POST", {"version": version})
+    # метки мест — из списка перед «Применить», как их отправляет страница (блок Р, OR-1)
+    status, applied = page.json("api/apply", "POST", {"version": version,
+                                                      "seen": (plan if isinstance(plan, dict) else {}).get("labels") or {}})
     g.line(f"{status}")
     kit.report(g, applied)
     g.section("Стенограмма после")

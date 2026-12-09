@@ -307,9 +307,7 @@ class AnswerIntegrity(unittest.TestCase):
             result = core.apply_answers("demo")
             self.assertEqual(sorted(result["free_text"]["successful_ids"]), ["r1", "r2"])
             for rid in ("r1", "r2"):
-                store = P.answers_state(c.json)
-                store["answers"][rid].update(kind="revert", ts="2026-01-02")
-                P._write_answers(c.json, store)
+                DB.answer(c.json, rid, kind="revert", ts="2026-01-02")
                 self.assertEqual(core.apply_answers("demo")["reverted"], [rid])
         after = T.load(c.json)
         self.assertEqual(after["segments"], before["segments"])
@@ -355,9 +353,7 @@ class AnswerIntegrity(unittest.TestCase):
 
         self.assertEqual(apply()["review"]["applied"], 1)
         self.assertEqual([s["speaker"] for s in T.load(c.json)["segments"]], ["Борис"])
-        store = P.answers_state(c.json)
-        store["answers"]["r1"].update(option=1, ts="2026-01-02")
-        P._write_answers(c.json, store)
+        DB.answer(c.json, "r1", option=1, ts="2026-01-02")
         # Новый ответ заменяет применённый одним «Применить»: прежний (говорящий) снят, новый (слово) внесён.
         result = apply()
         self.assertEqual(result["pending_new"], [])
@@ -368,10 +364,7 @@ class AnswerIntegrity(unittest.TestCase):
         self.assertEqual([s["speaker"] for s in after["segments"]], ["Анна"])
         self.assertEqual([w["w"] for s in after["segments"] for w in s["words"]], ["другое"])
         # Отмена — уже нового ответа: место как до обоих ответов.
-        store = P.answers_state(c.json)
-        store["answers"]["r1"] = dict(store["answers"]["r1"], kind="revert", ts="2026-01-03")
-        store["answers"]["r1"].pop("option", None)
-        P._write_answers(c.json, store)
+        DB.answer(c.json, "r1", kind="revert", ts="2026-01-03")
         result = apply()
         self.assertEqual(result["reverted"], ["r1"])
         after = T.load(c.json)
@@ -394,9 +387,7 @@ class AnswerIntegrity(unittest.TestCase):
                 return core.apply_answers("demo")
 
         self.assertEqual(apply()["free_text"]["successful_ids"], ["r1"])
-        store = P.answers_state(c.json)
-        store["answers"]["r1"].update(text="второе", ts="2026-01-02")
-        P._write_answers(c.json, store)
+        DB.answer(c.json, "r1", text="второе", ts="2026-01-02")
         result = apply()
         self.assertEqual(result["pending_new"], [])
         self.assertEqual(result["replaced"], ["r1"])
@@ -497,9 +488,7 @@ class AnswerIntegrity(unittest.TestCase):
         with patch.object(core, "job_json", return_value=(c.json, c.md)):
             self.assertEqual(core.apply_answers("demo")["applied_from_answers"], 2)
             for rid in ("r1", "r2"):
-                store = P.answers_state(c.json)
-                store["answers"][rid].update(kind="revert", ts="2026-01-02")
-                P._write_answers(c.json, store)
+                DB.answer(c.json, rid, kind="revert", ts="2026-01-02")
                 self.assertEqual(core.apply_answers("demo")["reverted"], [rid])
         after = T.load(c.json)
         self.assertEqual(after["segments"], before["segments"])
@@ -565,9 +554,7 @@ class AnswerIntegrity(unittest.TestCase):
         self.assertEqual(first["review"]["applied"], 1)
         self.assertNotIn("voice_profile_warning", first)
         self.assertEqual(apply()["unchanged"], ["r1"])
-        store = P.answers_state(c.json)
-        store["answers"]["r1"].update(kind="revert", ts="2026-01-02")
-        P._write_answers(c.json, store)
+        DB.answer(c.json, "r1", kind="revert", ts="2026-01-02")
         result = apply()
         self.assertEqual(result["reverted"], ["r1"])
         self.assertEqual(result["voice_profile_warning"]["answer_ids"], ["r1"])
@@ -583,9 +570,7 @@ class AnswerIntegrity(unittest.TestCase):
         apply()
         T.edit_span(c.json, c.md, 0.3, 0.3, "новое", by="human")
         later = T.load(c.json)
-        store = P.answers_state(c.json)
-        store["answers"]["r1"].update(kind="revert", ts="2026-01-02")
-        P._write_answers(c.json, store)
+        DB.answer(c.json, "r1", kind="revert", ts="2026-01-02")
         result = apply()
         self.assertTrue(result["undo_conflicts"])
         self.assertNotIn("voice_profile_warning", result)
@@ -601,9 +586,7 @@ class AnswerIntegrity(unittest.TestCase):
         man = P.manifest(c.json)
         man["items"][0]["options"].append({"label": "другой", "decision": {"speaker": "Вера"}})
         DB.set_manifest(c.json, man)
-        store = P.answers_state(c.json)
-        store["answers"]["r1"].update(option=1, ts="2026-01-02")
-        P._write_answers(c.json, store)
+        DB.answer(c.json, "r1", option=1, ts="2026-01-02")
         result = apply()
         self.assertEqual(result["replaced"], [])
         self.assertEqual([row["id"] for row in result["undo_conflicts"]], ["r1"])
@@ -679,9 +662,7 @@ class AnswerIntegrity(unittest.TestCase):
             self.assertEqual(result["free_text"]["successful_ids"], ["r2"])
             changed = T.load(c.json)
             self.assertEqual([s["text"] for s in changed["segments"]], ["слово", "новое"])
-            store = P.answers_state(c.json)
-            store["answers"]["r2"].update(kind="revert", ts="2026-01-02")
-            P._write_answers(c.json, store)
+            DB.answer(c.json, "r2", kind="revert", ts="2026-01-02")
             self.assertEqual(core.apply_answers("demo")["reverted"], ["r2"])
         self.assertEqual(T.load(c.json)["segments"], original["segments"])
 
@@ -779,11 +760,8 @@ class AnswerIntegrity(unittest.TestCase):
         with patch.object(core, "job_json", return_value=(c.json, c.md)):
             self.assertEqual(core.apply_answers("demo")["review"]["successful_ids"], ["r1"])
             previous = T.load(c.json)
-            store = P.answers_state(c.json)
-            store["answers"]["r1"].update(option=1, ts="2026-01-02")
-            store["answers"]["r2"] = {"id": "r2", "kind": "free", "text": "третье",
-                                      "source": "local", "actor_kind": "human", "ts": "2026-01-02"}
-            P._write_answers(c.json, store)
+            DB.answer(c.json, "r1", option=1, ts="2026-01-02")
+            DB.answer(c.json, "r2", kind="free", text="третье", ts="2026-01-02")
             result = core.apply_answers("demo")
         outcomes = {row["id"]: row["outcome"] for row in result["outcomes"]}
         # К-В3, было: r1 pending_new. Стало: замена r1 пересекается со своим текстом r2 — обе не вносятся, прежний
@@ -867,9 +845,7 @@ class AnswerIntegrity(unittest.TestCase):
         with patch.object(core, "job_json", return_value=(c.json, c.md)):
             result = core.apply_answers("demo")
             self.assertEqual(result["free_text"]["successful_ids"], ["r1"])
-            store = P.answers_state(c.json)
-            store["answers"]["r1"].update(kind="revert", ts="2026-01-02")
-            P._write_answers(c.json, store)
+            DB.answer(c.json, "r1", kind="revert", ts="2026-01-02")
             self.assertEqual(core.apply_answers("demo")["reverted"], ["r1"])
         after = T.load(c.json)
         self.assertEqual(after["segments"], before["segments"])

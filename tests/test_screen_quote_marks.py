@@ -53,7 +53,7 @@ class ScreenSectionsTests(unittest.TestCase):
                 "quality": copy.deepcopy(self.quality), "review": review or [], "review_done": False,
                 "segments": segments}
         recordings.commit_worker_result(
-            self.store, data, self.source, root_id, recordings.operation_context(self.store, "model"),
+            self.store, DB.with_place_uids(data), self.source, root_id, recordings.operation_context(self.store, "model"),
             recording_id=ident, operation_id=str(uuid.uuid4()),
             generated_at="2026-01-01T00:00:00Z", document_paths=doc_paths)
         recordings.materialize_recording(self.store, ident)

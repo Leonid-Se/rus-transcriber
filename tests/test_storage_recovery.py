@@ -45,7 +45,7 @@ class RecoveryTests(unittest.TestCase):
         self.rid = uid()
         self.transcript = {"segments": [{"segment_id": "s", "speaker": "А",
                                          "words": [{"word_id": "w", "w": "один"}]}]}
-        self.review = {"review": [{"id": "r", "word_ids": ["w"]}], "answers": {}}
+        self.review = {"review": [{"id": "r", "word_ids": ["w"]}]}
         self.op = uid()
 
     def tearDown(self):
@@ -335,7 +335,7 @@ rid=sys.argv[2]
 ctx=json.loads(sys.argv[3])
 try:
  s.commit_change(rid, {"source_revision":1,"review_revision":1}, str(uuid.uuid4()), ctx,
-                 review={"review":[{"id":"r","word_ids":["w"]}],"answers":{}})
+                 review={"review":[{"id":"r","word_ids":["w"]}]})
  print("ok")
 except storage.Conflict:
  print("conflict")
@@ -391,43 +391,102 @@ finally:
         self.assertEqual(current["source_content_action"]["author_ref"], self.ctx["author_ref"])
         self.assertEqual((self.root / documents.archive_paths(self.rid, 1)["md"]).read_bytes(), old_md)
 
+    def test_restore_writes_one_restored_decision_and_refusal_writes_none(self):
+        """План Р, приёмка 6 и 18 (TR-10, SV-5): возврат версии пишет строку restored в той же операции, документ
+        называет её; повтор операции строку не удваивает; отказ внутри транзакции — ни ревизии, ни строки."""
+        self.create()
+        self.change({"source_revision": 1, "review_revision": 1}, "два", "two")
+        restored = lambda: [d for d in self.store.review_decision_rows(self.rid) if d["kind"] == "restored"]
+        with self.assertRaises(storage.Conflict):          # устаревшие версии: отказ внутри транзакции
+            self.store.restore_with_document(self.rid, 1, 1, {"source_revision": 1, "review_revision": 1},
+                                             uid(), self.ctx, root_id=self.root_id, generated_at="stale")
+        self.assertEqual(restored(), [])
+        self.assertEqual(self.store.db.execute("SELECT max(revision) FROM review_revisions WHERE recording_id=?",
+                                               (self.rid,)).fetchone()[0], 2)
+        op = uid()
+        result = self.store.restore_with_document(self.rid, 1, 1, {"source_revision": 2, "review_revision": 2},
+                                                  op, self.ctx, root_id=self.root_id, generated_at="restore")
+        self.assertEqual(result, self.store.restore_with_document(
+            self.rid, 1, 1, {"source_revision": 2, "review_revision": 2}, op, self.ctx,
+            root_id=self.root_id, generated_at="restore"))
+        [row] = restored()
+        self.assertEqual((row["result_review_revision"], row["restored_from_revision"], row["place_key"]),
+                         (result["review_revision"], 1, None))
+        documents.materialize_pending(self.store, self.root_id, self.root)
+        public = json.loads(self.store.get_document(self.rid, result["document_revision"])["json"])["review"]
+        self.assertEqual(public["restored"]["decision_id"], row["decision_id"])
+        self.assertEqual(public["restored"]["from_review_revision"], 1)
+
+    def test_pre_block_r_review_snapshot_is_refused_explicitly(self):
+        """Terra T373-1, сценарий 1: снимок разбора прежней формы (поле answers до блока Р) не читается и не
+        возвращается — явный отказ, ничего не записано. Переноса и чтения старой формы ответов нет (план Р, В-05.12;
+        пробные базы создаются заново — В-06.12)."""
+        self.create()
+        self.change({"source_revision": 1, "review_revision": 1}, "два", "two")
+        old = dict(self.review, answers={}, conflicts=[])          # пустые поля, которые прежде писались по умолчанию
+        blob, digest = storage._encode_snapshot(old)
+        self.store.db.execute("UPDATE review_revisions SET payload=?, payload_hash=?, list_summary=? "
+                              "WHERE recording_id=? AND revision=1",
+                              (blob, digest, storage._json(storage._review_summary(old)), self.rid))
+        self.store.db.commit()
+        count = lambda: (self.store.db.execute("SELECT count(*) FROM review_revisions WHERE recording_id=?",
+                                               (self.rid,)).fetchone()[0], len(self.store.review_decision_rows(self.rid)))
+        before = count()
+        with self.assertRaises(ValueError) as refused:       # O373-4: текст отказа — как у П2-2, по-русски
+            self.store.restore_with_document(self.rid, 1, 1, {"source_revision": 2, "review_revision": 2},
+                                             uid(), self.ctx, root_id=self.root_id, generated_at="restore")
+        self.assertEqual(str(refused.exception), storage.PRE_BLOCK_R_SNAPSHOT)
+        self.assertEqual(count(), before)
+        self.store.db.execute("UPDATE recordings SET source_revision=1, review_revision=1 WHERE recording_id=?",
+                              (self.rid,))
+        self.store.db.commit()
+        with self.assertRaisesRegex(storage.StorageError, "более ранняя сборка программы"):
+            self.store.get_current(self.rid)
+
     def test_answer_apply_undo_keep_separate_authors(self):
+        """План Р: ответ — строка review_answers (автор — ответивший), применение и отмена — решения, у каждого
+        автор своей операции; документ показывает их раздельно."""
         self.create()
         responder = self.ctx
-        answered = {"review": [{"id": "r", "word_ids": ["w"]}],
-                    "answers": {"r": {"text": "новое", "actor_kind": "human",
-                                      "author_ref": responder["author_ref"]}}}
-        self.store.commit_change_with_document(
-            self.rid, {"source_revision": 1, "review_revision": 1}, uid(), responder,
-            review=answered, root_id=self.root_id, generated_at="answer")
+        place = uid()
+        sent = self.store.submit_review_answers(self.rid, [{
+            "place_key": "r", "place_uid": place, "pack_version": "20261209000000-abcdef", "card_rev": 1, "card_fp": "{}",
+            "source": "local", "payload": {"kind": "free", "text": "новое", "author_ref": responder["author_ref"]}}],
+            uid(), responder)
+        answer_id = sent["answer_ids"][0]
         user2 = self.store.create_user("применил")
         install2 = uid()
         self.store.bind_installation(install2, user2)
         applier = self.store.capture_context(install2, "human")
-        applied = dict(answered, applications=[{"id": "a", "kind": "apply", "answer_id": "r",
-                                                "context": applier}],
-                       undo={"r": {"source_revision": 1}})
+        applied_id, undo_id = uid(), uid()
+        places = [{"id": "r", "word_ids": ["w"]}]
         changed = {"segments": [{"segment_id": "s", "speaker": "А",
                                  "words": [{"word_id": "w", "w": "новое"}]}]}
         self.store.commit_change_with_document(
-            self.rid, {"source_revision": 1, "review_revision": 2}, uid(), applier,
-            transcript=changed, review=applied, root_id=self.root_id, generated_at="apply")
+            self.rid, {"source_revision": 1, "review_revision": 1}, uid(), applier, transcript=changed,
+            review={"review": places, "undo": {"review_pack": {"decisions": [applied_id], "in_force": {"r": applied_id}}}},
+            decisions=[{"decision_id": applied_id, "kind": "applied", "place_key": "r", "place_uid": place,
+                        "answer_ids": [answer_id], "outcome": {"outcome": "applied", "answer_id": answer_id}}],
+            root_id=self.root_id, generated_at="apply")
         user3 = self.store.create_user("отменил")
         install3 = uid()
         self.store.bind_installation(install3, user3)
         undoer = self.store.capture_context(install3, "human")
-        undone = dict(applied, applications=applied["applications"] + [
-            {"id": "u", "kind": "undo", "answer_id": "r", "context": undoer}])
         self.store.commit_change_with_document(
-            self.rid, {"source_revision": 2, "review_revision": 3}, uid(), undoer,
-            transcript=self.transcript, review=undone, root_id=self.root_id, generated_at="undo")
+            self.rid, {"source_revision": 2, "review_revision": 2}, uid(), undoer, transcript=self.transcript,
+            review={"review": places, "undo": {"review_pack": {"decisions": [applied_id, undo_id], "in_force": {}}}},
+            decisions=[{"decision_id": undo_id, "kind": "reverted", "place_key": "r", "place_uid": place,
+                        "answer_ids": [answer_id], "outcome": {"outcome": "reverted", "answer_id": answer_id},
+                        "supersedes_decision_id": applied_id}],
+            root_id=self.root_id, generated_at="undo")
         current = self.store.get_current(self.rid)
         self.assertEqual(current["transcript"]["payload"], self.transcript)
-        self.assertEqual(current["review"]["payload"]["answers"]["r"]["author_ref"], responder["author_ref"])
-        public = json.loads(self.store.get_document(self.rid, 4)["json"])["review"]
+        self.assertEqual(self.store.review_answer_rows(self.rid)[0]["author_user_id"],
+                         responder["author_ref"]["user_id"])
+        public = json.loads(self.store.get_document(self.rid, 3)["json"])["review"]
         self.assertEqual(public["applications"][0]["context"]["author_ref"]["user_id"], user2)
         self.assertEqual(public["applications"][1]["context"]["author_ref"]["user_id"], user3)
-        self.assertEqual(public["answers"]["r"]["author_ref"], responder["author_ref"])
+        self.assertEqual(public["answers"][answer_id]["author_ref"], responder["author_ref"])
 
     def test_nested_audio_places_keep_separate_document_roots_in_both_orders(self):
         import recordings

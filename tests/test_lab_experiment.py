@@ -64,7 +64,7 @@ def make_source(base):
                                         "words": [{"word_id": f"w{n}", "w": SECRET}]}]}
             store.create_recording_with_document(
                 str(uuid.uuid4()), os.path.normcase(os.path.abspath(audio)), transcript,
-                {"review": [], "answers": {}}, str(uuid.uuid4()), ctx, root_id=root_id,
+                {"review": []}, str(uuid.uuid4()), ctx, root_id=root_id,
                 generated_at=f"t{n}")
     finally:
         store.close()

@@ -97,7 +97,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.09.2"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.09.3"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -441,6 +441,7 @@ async def restore_recording_revision(recording_id: str, source_revision: int, re
                  f"Возвращается пара: текст {snapshot['source_revision']}, разбор {snapshot['review_revision']}.",
                  f"Текущая пара {snapshot['expected_versions']['source_revision']}/"
                  f"{snapshot['expected_versions']['review_revision']} станет предыдущей в истории.",
+                 "Ответы на карточки, полученные или внесённые после возвращаемой ревизии, снимаются (их можно дать заново).",
                  "История сохраняется; файлы документа формируются заново."],
         lambda: core.restore_recording_revision(snapshot), require_human=True)
 
@@ -1285,7 +1286,10 @@ def build_review_pack(job_id: str, items: list[dict] | None = None, rebuild: boo
 @mcp.tool()
 def review_pack_info(job_id: str, include_manifest: bool = False) -> str:
     """Состояние пакета разбора: папка, версия, места, сколько ответов (по источникам), расхождения,
-    файлы клипов (для публикации в облако). include_manifest — вернуть manifest целиком."""
+    файлы клипов (для публикации в облако). include_manifest — вернуть manifest целиком.
+    places — ответы по местам: исход («ready» готово, «diverged» ответы расходятся — решает человек на странице
+    карточек ноутбука, «waiting» ждёт подтверждения), ответы (автор, время, выбор) и метка place_seq; labels
+    {rN: метка} — для apply_answers(seen=…)."""
     import review_pack as P
     jp, _ = _job_json(job_id)
     if not jp:
@@ -1295,6 +1299,7 @@ def review_pack_info(job_id: str, include_manifest: bool = False) -> str:
         return "Пакет разбора не собран: build_review_pack"
     pd = P.pack_dir(jp)
     ans = P.answers_state(jp, {"answers": {}})
+    places = P.places_report(jp, ans)
     src = {}
     for a in ans.get("answers", {}).values():
         src[a.get("source")] = src.get(a.get("source"), 0) + 1
@@ -1302,6 +1307,9 @@ def review_pack_info(job_id: str, include_manifest: bool = False) -> str:
            "cards": [{"id": it["id"], "t": it.get("t")} for it in man["items"]],
            "answered": len(ans.get("answers", {})), "by_source": src,
            "conflicts": len(ans.get("conflicts") or []), "rejected": len(ans.get("rejected") or []),
+           # блок Р: ответы по местам — исход (готово, расхождение, ждёт подтверждения), ответы, метки для seen
+           "places": [row for row in places["places"] if row["state"] != "none"],
+           "labels": places["labels"],
            "manifest_storage": "sqlite",
            "files": ["cards.html"] + [it["clip"] for it in man["items"] if it.get("clip")]}
     if include_manifest:
@@ -1518,23 +1526,39 @@ def resolve_voice(name: str, recording: str, decision: str, profile: str = "") -
 
 
 @mcp.tool()
-def import_answers(job_id: str, answers: list[dict], source: str = "cloud") -> str:
-    """Сохраняет ответы на карточки в базе записей. answers: [{"id", "version", "rev" (редакция карточки; без него —
+def import_answers(job_id: str, answers: list[dict], source: str = "cloud", submission_id: str = "") -> str:
+    """Сохраняет ответы на карточки в базе записей. answers: [{"id", "version", "place_uid" (код места из карточки,
+    по которой отвечали; без него отправка отклоняется: «пакет собран до блока Р»), "rev" (редакция карточки; без него —
     только к неизменённой карточке), "option" (с 0) | "kind" (human/skip/recommended/free) | "text", "ts", "played" (true — страница проиграла весь отрезок места:
     программа отмечает его прослушанным; без него кнопка «Я прослушал…» применяется, только если место уже
-    прослушано)}]. Пути к аудиофайлам импорт не принимает; используйте локальный голосовой разбор. Ответ на прежнюю version или прежнюю редакцию карточки («вопрос обновлён») не принимается;
-    на одно место из двух режимов побеждает более поздний, расхождение — в conflicts."""
+    прослушано)}]. Пути к аудиофайлам импорт не принимает; используйте локальный голосовой разбор. Ответ на прежнюю version или прежнюю редакцию карточки («вопрос обновлён») не принимается.
+    Ответ облачной страницы несёт "page_id" (автор — страница: её новый ответ заменяет её прежний) и
+    "cloud_answer_uid" (уже загруженный ответ второй раз не пишется). Ответ, место которого пересоздано после показа,
+    не записывается: «№N изменилась после вашего ответа — ответьте заново». Ответы разных авторов на одно место не
+    заменяют друг друга: разные — расхождение (решает человек на странице карточек ноутбука), ответ без автора ждёт
+    подтверждения человеком (request_review_answer_verification) и до него не применяется.
+    submission_id — ключ этой отправки (UUID): повтор с ним — прежний результат; без него ключ выводится из записи
+    и списка ответов (тот же список — повтор)."""
     import review_pack as P
     if any(isinstance(answer, dict) and answer.get("audio") for answer in answers):
         return "Импорт ответов не принимает пути к аудиофайлам; используйте локальный голосовой разбор"
     jp, _ = _job_json(job_id)
     if not jp:
         return "Расшифровка не найдена или ещё не готова"
-    return json.dumps(core.with_card_order(job_id, P.add_answers(jp, answers, source)), ensure_ascii=False, indent=1)
+    if submission_id:
+        try:
+            storage.check_uuid(submission_id)
+        except ValueError:
+            return "submission_id должен быть UUID"
+    try:
+        rep = P.add_answers(jp, answers, source, submission_id=submission_id or None)
+    except (ValueError, storage.StorageError) as ex:
+        return core.say_error(ex)
+    return json.dumps(core.with_card_order(job_id, rep), ensure_ascii=False, indent=1)
 
 
 @mcp.tool()
-def apply_answers(job_id: str, drop_audio: bool = False) -> str:
+def apply_answers(job_id: str, drop_audio: bool = False, seen: dict | None = None) -> str:
     """Применяет ответы пакета: выбранный вариант → его decision (apply_review, by=human); «оставить
     человеку» → в «Проверить человеку»; свой ответ текстом — правка того, что человек услышал в клипе:
     разбор по репликам «Имя: …», выравнивание со словами окна клипа, смена говорящего, замены, вставки
@@ -1547,25 +1571,36 @@ def apply_answers(job_id: str, drop_audio: bool = False) -> str:
     (в стенограмме — пометка «[междометия, не расшифровано]»); вариант «как есть» на пустой паузе не применяется
     (pause_refused); кнопка прослушивания, противоречащая словам интервала, — listen_mismatch; кнопка
     прослушивания, когда весь отрезок места ни разу не проигран (на странице или отметкой played облачного
-    ответа), — not_heard. При расхождении
-    ответов ноутбука и облака применённый более поздний ответ — applied_check (проверить человеку, отмена
-    доступна). Короткие ответы — по таблице answer_phrases.tsv: «да/так/ага/угу/нет» на паузе — слово, на
+    ответа), — not_heard. Место, где ответы расходятся, и ответ без автора, не подтверждённый человеком, не
+    применяются (skipped_places с «№N» и причиной), остальные применяются. seen {rN: метка} — метки мест из
+    review_pack_info (labels): место, чья метка изменилась после просмотра, не применяется (place_changed).
+    Решение записывается как действие агента (вид model); кто решал — авторы ответов. Короткие ответы — по таблице answer_phrases.tsv: «да/так/ага/угу/нет» на паузе — слово, на
     месте того же слова — «как есть», иначе подсказка; «верно/всё верно/как есть» — «как есть» на месте-слове,
     на паузе и при «модели расходятся» — подсказка; похожее на оценку («согласен») — подсказка. Подсказка не
     меняет стенограмму и оставляет место открытым (hint, detail).
     Не понятые ответы — человеку. Связанные конспекты пересобираются.
-    drop_audio — после применения удалить клипы и голосовые ответы пакета на этом компьютере."""
+    drop_audio — после применения удалить клипы и голосовые ответы пакета на этом компьютере; пока в пакете
+    есть карточки с расходящимися или ждущими подтверждения ответами, клипы не удаляются."""
     import review_pack as P
     import transcript
     jp, md = _job_json(job_id)
     if not jp:
         return "Расшифровка не найдена или ещё не готова"
+    if seen is not None and (not isinstance(seen, dict) or any(type(v) is not int for v in seen.values())):
+        return "seen — {rN: метка} из review_pack_info"
     try:
-        rep = core.apply_answers(job_id)
+        rep = core.apply_answers(job_id, actor="model", seen=seen)
     except (core.CoreError, storage.StorageError) as ex:   # причина отказа — агенту, не «Error executing tool»
         return core.say_error(ex)
     if drop_audio:
-        rep["audio_removed"] = P.drop_audio(jp)
+        open_places = [f"№{row['card']}" for row in P.places_report(jp)["places"]
+                       if row["state"] in (P.PLACE_DIVERGED, P.PLACE_WAITING)]
+        if open_places:
+            rep["audio_removed"] = 0
+            rep["audio_kept_why"] = ("клипы не удалены: на карточках " + ", ".join(open_places) +
+                                     " ответы расходятся или ждут подтверждения — их ещё нужно прослушать")
+        else:
+            rep["audio_removed"] = P.drop_audio(jp)
     return json.dumps(core.with_card_order(job_id, rep), ensure_ascii=False, indent=1)
 
 
@@ -1616,6 +1651,7 @@ def _listen_reply(seconds, job_id, item_id):
         man = P.manifest(jp)
         it = next((row for row in (man or {}).get("items", []) if row.get("id") == item_id), {})
         out["answer"] = P.add_answers(jp, [{"id": item_id, "version": man["version"], "rev": P.card_rev(it),
+                                            "place_uid": it.get("place_uid"),
                                             "text": text, "audio": str(wav), "heard": True}],
                                       "local", trusted_actor="human")
         out = P.numbered(out, man)

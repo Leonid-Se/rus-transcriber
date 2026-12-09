@@ -35,8 +35,7 @@ class DocumentTests(unittest.TestCase):
         self.recording = uid()
         self.source = {"segments": [{"segment_id": "s", "speaker": "<голос>",
                                      "words": [{"word_id": "w", "w": "привет"}]}]}
-        self.review = {"review": [{"id": "r", "status": "open", "word_ids": ["w"]}],
-                       "answers": {}}
+        self.review = {"review": [{"id": "r", "status": "open", "word_ids": ["w"]}]}
         self.store.create_recording(self.recording, "tag1", self.source, self.review, uid(), self.ctx)
         self.versions = {"source_revision": 1, "review_revision": 1}
 
@@ -96,7 +95,7 @@ class DocumentTests(unittest.TestCase):
         self.assertEqual(current["source_content_action"]["author_ref"]["user_id"], self.user)
 
     def test_invalid_reference_and_stale_document(self):
-        bad = {"review": [{"id": "r", "word_ids": ["missing"]}], "answers": {}}
+        bad = {"review": [{"id": "r", "word_ids": ["missing"]}]}
         with self.assertRaises(ValueError):
             self.store.commit_change(self.recording, self.versions, uid(), self.ctx, review=bad)
         self.store.commit_change(self.recording, self.versions, uid(), self.ctx, review=self.review)
@@ -150,16 +149,21 @@ class DocumentTests(unittest.TestCase):
 
     def test_open_json_does_not_dump_internal_diagnostics_or_answers(self):
         source = dict(self.source, quality={"internal_marker": "not-for-export"})
+        did, aid = uid(), uid()
         review = {"review": [{"id": "r", "word_ids": ["w"],
                                "internal_marker": "not-for-export"}],
-                  "answers": {"r": {"audio": "not-for-export"}}}
+                  "undo": {"review_pack": {"decisions": [did], "in_force": {"r": did}}}}
+        rows = {"answers": [{"answer_id": aid, "place_key": "r", "source": "local", "author_kind": "human",
+                             "payload": {"kind": "free", "text": "да", "audio": "not-for-export"}}],
+                "decisions": [{"decision_id": did, "kind": "applied", "place_key": "r", "answer_ids": [aid],
+                               "outcome": {"outcome": "applied", "answer_id": aid}}]}
         prepared = documents.prepare(self.recording, 1, 1, 1, source, review,
-                                     self.ctx, self.ctx, "now")
+                                     self.ctx, self.ctx, "now", review_rows=rows)
         self.assertNotIn(b"not-for-export", prepared["json"])
         self.assertIn("полная история здесь не представлены", prepared["md"].decode())
         source["segments"] = [{"segment_id": "s", "speaker": {"secret": "not-for-export"}, "words": []}]
         with self.assertRaises(ValueError):
-            documents.prepare(self.recording, 1, 1, 1, source, {"review": [], "answers": {}},
+            documents.prepare(self.recording, 1, 1, 1, source, {"review": []},
                               self.ctx, self.ctx, "now")
 
     def test_word_answer_and_action_attribution_remain_separate(self):
@@ -170,22 +174,28 @@ class DocumentTests(unittest.TestCase):
                     "text": {"by": "human", "author_ref": responder}}}]},
             {"segment_id": "s2", "speaker": None, "words": [
                 {"word_id": "w2", "w": "ещё"}]}]}
+        place, did = uid(), uid()
+        sent = self.store.submit_review_answers(self.recording, [{
+            "place_key": "r", "place_uid": place, "pack_version": "20261209000000-abcdef", "card_rev": 1,
+            "card_fp": "{}", "source": "local", "payload": {"kind": "free", "text": "да", "author_ref": responder}}],
+            uid(), self.ctx)
+        answer_id = sent["answer_ids"][0]
         review = {"review": [{"id": "r", "status": "open", "word_ids": ["w"]}],
-                  "answers": {"r": {"text": "да", "actor_kind": "human", "author_ref": responder}}}
+                  "undo": {"review_pack": {"decisions": [did], "in_force": {"r": did}}}}
         second = self.store.create_user("Применивший")
         self.store.bind_installation(self.installation, second)
         applier = self.store.capture_context(self.installation, "human")
-        review["applications"] = [{"id": "apply-1", "kind": "apply", "answer_id": "r",
-                                   "context": applier}]
-        self.store.commit_change(self.recording, self.versions, uid(), applier,
-                                 transcript=source, review=review)
+        self.store.commit_change(self.recording, self.versions, uid(), applier, transcript=source, review=review,
+                                 decisions=[{"decision_id": did, "kind": "applied", "place_key": "r", "place_uid": place,
+                                             "answer_ids": [answer_id],
+                                             "outcome": {"outcome": "applied", "answer_id": answer_id}}])
         self.store.save_document(self.recording, {"source_revision": 2, "review_revision": 2},
                                  "now", uid(), applier)
         document = self.store.get_document(self.recording, 1)
         public = json.loads(document["json"])
         self.assertEqual(public["transcript"]["segments"][0]["words"][0]["provenance"]
                          ["text"]["author_ref"]["user_id"], self.user)
-        self.assertEqual(public["review"]["answers"]["r"]["author_ref"]["user_id"], self.user)
+        self.assertEqual(public["review"]["answers"][answer_id]["author_ref"]["user_id"], self.user)
         self.assertEqual(public["review"]["applications"][0]["context"]["author_ref"]["user_id"], second)
         self.assertEqual(public["source_action"]["author_ref"]["user_id"], second)
         self.assertIn("&lt;ник&gt;", document["md"].decode())
@@ -245,7 +255,7 @@ class DocumentTests(unittest.TestCase):
         source = dict(self.source, quality={"asr_incomplete_chunks": 2, "vote3_skipped": True})
         # возможный пропуск — у места-пропуска («missed»), PR 7
         review = {"review": [{"id": "r", "status": "open", "word_ids": ["w"], "reasons": ["missed"],
-                               "gap": [1.0, 3.0]}], "answers": {}}
+                               "gap": [1.0, 3.0]}]}
         prepared = documents.prepare(self.recording, 1, 1, 1, source, review,
                                      self.ctx, self.ctx, "now")
         md = prepared["md"].decode()
@@ -260,7 +270,7 @@ class DocumentTests(unittest.TestCase):
         for status, in_text in (("open", True), ("human", True), ("resolved", False)):
             with self.subTest(status=status):
                 place = {"id": "r", "status": status, "word_ids": ["w"], "reasons": ["missed"], "gap": [1.0, 3.0]}
-                review = {"review": [place], "answers": {}}
+                review = {"review": [place]}
                 prepared = documents.prepare(self.recording, 1, 1, 1, self.source, review, self.ctx, self.ctx, "now")
                 body, doubts = prepared["md"].decode().split("## Сомнения", 1)
                 self.assertEqual("_Возможный пропуск речи: 00:00:01–00:00:03; место r._" in body, in_text)
@@ -281,7 +291,7 @@ class DocumentTests(unittest.TestCase):
 
     def test_full_vote_skip_reason_string_is_accepted(self):
         # words.combine_hypotheses пишет в vote3_skipped причину строкой; старые записи могли хранить True
-        review = {"review": [], "answers": {}}
+        review = {"review": []}
         for value in ("whisper_incomplete", "asr_incomplete", True):
             with self.subTest(value=value):
                 source = dict(self.source, quality={"vote3_skipped": value})
@@ -296,7 +306,7 @@ class DocumentTests(unittest.TestCase):
     def test_partial_vote_skip_remains_visible(self):
         partial = {"reason": "whisper_incomplete", "spans": 2, "seconds": 3.4}
         source = dict(self.source, quality={"vote3_partial": partial})
-        review = {"review": [], "answers": {}}
+        review = {"review": []}
         prepared = documents.prepare(self.recording, 1, 1, 1, source, review, self.ctx, self.ctx, "now")
         self.assertIn("пропущено на отрезках с неполным результатом распознавания: 2 (около 3,4 с)",
                       prepared["md"].decode())
@@ -312,7 +322,7 @@ class DocumentTests(unittest.TestCase):
         """Т-1, Н-3: наложения сочтены эхом или гулом — предупреждение в шапке и публичное поле из двух чисел."""
         skipped = {"share": 0.82, "sec": 22.4}
         source = dict(self.source, quality={"overlap_unmeasured_skipped": skipped, "voice_doubt_threshold": 0.0})
-        review = {"review": [], "answers": {}}
+        review = {"review": []}
         prepared = documents.prepare(self.recording, 1, 1, 1, source, review, self.ctx, self.ctx, "now")
         md = prepared["md"].decode()
         self.assertIn("Внимание: на 82 % речи звучит больше одного голоса сразу (эхо, гул или разговор "
@@ -338,7 +348,7 @@ class DocumentTests(unittest.TestCase):
                   "duration": "00:03:20", "recorded_at": "2026-01-01", "codec": "synthetic",
                   "segments": [{"segment_id": "s", "speaker": "s1", "words": [
                       {"word_id": "w", "w": "да", "provenance": {"order": {"by": "human", "edit": "e"}}}]}]}
-        review = {"review": [{"id": "r", "word_ids": ["w"]}], "answers": {},
+        review = {"review": [{"id": "r", "word_ids": ["w"]}],
                   "undo": {"r": {"source_revision": 1, "context": self.ctx}},
                   "questions": [{"id": "r", "question": "Как?", "word_ids": ["w"]}]}
         doc = documents.prepare(self.recording, 1, 1, 1, source, review, self.ctx, self.ctx, "now")
@@ -352,7 +362,7 @@ class DocumentTests(unittest.TestCase):
         self.assertIn("не подтверждены", doc["md"].decode())
 
     def test_undo_export_is_explicitly_bounded(self):
-        review = {"review": [{"id": "r", "word_ids": ["w"]}], "answers": {},
+        review = {"review": [{"id": "r", "word_ids": ["w"]}],
                   "undo": {"r": {"source_revision": 1, "review_revision": 1, "answer_id": "r",
                                  "kind": "apply", "context": self.ctx,
                                  "secret": "not-for-export",

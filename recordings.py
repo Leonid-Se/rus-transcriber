@@ -41,27 +41,50 @@ def answer_draft(document_path, data, state, context):
         _ANSWER_DRAFT.reset(token)
 
 
+# Поля итога разбора в снимке (undo.review_pack, план Р, 2.2): ответы и решения — строки таблиц, здесь — только
+# список решений этой линии состояний, решения в силе, уточнения последнего «Применить» и прослушанное.
+_PACK_FIELDS = ("manifest", "decisions", "in_force", "outcome_details", "heard")
+
+
+def _pack_from_state(state, previous=None):
+    """undo.review_pack из состояния пакета: только итог снимка; производные поля (answers, applied_answers…)
+    выводятся из строк при чтении и не пишутся."""
+    previous = previous or {}
+    pack = {"manifest": _stored_manifest(state.get("manifest"))}
+    # итог снимка (план Р, 2.2); пустой — только если был: запись без решений не меняется от его появления
+    for key, empty in (("decisions", list), ("in_force", dict)):
+        if state.get(key) or key in previous:
+            pack[key] = empty(state.get(key) or empty())
+    if state.get("outcome_details"):          # уточнения последнего «Применить» к ответам (К-22)
+        pack["outcome_details"] = copy.deepcopy(state["outcome_details"])
+    # прослушанные отрезки записи (раздел 10): состояние без поля прежние не снимает
+    heard = state.get("heard") if state.get("heard") is not None else previous.get("heard")
+    if heard is not None:
+        pack["heard"] = copy.deepcopy(heard)
+    return pack
+
+
+def _stored_manifest(manifest):
+    """Манифест для снимка: история карточки хранит answer_id, ответ целиком подставляется при чтении."""
+    manifest = copy.deepcopy(manifest)
+    for item in (manifest or {}).get("items") or []:
+        for row in item.get("history") or []:
+            if row.get("answer_id"):
+                row.pop("answer", None)
+    return manifest
+
+
 def merge_answer_draft(data, state):
     """Объединить подготовленную стенограмму и пакет ответов перед одним commit."""
     result = copy.deepcopy(data)
     result["question_version"] = state.get("version")
     manifest = state.get("manifest")
     result["questions"] = copy.deepcopy(manifest.get("items") or []) if manifest else []
-    for field in ("answers", "conflicts", "rejected"):
-        result[field] = copy.deepcopy(state.get(field) or ({} if field == "answers" else []))
+    for field in ("answers", "conflicts", "rejected", "applications"):
+        result.pop(field, None)
     undo = copy.deepcopy(result.get("undo") or {})
-    # прослушанные отрезки записи (раздел 10): состояние без поля прежние не снимает
-    heard = state.get("heard") if state.get("heard") is not None else (undo.get("review_pack") or {}).get("heard")
-    undo["review_pack"] = {field: copy.deepcopy(state.get(field)) for field in (
-        "manifest", "applied_answers", "applied_at", "undo_snapshots",
-        "application_events", "application_events_dropped")}
-    if state.get("outcome_details"):          # уточнения последнего «Применить» к ответам (К-22)
-        undo["review_pack"]["outcome_details"] = copy.deepcopy(state["outcome_details"])
-    if heard is not None:
-        undo["review_pack"]["heard"] = copy.deepcopy(heard)
+    undo["review_pack"] = _pack_from_state(state, undo.get("review_pack") or {})
     result["undo"] = undo
-    # события карточек (Х1) черновик не меняет: прежний список разбора переходит как есть, новые — в таблице
-    result["applications"] = copy.deepcopy(state.get("application_events") or [])
     # Как при записи в БД: исчезнувшие слова не остаются в карточках документа (manifest не трогаем).
     _prune_missing_word_ids(result, result)
     return result
@@ -367,45 +390,35 @@ def materialize_recording(store, recording_id):
     return documents.materialize_pending(store, binding["root_id"], binding["root"], recording_id=recording_id)
 
 
-def read_review_pack_state(document_path):
-    """Прочитать ответы/события review-пакета из SQLite. Базы нет или запись не в ней — StorageError/Conflict
-    (open_for_document): файлового режима больше нет (У-2б)."""
-    draft = answer_draft_for(document_path)
-    if draft is not None:
-        return copy.deepcopy(draft["state"])
-    store, binding = open_for_document(document_path)
-    try:
-        current = store.get_current(binding["recording_id"])
-        review = current["review"]["payload"]
-        pack = (review.get("undo") or {}).get("review_pack") or {}
-        applications = review.get("applications") or []
-        # уточнения последнего «Применить» к ответам (К-22) — только если есть: прежние записи без поля не меняются
-        details = {"outcome_details": copy.deepcopy(pack["outcome_details"])} if pack.get("outcome_details") else {}
-        # прослушанные отрезки записи (раздел 10) — только если есть: без поля действует переход 10.6
-        if pack.get("heard") is not None:
-            details["heard"] = copy.deepcopy(pack["heard"])
-        return {
-            **details,
-            "_expected_versions": {"source_revision": current["transcript"]["revision"],
-                                   "review_revision": current["review"]["revision"]},
-            "version": review.get("question_version"),
-            "manifest": copy.deepcopy(pack.get("manifest")),
-            "answers": copy.deepcopy(review.get("answers") or {}),
-            "conflicts": copy.deepcopy(review.get("conflicts") or []),
-            "rejected": copy.deepcopy(review.get("rejected") or []),
-            "applied_answers": copy.deepcopy(pack.get("applied_answers") or {}),
-            "applied_at": pack.get("applied_at"),
-            "undo_snapshots": copy.deepcopy(pack.get("undo_snapshots") or {}),
-            "application_events": copy.deepcopy(pack.get("application_events") or []),
-            "application_events_dropped": pack.get("application_events_dropped", 0),
-            "interaction_events": store.review_events(binding["recording_id"]),
-        }
-    finally:
-        store.close()
+def pack_rows(store, recording_id):
+    """Сырое состояние пакета записи из открытой базы: итог снимка и строки ответов и решений (план Р). Поля прежнего
+    вида выводит review_answers.pack_state (derive); внутри транзакции записи (SV-2) — чтение той же транзакцией."""
+    current = (store.current_in_transaction(recording_id) if store.db.in_transaction
+               else store.get_current(recording_id))
+    review = current["review"]["payload"]
+    pack = (review.get("undo") or {}).get("review_pack") or {}
+    state = {
+        "_expected_versions": {"source_revision": current["transcript"]["revision"],
+                               "review_revision": current["review"]["revision"]},
+        "version": review.get("question_version"),
+        "manifest": copy.deepcopy(pack.get("manifest")),
+        "decisions": list(pack.get("decisions") or []),
+        "in_force": dict(pack.get("in_force") or {}),
+        "interaction_events": store.review_events(recording_id),
+        "_answer_rows": store.review_answer_rows(recording_id),
+        "_decision_rows": store.review_decision_rows(recording_id),
+    }
+    # уточнения последнего «Применить» к ответам (К-22) — только если есть
+    if pack.get("outcome_details"):
+        state["outcome_details"] = copy.deepcopy(pack["outcome_details"])
+    # прослушанные отрезки записи (раздел 10) — только если есть: без поля действует переход 10.6
+    if pack.get("heard") is not None:
+        state["heard"] = copy.deepcopy(pack["heard"])
+    return state
 
 
 # Поля состояния пакета, изменение которых не меняет документ: пишутся ревизией разбора без пересборки документа.
-_EVENT_FIELDS = frozenset(("application_events", "application_events_dropped", "outcome_details", "heard"))
+_EVENT_FIELDS = frozenset(("outcome_details", "heard"))
 # События карточек пишет только append_review_event (таблица событий, Х1): запись состояния пакета их не трогает.
 _INTERACTION_FIELDS = frozenset(("interaction_events",))
 
@@ -424,58 +437,19 @@ def _review_from_state(store, binding, state):
     if expected != actual:
         raise storage.Conflict("stale review pack state")
     review = copy.deepcopy(current["review"]["payload"])
-    previous_state = {
-        "version": review.get("question_version"),
-        "manifest": copy.deepcopy((review.get("undo") or {}).get("review_pack", {}).get("manifest")),
-        "answers": copy.deepcopy(review.get("answers") or {}),
-        "conflicts": copy.deepcopy(review.get("conflicts") or []),
-        "rejected": copy.deepcopy(review.get("rejected") or []),
-        "applied_answers": copy.deepcopy((review.get("undo") or {}).get(
-            "review_pack", {}).get("applied_answers") or {}),
-        "applied_at": (review.get("undo") or {}).get("review_pack", {}).get("applied_at"),
-        "undo_snapshots": copy.deepcopy((review.get("undo") or {}).get(
-            "review_pack", {}).get("undo_snapshots") or {}),
-        "application_events": copy.deepcopy((review.get("undo") or {}).get(
-            "review_pack", {}).get("application_events") or []),
-        "application_events_dropped": (review.get("undo") or {}).get(
-            "review_pack", {}).get("application_events_dropped", 0),
-        "outcome_details": copy.deepcopy((review.get("undo") or {}).get(
-            "review_pack", {}).get("outcome_details")) or None,
-        "heard": copy.deepcopy((review.get("undo") or {}).get("review_pack", {}).get("heard")),
-    }
+    previous = copy.deepcopy((review.get("undo") or {}).get("review_pack") or {})
     review["question_version"] = state.get("version")
     if "manifest" in state:
         manifest = copy.deepcopy(state["manifest"])
         review["questions"] = copy.deepcopy(manifest.get("items") or []) if manifest else []
     _prune_missing_word_ids(current["transcript"]["payload"], review)
-    for field in ("answers", "conflicts", "rejected"):
-        if field in state:
-            review[field] = copy.deepcopy(state[field])
     undo = copy.deepcopy(review.get("undo") or {})
-    pack = copy.deepcopy(undo.get("review_pack") or {})
-    pack["manifest"] = copy.deepcopy(state.get("manifest"))
-    pack["applied_answers"] = copy.deepcopy(state.get("applied_answers") or {})
-    pack["applied_at"] = state.get("applied_at")
-    pack["undo_snapshots"] = copy.deepcopy(state.get("undo_snapshots") or {})
-    pack["application_events"] = copy.deepcopy(state.get("application_events") or [])
-    pack["application_events_dropped"] = state.get("application_events_dropped", 0)
-    if state.get("outcome_details"):
-        pack["outcome_details"] = copy.deepcopy(state["outcome_details"])
-    else:
-        pack.pop("outcome_details", None)
-    if state.get("heard") is not None:         # состояние без поля прослушанное не снимает
-        pack["heard"] = copy.deepcopy(state["heard"])
+    pack = _pack_from_state(state, previous)
     undo["review_pack"] = pack
     review["undo"] = undo
-    if review.get("applications") is None:
-        review["applications"] = []
-    if not isinstance(review.get("applications"), list):
-        raise ValueError("stored applications must be a list")
-    if "application_events" in state:
-        review["applications"] = copy.deepcopy(state["application_events"])
-    # уточнения к ответам (К-22) документ не меняют: как события, пишутся без пересборки документа
-    changed = {key for key in (set(previous_state) | set(state)) - {"_expected_versions"} - _INTERACTION_FIELDS
-               if previous_state.get(key) != state.get(key)}
+    changed = {key for key in set(previous) | set(pack) if previous.get(key) != pack.get(key)}
+    if review.get("question_version") != current["review"]["payload"].get("question_version"):
+        changed.add("version")
     return expected, review, changed
 
 
@@ -491,14 +465,18 @@ def write_review_pack_state(document_path, state):
     try:
         expected, review, changed = _review_from_state(store, binding, state)
         context = current_operation_context(store)
-        if changed and changed <= _EVENT_FIELDS:
+        decisions = state.get("_new_decisions") or None
+        if not changed and not decisions:
+            return {"recording_id": binding["recording_id"], **expected, "unchanged": True}
+        if changed and changed <= _EVENT_FIELDS and not decisions:
             result = store.commit_change(
                 binding["recording_id"], expected, str(uuid.uuid4()), context, review=review)
             return result
         documents.guard_before_write(store, binding["recording_id"])
         result = store.commit_change_with_document(
-            binding["recording_id"], expected, str(uuid.uuid4()), context, review=review,
+            binding["recording_id"], expected, str(uuid.uuid4()), context, review=review, decisions=decisions,
             root_id=binding["root_id"], generated_at=datetime.now(timezone.utc).isoformat())
+        state.pop("_new_decisions", None)
         completed = materialize_recording(store, binding["recording_id"])
         documents.require_written(store, binding["recording_id"], result["document_revision"], completed)
         return result
@@ -869,8 +847,7 @@ _WORKER_FIELDS = frozenset({
     "file", "duration", "title", "recorded_at", "recorded_timezone", "container", "codec",
     "audio_sha256", "audio_available", "speakers", "speaker_names", "vocab_suggestions",
     "names_source", "names_confirmed", "segments", "quality", "edits",
-    "review", "review_done", "questions", "answers", "conflicts",
-    "rejected", "applications", "undo", "question_version", "speaker_labels",
+    "review", "review_done", "questions", "undo", "question_version", "speaker_labels",
     "speaker_naming", "timing", "_timing", "group", "no_profile",
 })
 _TRANSCRIPT_FIELDS = (
@@ -880,8 +857,7 @@ _TRANSCRIPT_FIELDS = (
     "quality", "edits", "vocab_suggestions", "speaker_naming",
 )
 _REVIEW_FIELDS = (
-    "review", "review_done", "questions", "answers", "conflicts", "rejected",
-    "applications", "undo", "question_version",
+    "review", "review_done", "questions", "undo", "question_version",
 )
 _RUNTIME_METADATA = ("speaker_labels", "timing", "_timing", "group", "no_profile")
 
@@ -947,7 +923,6 @@ def snapshots_from_worker(data, recording_id=None):
     _ensure_ids(transcript, recording_id)
     review = {key: value[key] for key in _REVIEW_FIELDS if key in value}
     review.setdefault("review", [])
-    review.setdefault("answers", {})
     storage.validate_pair(transcript, review)
     return recording_id, transcript, review
 
@@ -972,8 +947,9 @@ def commit_worker_result(store, data, location, root_id, context, *,
 
 
 def commit_recording_data(store, recording_id, data, expected_versions, operation_id=None,
-                          context=None, root_id=None, generated_at=None, precommit=None):
-    """Сохранить изменённое transcript/review-представление через storage."""
+                          context=None, root_id=None, generated_at=None, precommit=None, decisions=None):
+    """Сохранить изменённое transcript/review-представление через storage. decisions — строки решений черновика
+    «Применить» (план Р, SV-5): пишутся в той же транзакции, что стенограмма, итог и постановка документа."""
     if not isinstance(data, dict) or data.get("recording_id") != recording_id:
         raise ValueError("recording identity mismatch")
     if (not isinstance(expected_versions, dict)
@@ -993,7 +969,7 @@ def commit_recording_data(store, recording_id, data, expected_versions, operatio
         transcript["file"] = Path(audio["audio_relative"]).name
     transcript_changed = transcript != current["transcript"]["payload"]
     review_changed = review != current["review"]["payload"]
-    if not transcript_changed and not review_changed:
+    if not transcript_changed and not review_changed and not decisions:
         if (current["transcript"]["revision"] != expected_versions["source_revision"] or
                 current["review"]["revision"] != expected_versions["review_revision"]):
             raise storage.Conflict("stale recording snapshot")
@@ -1015,8 +991,8 @@ def commit_recording_data(store, recording_id, data, expected_versions, operatio
         return store.commit_change_with_document(
             recording_id, expected_versions, operation_id, context,
             transcript=transcript if transcript_changed else None,
-            review=review if (review_changed or transcript_changed) else None,
-            root_id=root_id, generated_at=generated_at)
+            review=review if (review_changed or transcript_changed or decisions) else None,
+            decisions=decisions or None, root_id=root_id, generated_at=generated_at)
 
 
 def _prune_missing_word_ids(transcript, review):

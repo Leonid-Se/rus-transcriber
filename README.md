@@ -69,7 +69,7 @@
   терминала для подтверждения); `edit-span` возвращает ещё 3 (правка противоречит решению человека, см.
   [`docs/guide-usage.md`](docs/guide-usage.md)). Команды:
   - задачи и расшифровки: `transcribe`, `status --wait`, `jobs`, `read`, `cancel`, `settings`, `self-check`;
-  - разбор и правки: `review` (список мест), `review-build`, `review-page`, `review-apply`, `edit-span` (обязателен `--by human|claude`), `reopen`;
+  - разбор и правки: `review` (список мест), `review-build`, `review-page`, `review-answers`, `review-apply`, `edit-span` (обязателен `--by human|claude`), `reopen`;
   - конспект: `conspect-confirm`, `conspect-candidates`, `conspect-select`;
   - голоса: `profiles`, `voice-preview`, `voice-update`, `voice-revoke`, `voice-refresh-plan`, `voice-quality`,
     `voice-quality-policy`, `voice-auto-learn`, `voice-backup` (изменяющие команды спрашивают согласие в терминале);

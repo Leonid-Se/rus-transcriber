@@ -7,6 +7,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+import storage
 from voice_io import recognize_files
 
 
@@ -57,6 +58,10 @@ OUTCOME_REASONS = {
     # раздел 10: кнопка «Я прослушал…» — только после того, как весь отрезок места хотя бы раз проигран
     "not_heard": ("не применён: место не прослушано целиком — проиграйте отрезок места до конца (можно частями, "
                   "перемотка не в счёт) и выберите кнопку прослушивания снова"),
+    # блок Р: пропуски «Применить» по исходу места (SV-3: выводятся из строк ответов, не хранятся)
+    "diverged": "не применена: ответы расходятся — выберите ответ на странице карточек на ноутбуке",
+    "waiting_confirmation": "не применена: ждёт подтверждения человеком — ответ без автора",
+    "place_changed": "не применена: пришёл новый ответ после просмотра — проверьте выбор",
 }
 
 
@@ -177,7 +182,7 @@ REBUILD_GROUPS = {
     "finished": frozenset({"reverted", "skipped", "already_decided", "left_for_human"}),
     "unapplicable": frozenset({"negative", "hint", "pause_refused", "blocked_preflight", "apply_conflict",
                                "source_conflict", "not_found", "not_applied", "undo_conflict", "listen_mismatch",
-                               "not_heard"}),
+                               "not_heard", "diverged", "waiting_confirmation", "place_changed"}),
 }
 
 
@@ -323,13 +328,13 @@ def source_unavailable_ids(man, revisions):
 
 def manifest(json_path):
     import recordings
-    state = recordings.read_review_pack_state(json_path)
+    state = read_pack_state(json_path)
     return state.get("manifest")
 
 
 def _read_answers(json_path, default):
     import recordings
-    state = recordings.read_review_pack_state(json_path)
+    state = read_pack_state(json_path)
     if state.get("version") is None:
         return {**default, "_expected_versions": state["_expected_versions"]}
     return state
@@ -344,6 +349,47 @@ def _write_answers(json_path, state):
 # heard = {audio_sha256 записи или "": [[s, e], …]} — слитые отрезки исходной записи (секунды), проигранные
 # человеком хотя бы раз. Хранится в состоянии пакета, переживает пересборку и замену карточек; другой звук
 # (другой audio_sha256) не засчитывается.
+# Поля карточки, по которым «тот же вопрос» (review_pack._same_question) и отпечаток места в строке ответа.
+CARD_FP_FIELDS = ("question", "options", "recommended", "answer_mode", "word_ids", "listen_fp", "t1", "t2",
+                  "speaker", "text")
+
+
+def card_fp(item, skip=()):
+    return json.dumps({k: item.get(k) for k in CARD_FP_FIELDS if k not in skip}, ensure_ascii=False, sort_keys=True)
+
+
+def read_pack_state(json_path):
+    """Состояние review-пакета записи: итог снимка, строки ответов и решений (план Р) и выведенные из них поля
+    прежнего вида (derive). Идёт «Применить» этой записи — его черновик. Базы нет или запись не в ней —
+    StorageError/Conflict (open_for_document): файлового режима больше нет (У-2б)."""
+    import recordings
+    draft = recordings.answer_draft_for(json_path)
+    if draft is not None:
+        return copy.deepcopy(draft["state"])
+    store, binding = recordings.open_for_document(json_path)
+    try:
+        return pack_state(store, binding["recording_id"])
+    finally:
+        store.close()
+
+
+def pack_state(store, recording_id, *, seen=None):
+    """Состояние пакета записи из открытой базы (см. read_pack_state). seen {rN: метка} — метки мест, которые видел
+    вход «Применить»: место, чья метка с тех пор изменилась, в черновик не входит (state["_skip"], OR-1)."""
+    import recordings
+    state = recordings.pack_rows(store, recording_id)
+    rows = {r["answer_id"]: r for r in state["_answer_rows"]}
+    items = (state.get("manifest") or {}).get("items") or []
+    for item in items:
+        for row in item.get("history") or []:      # история карточек хранит answer_id (план Р, раздел 4)
+            if row.get("answer_id") in rows:
+                row["answer"] = row_answer(rows[row["answer_id"]])
+    if seen:
+        labels = {it.get("id"): place_seq(state["_answer_rows"], it) for it in items}
+        state["_skip"] = sorted(aid for aid, label in seen.items() if aid in labels and label != labels[aid])
+    return derive(state)
+
+
 def _audio_key(man):
     return (man or {}).get("audio_sha256") or ""
 
@@ -454,115 +500,164 @@ def _same(a, b):
            (b.get("kind"), b.get("option"), (b.get("text") or "").strip() if b.get("kind") == "free" else None)
 
 
-def add_answers(json_path, answers, source, *, trusted_actor="unknown"):
+def add_answers(json_path, answers, source, *, trusted_actor="unknown", submission_id=None):
+    """Одна отправка ответов (план Р, 2.3): строки review_answers одной транзакцией. submission_id — ключ отправки,
+    который создаёт отправитель до первой попытки (страница — submit_id, MCP — submission_id): повтор с ним —
+    прежний результат. Без ключа у импорта он выводится из записи и списка ответов, иначе — новый."""
     import recordings
     if trusted_actor not in ("human", "unknown"):
         raise ValueError("invalid answer actor")
     with recordings.operation_for_document(json_path, trusted_actor):
         with _answers_lock(json_path):
-            return _add_answers(json_path, answers, source, trusted_actor)
+            return _add_answers(json_path, answers, source, trusted_actor, submission_id)
 
 
 def _answer_time(answer):
-    """Время ответа для правила «более поздний побеждает». Исключение: у ответа, возвращённого по «Не отменять»,
-    время прежнее, а решение принято в момент запроса — берётся более позднее из двух."""
+    """Время ответа для «Не отменять»: у ответа, возвращённого по «Не отменять», — время запроса."""
     return max(answer.get("ts", ""), (answer.get("keep_request") or {}).get("ts", ""))
 
 
 def _newer(old, ans):
-    """Более поздний ответ побеждает: сохранённый ответ old новее пришедшего ans — ans не сохраняется."""
+    """Сохранённый ответ old новее пришедшего ans."""
     return bool(old) and _answer_time(old) > ans["ts"]
 
 
-def _reject_keep(store, ans, why):
-    """Отклонённое «Не отменять» — одна короткая запись на место (последняя), без текста ответа."""
-    rows = store.setdefault("rejected", [])
-    rows[:] = [r for r in rows if not (r.get("id") == ans["id"] and r.get("kind") == "keep")]
-    rows.append({"id": ans["id"], "kind": "keep", "ts": ans["ts"], "source": ans["source"], "why": why})
+def submission_key(recording_id, answers):
+    """Ключ отправки без ключа отправителя (MCP import_answers): uuid5 из записи и SHA-256 нормализованного
+    списка — повтор того же списка — повтор, другой список — новая отправка."""
+    import uuid
+    raw = json.dumps(answers, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return str(uuid.uuid5(uuid.UUID(recording_id), "answers:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()))
 
 
-def _add_answers(json_path, answers, source, trusted_actor="unknown"):
-    """Сохраняет ответы на карточки в базе записей. answers: [{id, version, kind|option|text|audio, ts?}].
-    Голосовые ответы без текста распознаются GigaAM (отдельный процесс) и сопоставляются с вариантами."""
+def _add_answers(json_path, answers, source, trusted_actor="unknown", submission_id=None):
+    """Сохраняет ответы на карточки строками review_answers. answers: [{id, version, rev, place_uid, kind|option|
+    text|audio, ts?, played?, page_id?, cloud_answer_uid?, seen_place_seq?}]. Голосовые ответы без текста
+    распознаются GigaAM (отдельный процесс) и сопоставляются с вариантами — до транзакции; хэш повтора — по
+    исходному запросу (SV-2), проверки по текущему снимку и ссылки — внутри транзакции."""
     import recordings
+    import uuid
+    if not isinstance(answers, list):
+        raise ValueError("answers must be a list")
+    request = copy.deepcopy(answers)
     context = recordings.context_for_document(json_path)
-    pd = pack_dir(json_path)
     man = manifest(json_path)
     if not man:
         raise RuntimeError("пакет разбора не собран: сначала build_review_pack")
-    by_id = {it["id"]: it for it in man["items"]}
-    store = _read_answers(json_path, {"version": man["version"], "answers": {}, "conflicts": [], "rejected": []})
+    items = {it["id"]: it for it in man["items"]}
+    if any(isinstance(a, dict) and a.get("id") in items and (not a.get("place_uid") or not items[a["id"]].get(
+            "place_uid")) for a in answers):
+        raise ValueError(PACK_BEFORE_R)        # SV-1: код места идёт от показа; сервер его не достраивает
+    answers = copy.deepcopy(answers)
     need_asr = [a for a in answers if a.get("audio") and not a.get("text")]
     if need_asr:
         heard = recognize_files([a["audio"] for a in need_asr])
         for a in need_asr:
             a["text"] = heard.get(str(a["audio"]), "")
             a["heard"] = True
+    store, binding = recordings.open_for_document(json_path)
+    try:
+        recording_id = binding["recording_id"]
+        if submission_id is None:
+            submission_id = (submission_key(recording_id, request) if source in ("cloud", "import")
+                             else str(uuid.uuid4()))
+
+        def build(tx):
+            current = tx.current_in_transaction(recording_id)["review"]["payload"]
+            pack = (current.get("undo") or {}).get("review_pack") or {}
+            rows = tx.review_answer_rows(recording_id)
+            decisions = {d["decision_id"]: d for d in tx.review_decision_rows(recording_id)}
+            rows_out, rep = answer_rows(answers, pack.get("manifest") or {}, rows, decisions,
+                                        pack.get("in_force") or {}, source, context, submission_id)
+            return rows_out, {"report": rep}
+
+        result = store.submit_review_answers(recording_id, request, submission_id, context, build=build)
+    finally:
+        store.close()
+    rep = copy.deepcopy(result["report"])
+    rep["submission_id"] = submission_id
+    state = _read_answers(json_path, {"answers": {}})
+    rep["answered"] = sum(1 for place in (state.get("places") or {}).values() if place["state"] != PLACE_NONE)
+    rep["total"] = len(man["items"])
+    return rep
+
+
+def answer_rows(answers, man, rows, decisions, in_force, source, context, operation_id):
+    """Строки одной отправки по текущему снимку (внутри транзакции): проверки кода места, редакции, метки выбора,
+    ссылки supersedes и chooses. -> (строки для записи, отчёт)."""
+    items = {it["id"]: it for it in man.get("items") or []}
+    cards = card_order(man)
+    by_id = {r["answer_id"]: r for r in rows}
     rep = {"accepted": [], "rejected": [], "conflicts": [], "free": []}
-    applied = _applied_map(store)
+    out = []
+    author_key = ("user:" + context["author_ref"]["user_id"] if context["actor_kind"] == "human" and
+                  context["author_ref"].get("user_id") else None)
+
+    def base(a, it, rev, version):
+        return {"place_key": it["id"], "place_uid": it["place_uid"], "pack_version": version, "card_rev": rev,
+                "card_fp": hashlib.sha256(card_fp(it).encode("utf-8")).hexdigest(), "source": source}
+
+    def reject(a, it, why, rev, version, payload=None, kind=None):
+        rep["rejected"].append({"id": it["id"], "why": why, **({"version": a.get("version")} if version else {}),
+                                **({"rev": a.get("rev")} if a.get("rev") is not None else {})})
+        if type(rev) is int and rev >= 1 and isinstance(version, str) and version:
+            out.append({**base(a, it, rev, version), "state": "rejected", "reject_reason": why,
+                        "payload": payload or {"kind": kind or a.get("kind") or "answer", "ts": a.get("ts") or _now()}})
+
     for a in answers:
-        aid = a.get("id")
-        it = by_id.get(aid)
+        aid = a.get("id") if isinstance(a, dict) else None
+        it = items.get(aid)
         if not it:
             rep["rejected"].append({"id": aid, "why": "нет в пакете"})
             continue
-        if a.get("version") != man["version"]:
-            rej = {"id": aid, "why": "ответ на прежнюю версию вопросов", "version": a.get("version")}
-            rep["rejected"].append(rej)
-            store.setdefault("rejected", []).append({**rej, "source": source, "ts": a.get("ts") or _now()})
+        n = cards.get(aid, "?")
+        if a.get("place_uid") != it.get("place_uid"):
+            # место пересоздано после показа (SV-1): ответ не пишется и возвращается отправителю
+            rep["rejected"].append({"id": aid, "why": PLACE_CHANGED.format(n=n)})
+            continue
+        rev = a.get("rev") if a.get("rev") is not None else 1
+        if a.get("version") != man.get("version"):
+            reject(a, it, "ответ на прежнюю версию вопросов", rev, a.get("version"))
             continue
         stale = rev_refusal(a.get("rev"), it)
         if stale:
-            # сверка по паре (id, rev): ответ на заменённую редакцию не ложится на новый вопрос
-            rej = {"id": aid, "why": stale, "version": a.get("version"), "rev": a.get("rev")}
-            rep["rejected"].append(rej)
-            store.setdefault("rejected", []).append({**rej, "source": source, "ts": a.get("ts") or _now()})
+            reject(a, it, stale, rev, a.get("version"))
             continue
-        if a.get("played") is True:
-            # страница (ноутбук или облако) проиграла весь отрезок места: ему доверяем, как самому ответу (10.5)
-            _note_heard(store, man, it)
-        ans = {"id": aid, "version": a["version"], "source": source, "ts": a.get("ts") or _now()}
-        if card_rev(it) != 1:
-            ans["rev"] = card_rev(it)        # ответ без rev — к первой редакции (answer_is_current)
-        ans.update(actor_kind=context["actor_kind"], author_ref=context["author_ref"],
-                   initiated_by=context["initiated_by"])
+        uid_rows = [r for r in rows if r["place_uid"] == it["place_uid"]]
+        in_force_row = decisions.get(in_force.get(aid))
+        current = place_answers(rows, it, in_force_row, version=man.get("version"), by_id=by_id)
+        # метка выбора — только у ответа человека (страница ноутбука, раздел 3, А10): у импорта, MCP и облака её нет,
+        # их ответ на спорную карточку — обычный ответ и расхождение не снимает
+        seen = a.get("seen_place_seq") if context["actor_kind"] == "human" else None
+        ans = {"version": a["version"], "ts": a.get("ts") or _now(), "actor_kind": context["actor_kind"],
+               "author_ref": context["author_ref"], "initiated_by": context["initiated_by"]}
         if it.get("diagnostic_id"):
             ans["diagnostic_id"] = it["diagnostic_id"]
         if isinstance(a.get("text"), str):          # пометки сомнения ⟦…⟧ из скопированной стенограммы
             a["text"] = a["text"].replace("⟦", "").replace("⟧", "")
-        for k in ("text", "audio", "heard", "by"):
+        for k in ("text", "heard", "by", "page_id", "cloud_answer_uid"):
             if a.get(k) is not None:
                 ans[k] = a[k]
+        if a.get("played") is True:
+            ans["played"] = True       # страница проиграла весь отрезок места (10.5): отметка — в строке (OR-5)
+        uid = a.get("cloud_answer_uid")
+        if uid and any((r.get("payload") or {}).get("cloud_answer_uid") == uid for r in uid_rows):
+            rep["accepted"].append({"id": aid, "stored": False, "note": "уже загружен"})
+            continue
         note = a.get("human_note")
-        if isinstance(note, str) and note.strip() and "seen_fp" in it:
-            # примечание — только на карточке противоречия (В-3); ответом оно не разбирается
-            ans["human_note"] = note.strip()[:2000]
+        note = note.strip()[:2000] if isinstance(note, str) and note.strip() and "seen_fp" in it else None
+        applied_row = by_id.get(((in_force_row or {}).get("outcome") or {}).get("answer_id"))
+        applied_answer = row_answer(applied_row) if applied_row else None
+        applied_sig = _sig(applied_answer) if applied_answer else None
+        effective = row_answer(current["effective"]) if current.get("effective") else None
         if a.get("kind") == "keep":
-            # «Не отменять»: вместо подготовленной отмены (или ждущего ответа) снова сохраняется применённый
-            # ответ — целиком, из копии, которую хранит заменивший его ответ (время, источник, услышанное).
-            previous = applied.get(aid)
-            why = ("нет применённого ответа, к которому можно вернуться" if previous is None else
-                   "есть более поздний ответ" if _newer(store["answers"].get(aid), ans) else None)
+            # «Не отменять»: вернуться к применённому ответу места — строка keep, решение kept пишет «Применить»
+            why = ("нет применённого ответа, к которому можно вернуться" if applied_row is None else
+                   "есть более поздний ответ" if _newer(effective, ans) else None)
             if why:
-                rep["rejected"].append({"id": aid, "why": why})
-                _reject_keep(store, ans, why)
+                reject(a, it, why, rev, a["version"], payload={"kind": "keep", "ts": ans["ts"]})
                 continue
-            kept = (store["answers"].get(aid) or {}).get("applied_answer")
-            if kept and _sig(kept) == previous:
-                # keep_request — по какому запросу ответ возвращён: страница сверяет с ним свой запрос.
-                store["answers"][aid] = dict(copy.deepcopy(kept), keep_request={"ts": ans["ts"], "source": source})
-                rep["accepted"].append({"id": aid, "kind": kept.get("kind"), "answer": _desc(kept, it),
-                                        "restored": True})
-                continue
-            # Исключение для пакетов, записанных до появления копии: ответ собирается по подписи,
-            # с отметкой restored и временем возврата (прежнее время неизвестно).
-            kind, option, text = (list(previous) + [None, None, None])[:3]
-            ans.pop("text", None)
-            ans.update(kind=kind, restored=True, keep_request={"ts": ans["ts"], "source": source})
-            if option is not None:
-                ans["option"] = option
-            if text is not None:
-                ans["text"] = text
+            ans["kind"] = "keep"
         elif a.get("kind") in ("human", "skip", "recommended", "free", "repeat", "revert"):
             ans["kind"] = a["kind"]
             if a["kind"] == "recommended":
@@ -573,60 +668,62 @@ def _add_answers(json_path, answers, source, trusted_actor="unknown"):
             ans.update(match(a.get("text"), it))
         else:                                     # набранный текст: вариант — только при точном совпадении
             t = " ".join(_norm(a.get("text")))
-            hit = [n for n, o in enumerate(it["options"]) if " ".join(_norm(o["label"])) == t and t]
+            hit = [k for k, o in enumerate(it.get("options") or []) if " ".join(_norm(o["label"])) == t and t]
             ans.update({"kind": "option", "option": hit[0]} if hit else {"kind": "free"})
-        if ans["kind"] == "option" and not 0 <= ans["option"] < len(it["options"]):
+        # вариант — номер в карточке; «рекомендованный» без рекомендации и карточка без вариантов — тоже отказ
+        if ans["kind"] in ("option", "recommended") and not (
+                type(ans.get("option")) is int and 0 <= ans["option"] < len(it.get("options") or [])):
             rep["rejected"].append({"id": aid, "why": "нет такого варианта"})
             continue
         if ans["kind"] == "repeat":
-            # К-12: просьба повторить вопрос — не ответ: не сохраняется и с текстом (голос, облако), применённый
-            # ответ остаётся
+            # К-12: просьба повторить вопрос — не ответ: не сохраняется и с текстом (голос, облако)
             rep["accepted"].append({"id": aid, "kind": "repeat", "stored": False, "note": REPEAT_NOT_STORED})
             continue
-        if ans["kind"] in ("repeat", "skip") and not ans.get("text"):
-            rep["accepted"].append({"id": aid, "kind": ans["kind"], "stored": False})
+        if ans["kind"] == "skip" and not ans.get("text"):
+            rep["accepted"].append({"id": aid, "kind": "skip", "stored": False})
             continue
-        if ans["kind"] in ("repeat", "skip") and over_applied(ans, applied.get(aid)) == "kept_previous":
-            # Пропуск не заменяет применённый ответ: иначе «Применить» сняло бы прежнюю правку.
-            rep["accepted"].append({"id": aid, "kind": ans["kind"], "stored": False,
+        if ans["kind"] == "skip" and over_applied(ans, applied_sig) == "kept_previous":
+            rep["accepted"].append({"id": aid, "kind": "skip", "stored": False,
                                     "note": "пропуск не меняет применённый ответ — он остаётся"})
             continue
-        old = store["answers"].get(aid)
-        if old and not answer_is_current(old, it):
-            old = None                     # ответ прежней редакции, оставшийся после сбоя замены, — не соперник
-        # Ответ человека на ноутбуке (страница, trusted_actor="human") — его действие над тем, что он видит.
-        # Он снимает расхождение места (К-11) там, где действительно записан, и не создаёт новое, если заменяет уже
-        # применённый ответ: применение страница показала (узкий вариант Ф-К-4). Ответ поверх неприменённого
-        # ответа облака расхождение записывает: страница могла не успеть его показать.
-        local_human = source == "local" and trusted_actor == "human"
-        conflict = None
-        replaces_applied = local_human and old is not None and _sig(old) == applied.get(aid)
-        if old and old.get("source") != source and not _same(old, ans) and not replaces_applied:
-            conflict = {"id": aid, "was": old, "now": ans}
-            rep["conflicts"].append({"id": aid, "was": _desc(old, it), "now": _desc(ans, it)})
-        if _newer(old, ans):
-            if conflict:
-                store.setdefault("conflicts", []).append(conflict)
+        # «пропуск» ответом не считается (SR-8) и потому не выбор: он снимает только прежний ответ своего автора
+        choosing = seen is not None and ans["kind"] != "skip"
+        if choosing and seen != current["place_seq"]:
+            rep["rejected"].append({"id": aid, "why": CHOICE_STALE.format(n=n)})
             continue
-        if old and over_applied(ans, applied.get(aid)) not in (None, "applied"):
-            # Ответ поверх применённого хранит копию применённого ответа целиком: по «Не отменять» он
-            # возвращается как был. Копия переносится и через цепочку ждущих ответов.
-            kept = old if _sig(old) == applied.get(aid) else old.get("applied_answer")
-            if kept and _sig(kept) == applied.get(aid):
-                ans["applied_answer"] = {k: copy.deepcopy(v) for k, v in kept.items()
-                                         if k not in ("applied_answer", "keep_request")}
-        store["answers"][aid] = ans
-        if local_human and store.get("conflicts"):
-            store["conflicts"] = [c for c in store["conflicts"] if c.get("id") != aid]
-        if conflict:
-            store.setdefault("conflicts", []).append(conflict)
-        rep["accepted"].append({"id": aid, "kind": ans["kind"], "answer": _desc(ans, it)})
+        row = {**base(a, it, rev, a["version"]), "payload": ans}
+        if note:
+            row["note"] = note
+        key = author_key or ("page:" + ans["page_id"] if ans.get("page_id") else "op:" + operation_id)
+        previous = [r for r in _place_rows(rows, it, man.get("version")) if r["state"] == "submitted" and
+                    not r.get("confirms_answer_id") and answer_author(r) == key]
+        if previous:
+            row["supersedes_answer_id"] = previous[-1]["answer_id"]
+        # O373-2: ответ человека на месте с чужим ответом (расходятся или ждёт подтверждения) — выбор; совпавший с
+        # единственным неподтверждённым ответом — его подтверждение (строка подтверждения, SV-4), а не второй голос
+        waiting = [by_id[ident] for ident in current["unconfirmed"]] if choosing else []
+        if (choosing and current["state"] == PLACE_WAITING and len(waiting) == 1
+                and _cmp_sig(ans, applied_answer) == _cmp_sig(row_answer(waiting[0]), applied_answer)):
+            row = {**base(a, it, rev, a["version"]), "confirms_answer_id": waiting[0]["answer_id"],
+                   "payload": {"kind": "confirm", "ts": ans["ts"]}, **({"note": note} if note else {})}
+            out.append(row)
+            rep["accepted"].append({"id": aid, "kind": ans["kind"], "answer": _desc(ans, it), "confirmed": True})
+            continue
+        if choosing and current["state"] in (PLACE_DIVERGED, PLACE_WAITING) and current["answer_ids"]:
+            row["chooses_answer_ids"] = list(current["answer_ids"])   # выбор: что видел выбравший (раздел 3)
+        out.append(row)
+        if current["state"] == PLACE_DIVERGED and not choosing:
+            rep["conflicts"].append({"id": aid, "why": DIVERGED_WHY})
+        if ans["kind"] == "keep":
+            # «Не отменять»: страница показывает возвращённый применённый ответ (решение kept — при «Применить»)
+            kept = row_answer(applied_row)
+            rep["accepted"].append({"id": aid, "kind": kept.get("kind"), "answer": _desc(kept, it), "restored": True})
+        else:
+            rep["accepted"].append({"id": aid, "kind": ans["kind"], "answer": _desc(ans, it),
+                                    **({"choice": True} if row.get("chooses_answer_ids") else {})})
         if ans["kind"] == "free":
             rep["free"].append({"id": aid, "text": ans.get("text")})
-    _write_answers(json_path, store)
-    rep["answered"] = len(store["answers"])
-    rep["total"] = len(man["items"])
-    return rep
+    return out, rep
 
 
 def _desc(a, it):
@@ -1045,75 +1142,83 @@ def preflight_answers(json_path, md_path, decisions_, free):
     return conflicts
 
 def mark_applied(json_path, ids=None, snapshots=None, outcomes=None):
-    """Запоминает исходы применения без копии текста ответа.
+    """Запоминает исходы применения: решения места (план Р, 2.2) и последнюю попытку без решения.
 
-    outcomes {id: исход}: «applied» отмечает ответ применённым (подпись ставится только после успеха),
-    «reverted» снимает отметку и снимок только у ответа «отменить»; «replaced» (К-В3) — у ответа любого вида:
-    прежний ответ места снят по снимку, новый применяется следом как обычный. Остальные исходы пишут в журнал
-    попытку применения — один раз на ответ: повторный запуск с тем же исходом событий не дописывает.
+    outcomes {id: исход}: «applied» — решение applied (снимок отмены — в строке решения), «reverted» — у ответа
+    «отменить», «replaced» (К-В3) — прежний ответ места снят по снимку, новый применяется следом. Остальные исходы
+    (отказ применения) решениями не пишутся: последняя попытка места — в outcome_details снимка, один раз на ответ.
     Без outcomes (прежний вызов) ответы из ids отмечаются по своему виду."""
+    import recordings
     store = _read_answers(json_path, {"answers": {}})
-    man = manifest(json_path) or {}
-    manifest_items = {it.get("id"): it for it in man.get("items") or []}
+    draft = recordings.answer_draft_for(json_path)
+    context = copy.deepcopy(draft["context"]) if draft is not None else None
     m = _applied_map(store)
     answers = store.get("answers") or {}
     if outcomes is None:
         outcomes = {aid: "reverted" if a.get("kind") == "revert" else "applied"
                     for aid, a in answers.items() if (ids is None or aid in ids) and a.get("kind") != "skip"}
-    changes = []
     for aid, outcome in outcomes.items():
         a = answers.get(aid)
         if not a or (ids is not None and outcome in ("applied", "reverted") and aid not in ids):
             continue
         if outcome == "reverted" and a.get("kind") == "revert":
-            m.pop(aid, None)
-            store.setdefault("undo_snapshots", {}).pop(aid, None)
-            changes.append((aid, "reverted"))
+            new_decision(store, aid, "reverted", answer=a, context=context)
         elif outcome == "replaced" and aid in m:
-            m.pop(aid, None)
-            store.setdefault("undo_snapshots", {}).pop(aid, None)
-            a.pop("applied_answer", None)         # копия прежнего ответа для «Вернуть как было» больше не нужна
-            changes.append((aid, "replaced"))
+            new_decision(store, aid, "replaced", answer=a, context=context)
         elif outcome == "applied" and a.get("kind") not in ("skip", "repeat", "revert"):
-            m[aid] = _sig(a)
-            if snapshots and aid in snapshots:
-                store.setdefault("undo_snapshots", {})[aid] = snapshots[aid]
-            else:
-                store.setdefault("undo_snapshots", {}).pop(aid, None)
-            changes.append((aid, "applied"))
-    store["applied_answers"] = m
-    if changes:
-        store["applied_at"] = _now()
-    events = store.setdefault("application_events", [])
-    first_new_event = len(events)
-
-    def event(aid, action, outcome):
-        answer = answers.get(aid) or {}
-        item = manifest_items.get(aid) or {}
-        return {"id": aid, "version": answer.get("version") or man.get("version"),
-                "diagnostic_id": answer.get("diagnostic_id") or item.get("diagnostic_id"),
-                "answer_source": answer.get("source"), "answer_ts": answer.get("ts"),
-                "answer_sig_sha256": _sig_hash(answer), "action": action, "outcome": outcome, "at": _now()}
-
+            new_decision(store, aid, "applied", answer=a, undo_snapshot=(snapshots or {}).get(aid), context=context)
+    # applied_open — исход решения applied этого «Применить» (К-15: замена карточки ждёт), а не попытка: следующая
+    # попытка нового ответа места его не затирает
+    opened = set()
+    for decision in store.get("_new_decisions") or []:
+        if decision["kind"] == "applied" and outcomes.get(decision["place_key"]) == "applied_open":
+            for row in [decision] + [d for d in store.get("_decision_rows") or []
+                                     if d["decision_id"] == decision["decision_id"]]:
+                row["outcome"]["outcome"] = "applied_open"
+            opened.add(decision["place_key"])
+    derive(store)
+    details = store.setdefault("outcome_details", {})
     for aid, outcome in outcomes.items():
-        if outcome in _QUIET_OUTCOMES or aid not in answers:
+        if outcome in _QUIET_OUTCOMES or aid not in answers or aid in opened:
             continue
-        last = _answer_event(events, aid, answers[aid])
+        a = answers[aid]
+        last = _answer_event(store.get("application_events"), aid, a)
         if last is not None and last.get("outcome") == outcome:
-            continue                      # тот же исход того же ответа уже в журнале
-        events.append(event(aid, "apply_attempt", outcome))
-    for aid, outcome in changes:
-        events.append(event(aid, outcome, outcome))
-    import recordings
-    draft = recordings.answer_draft_for(json_path)
-    if draft is not None:
-        for row in events[first_new_event:]:
-            row["context"] = copy.deepcopy(draft["context"])
-    if len(events) > MAX_INTERACTION_EVENTS:
-        removed = len(events) - MAX_INTERACTION_EVENTS
-        del events[:removed]
-        store["application_events_dropped"] = store.get("application_events_dropped", 0) + removed
+            continue                      # тот же исход того же ответа уже записан
+        entry = details.get(aid) or {}
+        if not (entry.get("ts") == a.get("ts") and entry.get("source") == a.get("source")):
+            entry = {}
+        after = next((did for did in reversed(store.get("decisions") or [])
+                      if (next((d for d in store.get("_decision_rows") or [] if d["decision_id"] == did), {})
+                          .get("place_key")) == aid), None)
+        entry.update(ts=a.get("ts"), source=a.get("source"), sig=_sig_hash(a), outcome=outcome, at=_now(),
+                     after=after)
+        details[aid] = entry
+    if not details:
+        store.pop("outcome_details", None)
+    derive(store)
     _write_answers(json_path, store)
+
+
+def mark_kept(json_path):
+    """«Не отменять» (план Р, 2.2): у места, где действующий ответ — строка keep, ещё не учтённая решением в силе,
+    «Применить» пишет решение kept по answer_id; применённый ответ остаётся. -> номера мест."""
+    import recordings
+    store = _read_answers(json_path, {"answers": {}})
+    draft = recordings.answer_draft_for(json_path)
+    context = copy.deepcopy(draft["context"]) if draft is not None else None
+    drows = {d["decision_id"]: d for d in store.get("_decision_rows") or []}
+    done = []
+    for aid, a in (store.get("answers") or {}).items():
+        keep = (a.get("keep_request") or {}).get("answer_id")
+        in_force = drows.get((store.get("in_force") or {}).get(aid)) or {}
+        if keep and keep not in (in_force.get("answer_ids") or []):
+            new_decision(store, aid, "kept", answer=a, undo_snapshot=in_force.get("undo_snapshot"), context=context)
+            done.append(aid)
+    if done:
+        derive(store)
+        _write_answers(json_path, store)
+    return done
 
 
 def _sig_hash(answer):
@@ -1278,7 +1383,7 @@ def answer_states_of(store, man, outcome_details=True, stale=None):
             # КН-5: уточнение о версии стенограммы, записанное до этой версии под пропуском, — шум
             details = [x for x in details if not x.startswith(OLD_SOURCE_TEXTS)]
         if no_snapshot and state in ("applied", "pending_new", "kept_previous"):
-            text = undo_unavailable_text(answer, applied.get(aid), man, cards.get(aid))
+            text = undo_unavailable_text(answer, applied.get(aid), man, cards.get(aid), in_force_answer(store, aid))
             if text not in details:
                 details.append(text)
         if no_snapshot:
@@ -1296,14 +1401,20 @@ def answer_states_of(store, man, outcome_details=True, stale=None):
         if details or cause:
             why = outcome_why(state, details, cause)   # О265c-1: и у ответа поверх внесённого — по привязке
             out[aid]["why"] = previous_kept_text(why) if out[aid].get("previous_kept") else why
+    # план Р, раздел 3: место с расхождением или с неподтверждённым ответом — не «без ответа», а с причиной
+    for aid, place in (store.get("places") or {}).items():
+        state = {PLACE_DIVERGED: "diverged", PLACE_WAITING: "waiting_confirmation"}.get(place.get("state"))
+        if state and aid in items and aid not in out:
+            out[aid] = {"state": state, "why": OUTCOME_REASONS[state], "card": cards.get(aid),
+                        "place_seq": place.get("place_seq")}
     return out
 
 
-def undo_unavailable_text(answer, applied_sig, man, card):
+def undo_unavailable_text(answer, applied_sig, man, card, applied=None):
     """Строка под внесённым ответом без снимка для отмены (В-1): перенесённый из старых данных или нет.
-    Внесённый ответ — сам answer или его копия applied_answer (ответ поверх внесённого); без копии в
+    Внесённый ответ — сам answer или applied (ответ решения в силе, если поверх него ждёт другой); без него в
     перенесённом пакете ответ считается перенесённым."""
-    kept = answer if _sig(answer) == applied_sig else answer.get("applied_answer")
+    kept = answer if _sig(answer) == applied_sig else applied
     if kept is not None:
         legacy = str(kept.get("origin") or "").startswith(LEGACY_ORIGIN)
     else:
@@ -1326,15 +1437,21 @@ def remember_outcome_details(json_path, details):
     if recordings.answer_draft_for(json_path) is None:
         return False
     store = _read_answers(json_path, {"answers": {}})
-    before = store.get("outcome_details") or {}
-    kept = dict(before)
+    before = copy.deepcopy(store.get("outcome_details") or {})
+    kept = copy.deepcopy(before)
     for aid, (ts, source, rows) in details.items():
         rows = [x for x in rows or [] if x]
+        entry = kept.get(aid) or {}
+        # исход последней попытки (mark_applied) — того же ответа — сохраняется рядом с уточнениями
+        attempt = ({k: entry[k] for k in ("outcome", "after", "sig", "at") if k in entry}
+                   if entry.get("ts") == ts and entry.get("source") == source else {})
         if rows:
-            kept[aid] = {"ts": ts, "source": source, "detail": rows}
+            kept[aid] = {**attempt, "ts": ts, "source": source, "detail": rows}
             cause = detail_cause(rows)
             if cause:
                 kept[aid]["cause"] = cause      # Э292-1, T295-4: облако уточнений не получает, код — да
+        elif attempt:
+            kept[aid] = {**attempt, "ts": ts, "source": source}
         else:
             kept.pop(aid, None)
     if kept == before:
@@ -1347,7 +1464,303 @@ def remember_outcome_details(json_path, details):
     return True
 
 
+
+# ---------- ответы места: строки review_answers и решения review_decisions (блок Р, Р2+Р3) ----------
+# Ответ — строка таблицы, а не поле снимка: на одно место бывает несколько ответов разных авторов. Исход места —
+# одна функция place_answers для страницы, MCP, rt и самой записи «Применить». Прежняя форма «место → один ответ»
+# (answers[rN]) выводится из неё: это действующий ответ места, только когда ответы сошлись («готово»).
+PLACE_NONE, PLACE_READY, PLACE_DIVERGED, PLACE_WAITING = "none", "ready", "diverged", "waiting"
+DIVERGED_WHY = "ответы расходятся — выберите ответ на странице карточек на ноутбуке"
+WAITING_WHY = "ждёт подтверждения человеком: ответ без автора"
+PLACE_CHANGED = "№{n} изменилась после вашего ответа — ответьте заново"
+PACK_BEFORE_R = "пакет собран до блока Р — обновите страницу"
+CHOICE_STALE = "№{n}: пришёл новый ответ — проверьте выбор"
+SEEN_STALE = "№{n}: пришёл новый ответ — проверьте выбор"
+# Поля ответа, которые хранятся столбцами строки, а не в payload.
+_ROW_FIELDS = ("id", "source", "rev", "answer_id", "seq", "actor_kind", "human_note", "seen_place_seq", "place_uid",
+               "author_user_id", "operation_id", "created_at", "chooses_answer_ids", "confirms_answer_id")
+
+
+def answer_author(row):
+    """Автор ответа для сравнения (OR-9, SV-7): участник установки; у ответа без автора — облачная страница
+    (payload.page_id), иначе отправка (operation_id)."""
+    if row.get("author_user_id"):
+        return "user:" + row["author_user_id"]
+    page = (row.get("payload") or {}).get("page_id")
+    return "page:" + page if page else "op:" + str(row.get("operation_id"))
+
+
+def row_answer(row):
+    """Строка ответа -> прежний вид ответа места (его читают решения, страница, отчёт, документ)."""
+    ans = copy.deepcopy(row.get("payload") or {})
+    ans.update(id=row["place_key"], source=row["source"], answer_id=row["answer_id"], seq=row["seq"],
+               actor_kind=row["author_kind"], place_uid=row["place_uid"])
+    if row.get("card_rev", 1) != 1:
+        ans["rev"] = row["card_rev"]
+    else:
+        ans.pop("rev", None)
+    if row.get("note"):
+        ans["human_note"] = row["note"]
+    return ans
+
+
+def _cmp_sig(answer, applied=None):
+    """Что сравнивается при совпадении ответов (SR-8): выбор того же варианта; свободный текст — после _norm.
+    «Не отменять» — это применённый ответ места."""
+    if answer.get("kind") == "keep" and applied is not None:
+        answer = applied
+    kind = answer.get("kind")
+    if kind in ("option", "recommended"):
+        return ("option", answer.get("option"))
+    if kind == "free":
+        return ("free", " ".join(_norm(answer.get("text"))))
+    return (kind,)
+
+
+def _place_rows(rows, item, version):
+    """Строки места (код места, редакция, версия пакета) без снятых возвратом версии и без самих строк снятия
+    (O373-1): они в исходе места не участвуют; метку места (place_seq) строка снятия меняет."""
+    uid, rev = (item or {}).get("place_uid"), card_rev(item)
+    withdraw = [r for r in rows if (r.get("payload") or {}).get("kind") == storage.WITHDRAW_KIND]
+    gone = {ident for r in withdraw for ident in r["payload"]["answer_ids"]}
+    return [r for r in rows if r["place_key"] == item.get("id") and r["place_uid"] == uid and
+            r["card_rev"] == rev and (version is None or r["pack_version"] == version) and
+            r["answer_id"] not in gone and (r.get("payload") or {}).get("kind") != storage.WITHDRAW_KIND]
+
+
+def place_seq(rows, item):
+    """Метка места: наибольший seq строк места (любого состояния и редакции)."""
+    uid = (item or {}).get("place_uid")
+    return max((r["seq"] for r in rows if uid and r["place_uid"] == uid), default=0)
+
+
+def place_answers(rows, item, in_force=None, *, version=None, by_id=None):
+    """Исход места по строкам ответов (план Р, раздел 3). rows — строки ответов записи; item — карточка (её код
+    места, редакция); in_force — решение в силе этого места (строка) или None; version — версия пакета.
+
+    Сравниваются действующие ответы авторов (последний ответ каждого) среди строк начиная с последнего выбора C;
+    строки подтверждения ответами не считаются (SV-4). -> {"state", "place_seq", "effective", "answers",
+    "answer_ids", "confirmed_by", "unconfirmed"}: state — none / ready / diverged / waiting; effective — строка,
+    которая применяется (только в «готово»)."""
+    by_id = by_id if by_id is not None else {r["answer_id"]: r for r in rows}
+    mine = [r for r in _place_rows(rows, item, version) if r["state"] == "submitted"]
+    confirmations = {}
+    for r in mine:
+        if r.get("confirms_answer_id"):
+            confirmations[r["confirms_answer_id"]] = r
+    votes = [r for r in mine if not r.get("confirms_answer_id") and (r.get("payload") or {}).get("kind") != "repeat"]
+    choice = next((r for r in reversed(votes) if r.get("chooses_answer_ids")), None)
+    latest = {}
+    for r in votes:
+        if choice is None or r["seq"] >= choice["seq"]:
+            latest[answer_author(r)] = r
+    # «пропуск» ответом не считается (SR-8): последний пропуск автора снимает его ответ, но в сравнение не входит
+    compared = sorted((r for r in latest.values() if (r.get("payload") or {}).get("kind") != "skip"),
+                      key=lambda r: r["seq"])
+    out = {"id": item.get("id"), "state": PLACE_NONE, "place_seq": place_seq(rows, item), "effective": None,
+           "answers": compared, "answer_ids": [r["answer_id"] for r in compared], "confirmed_by": {},
+           "unconfirmed": []}
+    if not compared:
+        return out
+    applied_row = by_id.get(((in_force or {}).get("outcome") or {}).get("answer_id")) if in_force else None
+    applied = row_answer(applied_row) if applied_row else None
+    sigs = {_cmp_sig(row_answer(r), applied) for r in compared}
+    deciders = {answer_author(by_id[a]) for a in (in_force or {}).get("answer_ids") or [] if a in by_id}
+    applied_sig = _cmp_sig(applied) if applied else None
+    # с внесённым ответом сравниваются ответы до выбора: выбор с меткой места решает и против него (TR-1)
+    if len(sigs) > 1 or (choice is None and applied_sig is not None and any(
+            _cmp_sig(row_answer(r), applied) != applied_sig and answer_author(r) not in deciders for r in compared)):
+        out["state"] = PLACE_DIVERGED
+        return out
+    for r in compared:
+        if r["author_kind"] == "human":
+            continue
+        if r["answer_id"] in confirmations:
+            confirmer = confirmations[r["answer_id"]]
+            out["confirmed_by"][r["answer_id"]] = confirmer.get("author_user_id")
+        elif _cmp_sig(row_answer(r), applied) != applied_sig:
+            out["unconfirmed"].append(r["answer_id"])
+    out["state"] = PLACE_WAITING if out["unconfirmed"] else PLACE_READY
+    if out["state"] == PLACE_READY:
+        out["effective"] = compared[-1]
+    return out
+
+
+def place_summary(result, man=None):
+    """Исход места для страницы, MCP, rt и облака: без строк целиком — авторы, время, выбор, метка."""
+    def who(r):
+        return ("участник" if r.get("author_user_id") else
+                "облачная страница" if (r.get("payload") or {}).get("page_id") else "без автора")
+    return {"state": result["state"], "place_seq": result["place_seq"],
+            "answers": [{"answer_id": r["answer_id"], "author": who(r), "author_kind": r["author_kind"],
+                         "author_user_id": r.get("author_user_id"), "source": r["source"],
+                         "ts": (r.get("payload") or {}).get("ts") or r.get("created_at"),
+                         "kind": (r.get("payload") or {}).get("kind"), "option": (r.get("payload") or {}).get("option"),
+                         "text": (r.get("payload") or {}).get("text"), "choice": bool(r.get("chooses_answer_ids")),
+                         "confirmed": r["answer_id"] in result["confirmed_by"]} for r in result["answers"]]}
+
+
+def in_force_answer(store, aid):
+    """Внесённый ответ места: ответ решения в силе (строка review_answers) в прежнем виде; нет — None."""
+    decisions = {d["decision_id"]: d for d in store.get("_decision_rows") or []}
+    rows = {r["answer_id"]: r for r in store.get("_answer_rows") or []}
+    decision = decisions.get((store.get("in_force") or {}).get(aid)) or {}
+    applied_row = rows.get((decision.get("outcome") or {}).get("answer_id"))
+    return row_answer(applied_row) if applied_row else None
+
+
+def place_skip_why(state):
+    """Причина пропуска места при «Применить» по исходу (SV-3: выводится, а не хранится)."""
+    return {PLACE_DIVERGED: DIVERGED_WHY, PLACE_WAITING: WAITING_WHY}.get(state)
+
+
+def derive(state):
+    """Вывести из строк ответов и решений (state["_answer_rows"], state["_decision_rows"]) и итога снимка
+    (decisions, in_force, outcome_details) прежние поля состояния пакета: answers (действующий ответ места — только
+    в «готово»), places, conflicts (расхождения), rejected, applied_answers, undo_snapshots, application_events.
+    Вызывается при чтении и после каждого изменения в черновике «Применить». -> state"""
+    man = state.get("manifest") or {}
+    rows = state.get("_answer_rows") or []
+    by_id = {r["answer_id"]: r for r in rows}
+    drows = {d["decision_id"]: d for d in state.get("_decision_rows") or []}
+    in_force = state.get("in_force") or {}
+    items = {it.get("id"): it for it in man.get("items") or []}
+    answers, places, conflicts, applied, snapshots = {}, {}, [], {}, {}
+    for aid, did in in_force.items():
+        decision = drows.get(did) or {}
+        row = by_id.get((decision.get("outcome") or {}).get("answer_id"))
+        if row is not None:
+            applied[aid] = _sig(row_answer(row))
+        if decision.get("undo_snapshot") is not None:
+            snapshots[aid] = copy.deepcopy(decision["undo_snapshot"])
+    for row in rows:
+        it = items.get(row["place_key"])
+        if (it and row["state"] == "submitted" and (row.get("payload") or {}).get("played") is True and
+                row["place_uid"] == it.get("place_uid") and "t1" in it):
+            _note_heard(state, man, it)     # страница проиграла весь отрезок места (10.5, OR-5: отметка в строке)
+    for aid, it in items.items():
+        result = place_answers(rows, it, drows.get(in_force.get(aid)), version=man.get("version"), by_id=by_id)
+        places[aid] = result
+        if result["state"] == PLACE_READY:
+            effective = row_answer(result["effective"])
+            if effective.get("kind") == "keep":
+                kept = by_id.get(((drows.get(in_force.get(aid)) or {}).get("outcome") or {}).get("answer_id"))
+                if kept is not None:
+                    effective = dict(row_answer(kept), keep_request={
+                        "ts": effective.get("ts"), "source": effective.get("source"),
+                        "answer_id": effective["answer_id"]})
+            answers[aid] = effective
+        elif result["state"] == PLACE_DIVERGED:
+            conflicts.append({"id": aid, "answers": [row_answer(r) for r in result["answers"]]})
+        else:
+            # «Пропустить» в сравнении ответов не участвует (SR-8), но без других ответов остаётся ответом места:
+            # карточка показывает «пропущено», порция считает её отвеченной
+            skips = [r for r in _place_rows(rows, it, man.get("version")) if r["state"] == "submitted" and
+                     not r.get("confirms_answer_id") and (r.get("payload") or {}).get("kind") == "skip"]
+            if skips:
+                answers[aid] = row_answer(skips[-1])
+    rejected, keeps = [], {}
+    for row in rows:
+        if row["state"] != "rejected":
+            continue
+        payload = row.get("payload") or {}
+        ts = payload.get("ts") or row["created_at"]
+        if payload.get("kind") == "keep":
+            # отклонённое «Не отменять» — одна короткая запись места, последняя (по ней страница сверяет свой запрос)
+            keeps[row["place_key"]] = {"id": row["place_key"], "kind": "keep", "ts": ts, "source": row["source"],
+                                       "why": row.get("reject_reason")}
+            continue
+        rejected.append({"id": row["place_key"], "why": row.get("reject_reason"), "version": row["pack_version"],
+                         "rev": row["card_rev"], "source": row["source"], "ts": ts})
+    rejected.extend(keeps.values())
+    for aid in state.get("_skip") or ():
+        answers.pop(aid, None)          # метка места изменилась после просмотра (OR-1): в этот черновик не входит
+    state.update(answers=answers, places=places, conflicts=conflicts, rejected=rejected, applied_answers=applied,
+                 undo_snapshots=snapshots, application_events=_derived_events(state, by_id, drows, man),
+                 applied_at=None)
+    return state
+
+
+def _derived_events(state, by_id, drows, man):
+    """Журнал применения в прежнем виде: решения итога снимка по порядку и последняя попытка места (исход без
+    решения: apply_conflict и т. п.) — после решения, за которым она была."""
+    attempts = {}
+    for aid, detail in (state.get("outcome_details") or {}).items():
+        if detail.get("outcome"):
+            attempts.setdefault(detail.get("after"), []).append((aid, detail))
+    items = {it.get("id"): it for it in man.get("items") or []}
+
+    def attempt_rows(after):
+        out = []
+        for aid, detail in attempts.get(after, []):
+            out.append({"id": aid, "version": man.get("version"),
+                        "diagnostic_id": (items.get(aid) or {}).get("diagnostic_id"),
+                        "answer_source": detail.get("source"), "answer_ts": detail.get("ts"),
+                        "answer_sig_sha256": detail.get("sig"), "action": "apply_attempt",
+                        "outcome": detail["outcome"], "at": detail.get("at")})
+        return out
+
+    events = attempt_rows(None)
+    for did in state.get("decisions") or []:
+        decision = drows.get(did)
+        if decision is None:
+            continue
+        outcome = decision.get("outcome") or {}
+        row = by_id.get(outcome.get("answer_id"))
+        answer = row_answer(row) if row else {}
+        events.append({"id": decision["place_key"], "version": answer.get("version") or man.get("version"),
+                       "diagnostic_id": answer.get("diagnostic_id") or (items.get(decision["place_key"]) or {}).get(
+                           "diagnostic_id"),
+                       "answer_source": answer.get("source"), "answer_ts": answer.get("ts"),
+                       "answer_sig_sha256": _sig_hash(answer) if answer else None,
+                       "action": decision["kind"], "outcome": outcome.get("outcome") or decision["kind"],
+                       "at": decision.get("created_at"), "decision_id": did,
+                       **({"context": copy.deepcopy(decision["author"])} if decision.get("author") else {})})
+        events.extend(attempt_rows(did))
+    return events
+
+
+def new_decision(state, aid, kind, *, answer=None, undo_snapshot=None, outcome=None, context=None):
+    """Решение места в черновике (план Р, SV-5): decision_id выделяется здесь и сразу вписывается в итог снимка
+    (decisions, in_force); строка уйдёт в commit_change параметром decisions. -> строка решения"""
+    import uuid
+    man = state.get("manifest") or {}
+    item = next((it for it in man.get("items") or [] if it.get("id") == aid), {})
+    place = (state.get("places") or {}).get(aid) or {}
+    answer_id = (answer or {}).get("keep_request", {}).get("answer_id") or (answer or {}).get("answer_id")
+    ids = list(place.get("answer_ids") or [])
+    if answer_id and answer_id not in ids:
+        ids.append(answer_id)
+    by_id = {r["answer_id"]: r for r in state.get("_answer_rows") or []}
+    ids = [i for i in ids if i in by_id and by_id[i]["place_uid"] == item.get("place_uid")]
+    result = {"outcome": outcome or kind}
+    applied_id = (answer or {}).get("answer_id")
+    if applied_id:
+        result["answer_id"] = applied_id
+    confirmed = {k: v for k, v in (place.get("confirmed_by") or {}).items() if k in ids}
+    if confirmed:
+        result["confirmed_by"] = confirmed
+    decision = {"decision_id": str(uuid.uuid4()), "kind": kind, "place_key": aid, "place_uid": item.get("place_uid"),
+                "answer_ids": ids, "outcome": result,
+                "supersedes_decision_id": (state.get("in_force") or {}).get(aid)}
+    if undo_snapshot is not None:
+        decision["undo_snapshot"] = copy.deepcopy(undo_snapshot)
+    if decision["supersedes_decision_id"] is None:
+        decision.pop("supersedes_decision_id")
+    state.setdefault("_new_decisions", []).append(decision)
+    state.setdefault("_decision_rows", []).append({
+        **copy.deepcopy(decision), "seq": None, "created_at": _now(),
+        **({"author": copy.deepcopy(context)} if context else {})})
+    state.setdefault("decisions", []).append(decision["decision_id"])
+    if kind in ("applied", "kept"):
+        state.setdefault("in_force", {})[aid] = decision["decision_id"]
+    else:
+        (state.get("in_force") or {}).pop(aid, None)
+    return decision
+
+
 applied_map = _applied_map
+answer_now = _now
 describe_answer = _desc
 last_place_event = _last_place_event
 answer_signature = _sig

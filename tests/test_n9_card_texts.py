@@ -11,6 +11,7 @@ from unittest import mock
 
 import test_contradiction_card as cc
 import test_pause_buttons_short_answers as six
+import db_record  # noqa: E402
 from test_pause_buttons_short_answers import files
 
 core, core_apply, review_pack, transcript = six.core, six.core_apply, six.review_pack, six.transcript
@@ -344,9 +345,7 @@ class T257PlanTests(unittest.TestCase):
         with ao.answer_files() as (jp, md, version):
             case.save(jp, version, option=0)
             core_apply.apply_answers(jp, md)
-            state = review_pack.answers_state(jp)
-            (state.get("undo_snapshots") or {}).pop("r1", None)
-            review_pack._write_answers(jp, state)
+            db_record.set_undo_snapshot(jp, "r1", None)      # снимок отмены — в строке решения (план Р)
             case.save(jp, version, option=1)
             row = plan_rows(jp, md)["r1"]
             self.assertEqual(row["group"], "blocked")
@@ -507,6 +506,18 @@ class T257bPageTests(unittest.TestCase):
           release({rows: [{id: "r1", group: "keep", kind: "kept"}]});
           if (await old !== false) throw Error("старый список принят");
           if (!box.hidden) throw Error("старый список показан");
+        ''')
+
+    def test_late_plan_does_not_replace_labels(self):
+        """O373-3: метки мест для «Применить» — из последнего списка; запоздавший прежний их не подменяет."""
+        self.run_js(r'''
+          globalThis.planLabels = null;
+          const releases = [];
+          api = {plan: () => new Promise(r => releases.push(r)), load: async () => answers};
+          const old = showPlan(), fresh = showPlan();
+          releases[1]({rows: [], labels: {r1: 9}}); await fresh;
+          releases[0]({rows: [], labels: {r1: 3}}); await old;
+          if (!planLabels || planLabels.r1 !== 9) throw Error("метки запоздавшего списка: " + JSON.stringify(planLabels));
         ''')
 
     def test_failed_plan_is_reported_before_apply(self):

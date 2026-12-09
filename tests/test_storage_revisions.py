@@ -22,7 +22,7 @@ def text():
 
 
 def review():
-    return {"review": [{"id": "r1", "status": "open"}], "answers": {}}
+    return {"review": [{"id": "r1", "status": "open"}]}
 
 
 class StorageTests(unittest.TestCase):
@@ -110,12 +110,14 @@ class StorageTests(unittest.TestCase):
         self.assertNotEqual(first_ref["user_id"], second_ref["user_id"])
 
     def test_answers_and_atomic_apply_preserve_authors(self):
-        initial = self.create()
-        versions = {k: initial[k] for k in ("source_revision", "review_revision")}
+        """План Р: ответ — строка review_answers со своим автором (ревизии разбора не создаёт), применение —
+        ревизия с автором применившего."""
+        self.create()
+        sent = self.store.submit_review_answers(self.recording, [{
+            "place_key": "r1", "place_uid": uid(), "pack_version": "20261209000000-abcdef", "card_rev": 1, "card_fp": "{}",
+            "source": "local", "payload": {"kind": "free", "text": "да"}}], uid(), self.ctx)
+        self.assertEqual(self.store.list_revisions(self.recording, "review"), [1])
         r = review()
-        r["answers"]["r1"] = {"text": "да", "author_ref": self.ctx["author_ref"]}
-        second = self.store.commit_change(self.recording, versions, uid(), self.ctx, review=r)
-        self.assertEqual((second["source_revision"], second["review_revision"]), (1, 2))
         other = self.store.create_user("Другой")
         self.store.bind_installation(self.installation, other)
         applier = self.store.capture_context(self.installation, "human")
@@ -123,12 +125,13 @@ class StorageTests(unittest.TestCase):
         t["segments"][0]["words"][0]["w"] = "исправлено"
         r["review"][0]["status"] = "resolved"
         result = self.store.commit_change(
-            self.recording, {"source_revision": 1, "review_revision": 2}, uid(), applier,
+            self.recording, {"source_revision": 1, "review_revision": 1}, uid(), applier,
             transcript=t, review=r)
-        self.assertEqual((result["source_revision"], result["review_revision"]), (2, 3))
-        saved = self.store.get_revision(self.recording, "review", 3)
+        self.assertEqual((result["source_revision"], result["review_revision"]), (2, 2))
+        saved = self.store.get_revision(self.recording, "review", 2)
         self.assertEqual(saved["source_revision"], 2)
-        self.assertEqual(saved["payload"]["answers"]["r1"]["author_ref"]["user_id"], self.user)
+        row = next(x for x in self.store.review_answer_rows(self.recording) if x["answer_id"] == sent["answer_ids"][0])
+        self.assertEqual(row["author_user_id"], self.user)
         self.assertEqual(saved["context"]["author_ref"]["user_id"], other)
         self.assertEqual(self.store.get_revision(self.recording, "transcript", 1)["payload"], text())
 
@@ -228,7 +231,7 @@ class StorageTests(unittest.TestCase):
     def test_snapshot_author_references_must_exist(self):
         self.create()
         r = review()
-        r["answers"]["r1"] = {"author_ref": {"user_id": uid(), "user_name_snapshot": "ник"}}
+        r["review"][0]["author_ref"] = {"user_id": uid(), "user_name_snapshot": "ник"}
         with self.assertRaises(ValueError):
             self.store.commit_change(self.recording, {"source_revision": 1, "review_revision": 1},
                                      uid(), self.ctx, review=r)

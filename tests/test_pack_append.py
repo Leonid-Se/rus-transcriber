@@ -25,6 +25,7 @@ from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
 
 import test_pause_buttons_short_answers as six  # noqa: E402
+import db_record  # noqa: E402
 from test_pause_buttons_short_answers import files  # noqa: E402
 
 core = six.core
@@ -537,11 +538,11 @@ class NeutralPriority(Base):
                     mock.patch.object(core, "_done_json", return_value={"json": str(jp)}):
                 version = core.build_review_pack("demo", items, rebuild=True)["version"]
                 self.assertEqual(ids(jp), expected)
-                review_pack.add_answers(jp, [
+                review_pack.add_answers(jp, db_record.answers_for(jp, [
                     {"id": "r2", "version": version, "text": "вон", "ts": "2026-11-24T10:00:00"},
                     {"id": "r3", "version": version, "text": "тут", "ts": "2026-11-24T10:00:01"},
                     {"id": "r4", "version": version, "text": "тот", "ts": "2026-11-24T10:00:02"},
-                ], "local", trusted_actor="human")
+                ]), "local", trusted_actor="human")
                 report = self.outcomes(self.apply(jp, md))
                 self.assertEqual(set(report), {"r2", "r3", "r4"})
                 outcomes = {aid: row["outcome"] for aid, row in report.items()}

@@ -118,7 +118,7 @@ class ReviewHTTP(unittest.TestCase):
         self.assertIsInstance(json.loads(self.request("api/answers")[1])["heard_ids"], list)
 
     def test_host_origin_token_and_content_type(self):
-        payload = json.dumps({"id": "r1", "version": "v1", "option": 0}).encode()
+        payload = json.dumps(DB.answer_for(self.jp, {"id": "r1", "version": "v1", "option": 0})).encode()
         origin = f"http://127.0.0.1:{self.url.port}"
         self.assertEqual(self.request("api/answers", headers={"Host": "evil.example"})[0], 403)
         self.assertEqual(self.request("api/answer", "POST", payload,
@@ -145,7 +145,8 @@ class ReviewHTTP(unittest.TestCase):
         self.assertEqual(json.loads(data)["heard"], "первый")
         self.assertEqual(json.loads(data)["match"], {"kind": "option", "option": 0})
         self.assertEqual(self.request("api/answers")[1], before)
-        answer = json.dumps({"id": "r1", "version": "v1", "text": "первый", "heard": True}).encode()
+        answer = json.dumps(DB.answer_for(self.jp, {"id": "r1", "version": "v1", "text": "первый",
+                                                    "heard": True})).encode()
         self.assertEqual(self.post("api/answer", answer, **{"Content-Type": "application/json"})[0], 200)
         store = json.loads(self.request("api/answers")[1])
         self.assertEqual(store["answers"]["r1"]["kind"], "option")
@@ -295,6 +296,11 @@ class ReviewHTTP(unittest.TestCase):
         jp = self.jp
         headers = {"Content-Type": "application/json"}
         def post(route, obj):
+            # блок Р: ответ несёт код места показанной карточки, «Применить» — метки мест из списка
+            if route == "api/answer":
+                obj = DB.answer_for(jp, obj)
+            if route == "api/apply":
+                obj = dict(obj, seen=P.places_report(jp)["labels"])
             code, body, _ = self.post(route, json.dumps(obj).encode(), **headers)
             self.assertEqual(code, 200, body)
             return json.loads(body)

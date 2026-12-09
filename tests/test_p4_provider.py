@@ -17,6 +17,7 @@ from unittest import mock
 import llm_provider
 import model_tasks
 import recordings
+import db_record  # noqa: E402
 import storage
 import workflow
 
@@ -601,7 +602,7 @@ class AutonomousWorkflowTests(unittest.TestCase):
                 "segments": segments or [{"start": 0, "end": count, "speaker": "Спикер 1",
                                           "words": [{"w": f"w{i}", "s": i, "e": i + 1} for i in range(count)]}]}
         recordings.commit_worker_result(
-            self.store, data, self.source, root_id, recordings.operation_context(self.store, "model"),
+            self.store, db_record.with_place_uids(data), self.source, root_id, recordings.operation_context(self.store, "model"),
             recording_id=recording_id, operation_id=str(uuid.uuid4()),
             generated_at="2026-01-01T00:00:00Z", document_paths=paths)
         recordings.materialize_recording(self.store, recording_id)

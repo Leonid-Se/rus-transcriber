@@ -57,7 +57,7 @@ def main():
         pd = P.pack_dir(a.json_path)
         store = P.answers_state(a.json_path, {"answers": {}})
         only = {x.strip() for x in a.ids.split(",") if x.strip()}
-        todo = [it for it in man["items"] if (it["id"] in only if only else it["id"] not in store["answers"])]
+        todo = [it for it in man["items"] if (it["id"] in only if only else (store.get("places") or {}).get(it["id"], {}).get("state", "none") == "none")]
         st.set(stage="загрузка распознавания", total=len(todo))
         P._asr()
         _, vname = V.voice()
@@ -89,6 +89,7 @@ def main():
                     V.speak("Не расслышал. Ещё раз.")
                     continue
                 ans = {"id": it["id"], "version": man["version"], "rev": P.card_rev(it), "text": text,
+                       "place_uid": it.get("place_uid"),
                        "audio": str(wav), "heard": True,
                        **({"kind": m["kind"]} if m["kind"] != "option" else {"option": m["option"]})}
                 break

@@ -369,7 +369,11 @@ def repair_plan(store, recording_id):
     review = current["review"]["payload"]
     places = [r for r in review.get("review") or [] if isinstance(r, dict) and r.get("id") in mismatches]
     pack = (review.get("undo") or {}).get("review_pack") or {}
-    applied, snapshots = pack.get("applied_answers") or {}, pack.get("undo_snapshots") or {}
+    import review_answers
+    state = review_answers.pack_state(store, recording_id)
+    # ответ — строка review_answers, а не ревизия разбора (план Р): новый ответ меняет метку ответов записи
+    plan["answer_seq"] = max((r["seq"] for r in state.get("_answer_rows") or []), default=0)
+    applied, snapshots = state.get("applied_answers") or {}, state.get("undo_snapshots") or {}
     in_pack = {it.get("id") for it in (pack.get("manifest") or {}).get("items") or []}
     for aid in sorted(set(mismatches) - {p["id"] for p in places}):
         plan["left"].append({"id": aid, "why": LEFT_NO_PLACE})
@@ -433,6 +437,7 @@ def plan_fingerprint(plan):
     записи входят в отпечаток: ответы, снимки отмены и карточки хранятся в ревизии разбора, и любое их изменение после
     показа плана (даже при тех же местах и словах) — другой план."""
     return {"recording_id": plan["recording_id"], "revisions": plan.get("revisions"),
+            "answer_seq": plan.get("answer_seq"),
             "fix": {aid: sorted(ids) for aid, ids in plan["fix"].items()},
             "reopen": sorted(plan["reopen"]), "cards": sorted(plan["cards"]),
             "left": sorted(row["id"] for row in plan["left"])}
@@ -459,18 +464,21 @@ def _repair_recording(store, recording_id, actor, confirmed=None):
         if not plan["fix"]:
             return out
         initial = recordings.load_recording(store, recording_id)
-        state = recordings.read_review_pack_state(jp)
+        import review_answers
+        state = review_answers.read_pack_state(jp)
         expected = state["_expected_versions"]
         if expected != {"source_revision": initial["source_revision"],
                         "review_revision": initial["review_revision"]}:
             raise storage.Conflict("recording changed while repairing")
-        if confirmed is not None and expected != plan.get("revisions"):
+        seq_now = max((r["seq"] for r in state.get("_answer_rows") or []), default=0)
+        if confirmed is not None and (expected != plan.get("revisions") or seq_now != plan.get("answer_seq")):
             raise PlanChanged(PLAN_CHANGED)      # T270-3: запись изменилась между планом под замком и её чтением
         context = recordings.operation_context(store, actor)
 
         def prepare(spared):
             """Подготовить ревизию ремонта (в черновике, без записи), не трогая места spared."""
             res = {"fixed": [], "reopened": [], "cards": [], "left": []}
+            taken = {}          # снятые ответы: {id: (внесённый ответ, решение в силе)} — для решения reverted
             fix = {aid: ids for aid, ids in plan["fix"].items() if aid not in spared}
             cards = [aid for aid in plan["cards"] if aid not in spared]
             with recordings.operation_scope(store, actor), recordings.answer_draft(jp, initial, state, context) as draft:
@@ -490,6 +498,7 @@ def _repair_recording(store, recording_id, actor, confirmed=None):
                     pack = draft["state"]
                     if isinstance(pack.get("outcome_details"), dict):
                         pack["outcome_details"].pop(aid, None)
+                    taken[aid] = (P.in_force_answer(pack, aid), (pack.get("in_force") or {}).get(aid))
                     res["reopened"].append(aid)
                 if fix:
                     data = T.load(jp)
@@ -512,15 +521,16 @@ def _repair_recording(store, recording_id, actor, confirmed=None):
                 lost = {aid for aid in res["reopened"] if aid in cards and aid not in res["cards"]}
                 if lost:
                     return None, lost
+                # решение reverted (план Р, раздел 4): ответ не правится, только снят. Пишется после новой редакции
+                # карточки — её история берёт внесённый ответ из решения в силе (T270-2)
                 pack = draft["state"]
                 for aid in res["reopened"]:
-                    if aid in res["cards"]:
-                        continue
-                    # карточки места в пакете нет: снятый ответ остаётся ответом пакета, но больше не внесён
-                    for field in ("applied_answers", "undo_snapshots"):
-                        if isinstance(pack.get(field), dict):
-                            pack[field].pop(aid, None)
-                    (pack.get("answers", {}).get(aid) or {}).pop("applied_answer", None)
+                    answer, in_force = taken[aid]
+                    if in_force:
+                        pack.setdefault("in_force", {})[aid] = in_force     # ссылка supersedes на снятое решение
+                    P.new_decision(pack, aid, "reverted", answer=answer, context=context)
+                P.derive(pack)
+                res["decisions"] = draft["state"].get("_new_decisions") or None
                 # пакет не менялся (нет снятых ответов и новых карточек; у записи может не быть пакета вовсе) — его
                 # поля в данных записи уже прежние: слияние с состоянием пакета не нужно
                 res["candidate"] = (recordings.merge_answer_draft(draft["data"], draft["state"])
@@ -548,7 +558,7 @@ def _repair_recording(store, recording_id, actor, confirmed=None):
             if head is None or dict(head) != expected:
                 raise storage.Conflict("recording changed while repairing")
         result = recordings.commit_recording_data(store, recording_id, candidate, expected, context=context,
-                                                  precommit=verify)
+                                                  precommit=verify, decisions=res.get("decisions"))
         out.update(committed=not result.get("unchanged"), source_revision=result["source_revision"],
                    review_revision=result["review_revision"])
         try:

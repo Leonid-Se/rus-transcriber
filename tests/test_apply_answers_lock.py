@@ -128,7 +128,8 @@ class Cleanup(Base):
             with self.assertRaises(Exception):          # закрытое соединение sqlite отказывает на любом запросе
                 opened[0].current_identity()
 
-    def test_unknown_origin_refusal_still_closes_the_connection_once(self):
+    def test_refusal_inside_apply_still_closes_the_connection_once(self):
+        # ответ без автора теперь не отказ, а «ждёт подтверждения» (план Р, раздел 3): отказ — внутри сборки
         import recordings
         with files(data()) as (jp, md, version):
             self.press(jp, version, "Заменить на «тот»", "r4")
@@ -140,9 +141,6 @@ class Cleanup(Base):
                 opened.append(store)
                 return store, binding
 
-            state = review_pack.answers_state(jp, {"answers": {}})
-            forged = {"answers": {aid: {k: v for k, v in a.items() if k not in ("actor_kind", "confirmation_context")}
-                                  for aid, a in state["answers"].items()}}
             closes = []
             real_close = storage.Store.close
 
@@ -150,7 +148,7 @@ class Cleanup(Base):
                 closes.append(1)
                 return real_close(store_self)
 
-            with mock.patch.object(recordings, "open_for_document", side_effect=spy),                     mock.patch.object(storage.Store, "close", counting_close),                     mock.patch.object(review_pack, "answers_state", return_value=forged):
+            with mock.patch.object(recordings, "open_for_document", side_effect=spy),                     mock.patch.object(storage.Store, "close", counting_close),                     mock.patch.object(core_apply, "_apply_locked", side_effect=core_apply.CoreError("отказ")):
                 with self.assertRaises(core_apply.CoreError):
                     core_apply._apply_once(jp, md)
             self.assertEqual(closes, [1])

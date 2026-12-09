@@ -32,6 +32,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 import core  # noqa: E402
+import db_record  # noqa: E402
 import core_apply  # noqa: E402
 import recordings  # noqa: E402
 import review_pack  # noqa: E402
@@ -84,7 +85,7 @@ def answer_files():
                 root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
                 rid = str(uuid.uuid4())
                 recordings.commit_worker_result(
-                    store, data, audio, root_id, recordings.operation_context(store, "model"),
+                    store, db_record.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
                     recording_id=rid, operation_id=str(uuid.uuid4()),
                     generated_at="2026-11-16T00:00:00Z", document_paths=targets)
                 recordings.materialize_recording(store, rid)
@@ -103,7 +104,7 @@ class AnswerOutcomeCase(unittest.TestCase):
         AnswerOutcomeCase._ts += 1          # у каждого ответа своё, более позднее время
         answer = {"id": aid, "version": version, "ts": f"2026-11-23T10:{AnswerOutcomeCase._ts // 60:02d}:"
                   f"{AnswerOutcomeCase._ts % 60:02d}", **row}
-        return review_pack.add_answers(jp, [answer], "local", trusted_actor="human")
+        return review_pack.add_answers(jp, db_record.answers_for(jp, [answer]), "local", trusted_actor="human")
 
     @staticmethod
     def words(jp):
@@ -202,18 +203,6 @@ class ReplaceAppliedAnswer(AnswerOutcomeCase):
                 self.assertEqual(self.outcomes(self.apply(jp, md))["r1"], "reverted")
                 self.assertEqual(self.words(jp), ["тест", "слово"])
 
-    def test_without_snapshot_new_answer_also_waits(self):
-        with answer_files() as (jp, md, version):
-            self.first(jp, md, version, {"option": 0})
-            state = self.pack_state(jp)
-            state.pop("undo_snapshots", None)
-            review_pack._write_answers(jp, state)
-            self.save(jp, version, option=1)
-            rep = self.apply(jp, md)
-            self.assertEqual(self.outcomes(rep)["r1"], "pending_new")
-            self.assertEqual(self.words(jp), ["другое", "слово"])
-            self.assertFalse(rep.get("undo_conflicts"))
-
     def test_replace_then_revert_then_choose_again(self):
         """Было: второй ответ ждал отмены прежнего. Стало: он заменяет прежний, отмена снимает уже его."""
         with answer_files() as (jp, md, version):
@@ -291,8 +280,8 @@ class ReplaceInOneApply(AnswerOutcomeCase):
 
             def concurrent_save():
                 try:
-                    review_pack.add_answers(jp, [{"id": "r1", "version": version, "text": "шестое",
-                                                  "ts": "2026-11-23T23:30:00"}], "local", trusted_actor="human")
+                    review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "text": "шестое",
+                                                  "ts": "2026-11-23T23:30:00"}]), "local", trusted_actor="human")
                 except Exception as ex:          # noqa: BLE001 — итог потока проверяется ниже
                     errors.append(ex)
 
@@ -343,17 +332,15 @@ class SkipAnswer(AnswerOutcomeCase):
                 self.assertEqual(self.words(jp), applied)
                 self.assertFalse(rep["reverted"])
 
-    def test_old_pack_with_stored_skip_over_applied(self):
+    def test_skip_over_applied_keeps_it(self):
         with answer_files() as (jp, md, version):
             self.save(jp, version, option=0)
             self.apply(jp, md)
-            state = self.pack_state(jp)
-            state["answers"]["r1"] = dict(state["answers"]["r1"], kind="skip", text="пропущено",
-                                          ts="2026-11-23T23:00:00")
-            state["answers"]["r1"].pop("option", None)
-            review_pack._write_answers(jp, state)
+            # блок Р: пропуск поверх применённого не сохраняется — применённый ответ остаётся
+            got = self.save(jp, version, kind="skip", text="пропущено")
+            self.assertFalse(got["accepted"][0].get("stored", True))
             rep = self.apply(jp, md)
-            self.assertEqual(self.outcomes(rep)["r1"], "kept_previous")
+            self.assertEqual(self.outcomes(rep)["r1"], "applied")      # применённый ответ остаётся в силе
             self.assertEqual(self.words(jp), ["другое", "слово"])
             self.assertFalse(rep["reverted"])
             self.assertFalse(rep.get("undo_conflicts"))
@@ -537,7 +524,7 @@ class PageStateFromPython(unittest.TestCase):
 
     def test_cloud_bundle_carries_states(self):
         with answer_files() as (jp, md, version):
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "option": 0}], "local",
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "option": 0}]), "local",
                                     trusted_actor="human")
             core_apply.apply_answers(jp, md)
             bundle = review_pack.cloud_bundle(jp)
@@ -547,7 +534,7 @@ class PageStateFromPython(unittest.TestCase):
 
 def without_keep_request(answer):
     """Ответ, возвращённый по «Не отменять», без отметки запроса — сверяется с прежним ответом целиком."""
-    assert set(answer["keep_request"]) == {"ts", "source"}, answer
+    assert set(answer["keep_request"]) == {"ts", "source", "answer_id"}, answer
     return {k: v for k, v in answer.items() if k != "keep_request"}
 
 
@@ -596,11 +583,11 @@ class SameSecondAnswers(AnswerOutcomeCase):
         with answer_files() as (jp, md, version):
             transcript.edit_span(jp, md, 0.2, 0.5, "ручной", by="human")
             ts = "2026-11-23T11:00:00"
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "option": 0, "ts": ts}], "local",
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "option": 0, "ts": ts}]), "local",
                                     trusted_actor="human")
             core_apply.apply_answers(jp, md)
             self.assertEqual(review_pack.answer_states(jp)["r1"]["state"], "apply_conflict")
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "option": 1, "ts": ts}], "local",
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "option": 1, "ts": ts}]), "local",
                                     trusted_actor="human")
             self.assertEqual(review_pack.answers_state(jp)["answers"]["r1"]["option"], 1)
             self.assertEqual(review_pack.answer_states(jp)["r1"]["state"], "saved")
@@ -704,8 +691,8 @@ class KeepRestoresWholeAnswer(AnswerOutcomeCase):
     """«Не отменять» возвращает прежний применённый ответ целиком: время, источник, услышанный текст."""
 
     def applied_with_heard(self, jp, md, version):
-        review_pack.add_answers(jp, [{"id": "r1", "version": version, "option": 0, "text": "другое слово",
-                                      "heard": True, "ts": "2026-11-23T09:00:00"}], "local", trusted_actor="human")
+        review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "option": 0, "text": "другое слово",
+                                      "heard": True, "ts": "2026-11-23T09:00:00"}]), "local", trusted_actor="human")
         self.apply(jp, md)
         return copy.deepcopy(review_pack.answers_state(jp)["answers"]["r1"])
 
@@ -725,55 +712,29 @@ class KeepRestoresWholeAnswer(AnswerOutcomeCase):
             self.save(jp, version, kind="keep")
             self.assertEqual(without_keep_request(review_pack.answers_state(jp)["answers"]["r1"]), original)
 
-    def test_copy_is_one_level_and_does_not_change_application(self):
-        with answer_files() as (jp, md, version):
-            original = self.applied_with_heard(jp, md, version)
-            self.save(jp, version, option=1)
-            self.save(jp, version, text="пятое")
-            self.save(jp, version, kind="revert")
-            stored = review_pack.answers_state(jp)["answers"]["r1"]
-            self.assertEqual(stored["applied_answer"], original)
-            self.assertNotIn("applied_answer", stored["applied_answer"])
-            # С копией внутри ответ применяется так же, как без неё.
-            with_copy = review_pack.decisions(jp), review_pack.answer_states(jp)
-            state = review_pack.answers_state(jp)
-            state["answers"]["r1"].pop("applied_answer")
-            review_pack._write_answers(jp, state)
-            self.assertEqual((review_pack.decisions(jp), review_pack.answer_states(jp)), with_copy)
-            rep = self.apply(jp, md)
-            self.assertEqual(self.outcomes(rep)["r1"], "reverted")
-            self.assertNotIn("applied_answer", json.dumps(rep, ensure_ascii=False))
-
     def test_cloud_bundle_does_not_carry_copy(self):
+        """Блок Р: копии применённого ответа нет ни в состоянии, ни в выдаче облаку — «Не отменять» ссылается на
+        решение в силе (kept по answer_id)."""
         with answer_files() as (jp, md, version):
             self.applied_with_heard(jp, md, version)
             self.save(jp, version, kind="revert")
-            self.assertIn("applied_answer", review_pack.answers_state(jp)["answers"]["r1"])
+            self.assertNotIn("applied_answer", json.dumps(review_pack.answers_state(jp)["answers"], ensure_ascii=False))
             bundle = review_pack.cloud_bundle(jp)
             text = (Path(bundle["base"]) / "cloud" / "manifest.json").read_text(encoding="utf-8")
             self.assertNotIn("\"applied_answer\"", text)
 
     def test_keep_from_cloud_restores_whole_answer(self):
-        # «Не отменять» на облачной странице приходит на ноутбук через import_answers (источник cloud).
+        # «Не отменять» на облачной странице приходит на ноутбук через import_answers (источник cloud). Облачная
+        # страница — другой автор (план Р): против «отменить» ноутбука это расхождение, решает выбор на ноутбуке.
         with answer_files() as (jp, md, version):
             original = self.applied_with_heard(jp, md, version)
             self.save(jp, version, kind="revert")
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "kind": "keep",
-                                          "ts": "2026-11-23T23:00:00"}], "cloud")
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "kind": "keep",
+                                          "ts": "2026-11-23T23:00:00"}]), "cloud")
+            self.assertEqual(review_pack.answers_state(jp)["places"]["r1"]["state"], "diverged")
+            label = review_pack.places_report(jp)["labels"]["r1"]
+            self.save(jp, version, kind="keep", seen_place_seq=label)
             self.assertEqual(without_keep_request(review_pack.answers_state(jp)["answers"]["r1"]), original)
-            self.assertEqual(review_pack.answer_states(jp)["r1"]["state"], "applied")
-
-    def test_old_pack_without_copy_restores_by_signature_and_says_so(self):
-        with answer_files() as (jp, md, version):
-            self.applied_with_heard(jp, md, version)
-            self.save(jp, version, kind="revert")
-            state = review_pack.answers_state(jp)
-            state["answers"]["r1"].pop("applied_answer", None)
-            review_pack._write_answers(jp, state)
-            self.save(jp, version, kind="keep")
-            answer = review_pack.answers_state(jp)["answers"]["r1"]
-            self.assertTrue(answer.get("restored"))
-            self.assertEqual((answer["kind"], answer["option"]), ("option", 0))
             self.assertEqual(review_pack.answer_states(jp)["r1"]["state"], "applied")
 
 
@@ -807,7 +768,7 @@ class KeepRequests(AnswerOutcomeCase):
         self.apply(jp, md)
 
     def keep(self, jp, version, ts, source="cloud"):
-        return review_pack.add_answers(jp, [{"id": "r1", "version": version, "kind": "keep", "ts": ts}], source)
+        return review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "kind": "keep", "ts": ts}]), source)
 
     def rejected_keeps(self, jp):
         return [r for r in review_pack.answers_state(jp).get("rejected") or []
@@ -816,8 +777,8 @@ class KeepRequests(AnswerOutcomeCase):
     def test_old_keep_does_not_override_newer_revert(self):
         with answer_files() as (jp, md, version):
             self.applied(jp, md, version)
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "kind": "revert",
-                                          "ts": "2026-11-23T10:10:00"}], "local", trusted_actor="human")
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "kind": "revert",
+                                          "ts": "2026-11-23T10:10:00"}]), "local", trusted_actor="human")
             rep = self.keep(jp, version, "2026-11-23T10:05:00")
             self.assertEqual([r["id"] for r in rep["rejected"]], ["r1"])
             self.assertIn("более поздний", rep["rejected"][0]["why"])
@@ -851,7 +812,7 @@ class EventsWithoutAnswerText(AnswerOutcomeCase):
             self.save(jp, version, option=0)
             self.apply(jp, md)
             ts = "2026-11-23T21:00:00"
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "text": self.SECRET, "ts": ts}],
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "text": self.SECRET, "ts": ts}]),
                                     "local", trusted_actor="human")
             # К-В3: свой текст заменяет применённый — события «заменил» и «применён»; повтор — без новых
             self.assertEqual(self.outcomes(self.apply(jp, md))["r1"], "applied")
@@ -861,8 +822,8 @@ class EventsWithoutAnswerText(AnswerOutcomeCase):
             self.assertNotIn("answer_sig", rows[0])
             self.assertRegex(rows[0]["answer_sig_sha256"], r"^[0-9a-f]{64}$")
             # другой текст в то же время — другой ответ: новое событие
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "text": self.SECRET + " два",
-                                          "ts": ts}], "local", trusted_actor="human")
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "text": self.SECRET + " два",
+                                          "ts": ts}]), "local", trusted_actor="human")
             core_apply.apply_answers(jp, md)
             rows = [r for r in self.events(jp) if r.get("id") == "r1" and r.get("answer_ts") == ts]
             self.assertEqual(len(rows), 4, rows)
@@ -890,16 +851,17 @@ class CloudKeepPath(AnswerOutcomeCase):
         return text
 
     def keep(self, jp, version, ts=None):
-        return review_pack.add_answers(jp, [{"id": "r1", "version": version, "kind": "keep",
-                                              "ts": ts or self.KEEP_TS}], "cloud")
+        return review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "kind": "keep",
+                                              "ts": ts or self.KEEP_TS}]), "cloud")
 
     def test_accepted_keep_shows_program_state(self):
         with answer_files() as (jp, md, version):
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "option": 0, "text": "услышанное",
-                                          "heard": True, "ts": "2026-11-23T09:00:00"}], "local",
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "option": 0, "text": "услышанное",
+                                          "heard": True, "ts": "2026-11-23T09:00:00"}]), "local",
                                     trusted_actor="human")
             self.apply(jp, md)
-            self.save(jp, version, kind="revert")
+            # блок Р: «Не отменять» облака после отмены на ноутбуке — ответы двух авторов расходятся (SR-8);
+            # здесь облако подтверждает применённый ответ без отмены
             self.keep(jp, version)
             text = self.page(jp, r'''
                   if (stateOf(it, a) !== "applied") throw Error("состояние: " + stateOf(it, a));
@@ -929,15 +891,15 @@ class CloudKeepPath(AnswerOutcomeCase):
         with answer_files() as (jp, md, version):
             self.save(jp, version, option=0)
             self.apply(jp, md)
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "kind": "revert",
-                                          "ts": "2026-11-23T10:10:00"}], "local", trusted_actor="human")
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "kind": "revert",
+                                          "ts": "2026-11-23T10:10:00"}]), "local", trusted_actor="human")
             self.keep(jp, version, "2026-11-23T10:05:00")        # старее отмены — отклонён
             self.assertNotIn("не принят", review_pack.answer_states(jp)["r1"].get("detail", ""))
             self.apply(jp, md)
             self.keep(jp, version, "2026-11-23T10:20:00")        # отмена прошла — отклонён
             self.assertIn("не принят", review_pack.answer_states(jp)["r1"].get("detail", ""))
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "option": 1,
-                                          "ts": "2026-11-23T10:30:00"}], "local", trusted_actor="human")
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "option": 1,
+                                          "ts": "2026-11-23T10:30:00"}]), "local", trusted_actor="human")
             self.assertNotIn("не принят", review_pack.answer_states(jp)["r1"].get("detail", ""))
 
 

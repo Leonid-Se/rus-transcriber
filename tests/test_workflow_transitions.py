@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 import core
+import db_record  # noqa: E402
 import recordings
 import storage
 import workflow
@@ -119,8 +120,8 @@ class WorkflowTransitionTests(unittest.TestCase):
             root_id, paths = recordings.prepare_new_layout(self.store, layout["root"], layout["paths"])
             ident = str(uuid.uuid4())
             recordings.commit_worker_result(
-                self.store, {"file": str(other), "duration": "00:00:01", "speakers": [], "quality": {},
-                             "review": [], "review_done": False, "segments": []},
+                self.store, db_record.with_place_uids({"file": str(other), "duration": "00:00:01", "speakers": [], "quality": {},
+                             "review": [], "review_done": False, "segments": []}),
                 other, root_id, recordings.operation_context(self.store, "model"), recording_id=ident,
                 operation_id=str(uuid.uuid4()), generated_at="2026-01-01T00:00:00Z", document_paths=paths)
             with self.store._transaction():

@@ -126,6 +126,10 @@ def answers_payload(json_path):
         # SQLite (Х1): события карточек странице не нужны, а у таблицы событий нет предела 2000
         store.pop("interaction_events", None)
         store.pop("interaction_events_dropped", None)
+    # блок Р: исход каждого места (готово, расхождение, ждёт подтверждения), ответы и метка — для показа и выбора
+    store["places"] = {aid: P.place_summary(place) for aid, place in (store.get("places") or {}).items()}
+    for key in [k for k in store if k.startswith("_") and k != "_expected_versions"] + ["decisions", "in_force"]:
+        store.pop(key, None)
     return store
 
 
@@ -266,7 +270,7 @@ def _free_dry(json_path, markdown, aid, answer, restored):
     if restored is None:
         return P.apply_free(json_path, markdown, {aid: answer}, dry_run=True)
     import recordings
-    state = recordings.read_review_pack_state(json_path)
+    state = P.read_pack_state(json_path)
     with recordings.answer_draft(json_path, restored, state, {}):
         return P.apply_free(json_path, markdown, {aid: answer}, dry_run=True)
 
@@ -306,8 +310,13 @@ def apply_plan(json_path, markdown):
             return applied.get(aid) != P._sig(store["answers"][aid])
         return state in PLAN_WAITING or (state in PLAN_RETRY and aid in retry)
     waiting = [it["id"] for it in man.get("items") or [] if listed(it["id"])]
+    # блок Р: метки всех мест — страница передаёт их обратно в api/apply (OR-1); спорное и ждущее место — в списке
+    # с причиной, хотя выбранного ответа у него нет (SR-8)
+    labels = {aid: place["place_seq"] for aid, place in (store.get("places") or {}).items()}
+    disputed = [{"id": aid, "group": "blocked", "why": P.place_skip_why(place["state"]), "state": place["state"]}
+                for aid, place in (store.get("places") or {}).items() if P.place_skip_why(place["state"])]
     if not waiting:
-        return {"rows": []}
+        return {"rows": disputed, "labels": labels}
     data = T.load(json_path)
     priority_context = vocab.priority_context(data)
     places = {r.get("id"): r for r in data.get("review") or []}
@@ -410,7 +419,14 @@ def apply_plan(json_path, markdown):
             near = [o for o in mine if o != r["id"] and mine[o] & windows.get(r["id"], set())]
             if near:
                 r["near"] = near
-    return {"rows": rows}
+    return {"rows": rows + disputed, "labels": labels}
+
+
+def _is_uuid(value):
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value.lower()
+    except ValueError:
+        return False
 
 
 def _clip_rel(rel):
@@ -819,10 +835,13 @@ def main():
                         return self._send(400, {"error": "версия пакета изменилась"})
                     if not a.markdown:
                         return self._send(400, {"error": "путь к Markdown не указан; запустите страницу через review-page"})
+                    seen = obj.get("seen")
+                    if not isinstance(seen, dict) or any(type(v) is not int for v in seen.values()):
+                        return self._send(400, {"error": "нет меток мест: обновите список перед «Применить»"})
                     import core
                     import core_apply
                     with lock:
-                        rep = core_apply.apply_answers(a.json_path, a.markdown)
+                        rep = core_apply.apply_answers(a.json_path, a.markdown, seen=seen)
                         # Н-9, PR В: слова места изменились — по месту сразу новая редакция карточки
                         rep = core.refresh_unapplicable_cards(a.json_path, rep)
                     return self._send(200, rep)
@@ -832,8 +851,12 @@ def main():
                         return self._send(400, {"error": "ожидается объект ответа"})
                     # Браузер не должен указывать произвольный путь к аудиофайлу.
                     ans.pop("audio", None)
+                    submit_id = ans.pop("submit_id", None)      # ключ нажатия (план Р, 2.3): повтор — прежний итог
+                    if submit_id is not None and not _is_uuid(submit_id):
+                        return self._send(400, {"error": "неверный ключ отправки"})
                     with lock:
-                        rep = P.add_answers(a.json_path, [ans], "local", trusted_actor="human")
+                        rep = P.add_answers(a.json_path, [ans], "local", trusted_actor="human",
+                                            submission_id=submit_id)
                     return self._send(200, rep)
                 if u == "api/event":
                     event = json.loads(body.decode("utf-8"))

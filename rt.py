@@ -311,6 +311,9 @@ def build():
     rb = sub.add_parser("review-build"); rb.add_argument("job"); rb.add_argument("--items", help="JSON-файл с вопросами; без него — нейтральные карточки"); rb.add_argument("--rebuild", action="store_true", help="полная пересборка вместо дописывания порции"); rb.add_argument("--minutes", help="порция по минутам: число от 5 или recommended; без него — все открытые места")
     rp = sub.add_parser("review-page"); rp.add_argument("job"); rp.add_argument("--port", type=int, default=8765)
     ra = sub.add_parser("review-apply"); ra.add_argument("job")
+    ra.add_argument("--seen", help="JSON-файл из rt review-answers --json: место, чья метка изменилась, не применяется")
+    rq = sub.add_parser("review-answers", help="ответы по местам пакета: состояние, ответы, метки")
+    rq.add_argument("job"); rq.add_argument("--json", action="store_true")
     cc = sub.add_parser("conspect-confirm"); cc.add_argument("job"); cc.add_argument("--name", default="конспект")
     ce = sub.add_parser("conspect-export", help="Выгрузить сохранённую свёртку")
     ce.add_argument("ident", help="ID свёртки или ID записи, если задано --name")
@@ -512,7 +515,19 @@ def run(a):
     elif c == "review-page":
         out(core.start_review_page(a.job, a.port))
     elif c == "review-apply":
-        out(core.with_card_order(a.job, core.apply_answers(a.job)))
+        seen = None
+        if a.seen:
+            data = json.loads(Path(a.seen).read_text(encoding="utf-8-sig"))
+            seen = data.get("labels") if isinstance(data, dict) and "labels" in data else data
+            if not isinstance(seen, dict) or any(type(v) is not int for v in seen.values()):
+                raise core.CoreError("--seen: нужен JSON из rt review-answers --json или {rN: метка}")
+        out(core.with_card_order(a.job, core.apply_answers(a.job, actor="human", seen=seen)))
+    elif c == "review-answers":
+        rep = core.review_answers_report(a.job)
+        if a.json:
+            out(rep)
+        else:
+            print(core.review_answers_text(rep))
     elif c == "conspect-confirm":
         snapshot = core.describe_conspect_confirmation(a.job, a.name)
         return gated("Подтверждение проверки конспекта", [f"Конспект: {a.name}", f"Задача: {a.job}",

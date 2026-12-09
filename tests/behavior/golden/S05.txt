@@ -21,10 +21,10 @@
 
 ## Ответы человека
 
-r1 — свой текст из двух слов «вот шли»: {"accepted": [{"answer": "свой ответ: вот шли", "id": "r1", "kind": "free"}], "answered": 1, "conflicts": [], "free": [{"id": "r1", "text": "вот шли"}], "rejected": [], "total": 4}
-r2 — вариант 2 (два слова вместо одного): {"accepted": [{"answer": "2: вчера вечером", "id": "r2", "kind": "option"}], "answered": 2, "conflicts": [], "free": [], "rejected": [], "total": 4}
-r3 — вариант 1: {"accepted": [{"answer": "1: ладно", "id": "r3", "kind": "option"}], "answered": 3, "conflicts": [], "free": [], "rejected": [], "total": 4}
-r4 — вариант 1: {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 4, "conflicts": [], "free": [], "rejected": [], "total": 4}
+r1 — свой текст из двух слов «вот шли»: {"accepted": [{"answer": "свой ответ: вот шли", "id": "r1", "kind": "free"}], "answered": 1, "conflicts": [], "free": [{"id": "r1", "text": "вот шли"}], "rejected": [], "submission_id": "<id>", "total": 4}
+r2 — вариант 2 (два слова вместо одного): {"accepted": [{"answer": "2: вчера вечером", "id": "r2", "kind": "option"}], "answered": 2, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 4}
+r3 — вариант 1: {"accepted": [{"answer": "1: ладно", "id": "r3", "kind": "option"}], "answered": 3, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 4}
+r4 — вариант 1: {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 4, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 4}
 
 ## Правки между сборкой и «Применить»
 
@@ -94,7 +94,7 @@ r4 (карточка 4): applied — ответ применён к стеног
 ## Вторая запись: карточка r4 собрана по версии стенограммы, которой нет в базе (AMD-3), слова те же
 
 card_conditions: {"r4": {"cannot_apply": true, "place_open": true}}
-r4 — вариант 1: {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "total": 1}
+r4 — вариант 1: {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 1}
 предпросмотр (answer_guard): программа не смогла сверить эту карточку с нынешними словами места — ответ здесь не внести. Скажите Claude: «дособери карточки» — вопрос обновится
 
 ## «Применить» при недоступной исходной версии
@@ -132,7 +132,7 @@ card_conditions: {"r4": {"cannot_apply": false, "place_open": true}}
    варианты: 1) завтра; 2) как есть
    реплика: Анна: до ⟦завтро⟧
    клип: 4.6 с, место 1.9–2.6 с клипа
-r4 — вариант 1 на новой редакции: {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "total": 1}
+r4 — вариант 1 на новой редакции: {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 1}
 
 ## «Применить» после дособирания
 

@@ -21,10 +21,10 @@
 
 ## Решения человека: r1 — вариант «шли»; соседние места r2, r3 и пропуск r5 — свой текст
 
-r1: {"accepted": [{"answer": "2: шли", "id": "r1", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "total": 4}
-r2 «вчера вечером.»: {"accepted": [{"answer": "свой ответ: вчера вечером.", "id": "r2", "kind": "free"}], "answered": 2, "conflicts": [], "free": [{"id": "r2", "text": "вчера вечером."}], "rejected": [], "total": 4}
-r3 «Ну ладно»: {"accepted": [{"answer": "свой ответ: Борис: ну ладно", "id": "r3", "kind": "free"}], "answered": 3, "conflicts": [], "free": [{"id": "r3", "text": "Борис: ну ладно"}], "rejected": [], "total": 4}
-r5 «Борис: Вот.Ну» (без пробела после точки): {"accepted": [{"answer": "свой ответ: Борис: Вот.Ну", "id": "r5", "kind": "free"}], "answered": 4, "conflicts": [], "free": [{"id": "r5", "text": "Борис: Вот.Ну"}], "rejected": [], "total": 4}
+r1: {"accepted": [{"answer": "2: шли", "id": "r1", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 4}
+r2 «вчера вечером.»: {"accepted": [{"answer": "свой ответ: вчера вечером.", "id": "r2", "kind": "free"}], "answered": 2, "conflicts": [], "free": [{"id": "r2", "text": "вчера вечером."}], "rejected": [], "submission_id": "<id>", "total": 4}
+r3 «Ну ладно»: {"accepted": [{"answer": "свой ответ: Борис: ну ладно", "id": "r3", "kind": "free"}], "answered": 3, "conflicts": [], "free": [{"id": "r3", "text": "Борис: ну ладно"}], "rejected": [], "submission_id": "<id>", "total": 4}
+r5 «Борис: Вот.Ну» (без пробела после точки): {"accepted": [{"answer": "свой ответ: Борис: Вот.Ну", "id": "r5", "kind": "free"}], "answered": 4, "conflicts": [], "free": [{"id": "r5", "text": "Борис: Вот.Ну"}], "rejected": [], "submission_id": "<id>", "total": 4}
 
 ## «Применить»
 
@@ -101,7 +101,7 @@ r5 (карточка 4): applied — ответ применён к стеног
 
 ## Человек на карточке противоречия: «Оставить подтверждённое» → «Применить»
 
-{"accepted": [{"answer": "1: Оставить подтверждённое: «шли» (человек, карточкой r1, <дата время>)", "id": "r6", "kind": "option"}], "answered": 5, "conflicts": [], "free": [], "rejected": [], "total": 5}
+{"accepted": [{"answer": "1: Оставить подтверждённое: «шли» (человек, карточкой r1, <дата время>)", "id": "r6", "kind": "option"}], "answered": 5, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 5}
 r1 (карточка 1): applied — ответ применён к стенограмме
 r2 (карточка 2): applied — ответ применён к стенограмме
 r3 (карточка 3): applied — ответ применён к стенограмме

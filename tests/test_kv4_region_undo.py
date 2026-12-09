@@ -498,18 +498,21 @@ class RollbackInDatabase(base.AnswerOutcomeCase):
 
 
 class ConfirmedThenUndoKeepsNeighbour(fcb.Base):
-    """Ф234-10 (вторая приёмка #234): ответ внесён с пометкой «проверить» (К-23: ноутбук и облако расходились),
-    затем внесён ответ на другое место той же реплики, затем человек подтвердил первый и отменил его. До К-В4 отмена
-    возвращала реплику целиком и молча снимала второй внесённый ответ; теперь — только свои слова."""
+    """Ф234-10 (вторая приёмка #234): ноутбук и облако расходились, внесён ответ на другое место той же реплики,
+    затем человек выбрал ответ первого (план Р: выбор вместо прежней пометки «проверить» К-23) и отменил его. До
+    К-В4 отмена возвращала реплику целиком и молча снимала второй внесённый ответ; теперь — только свои слова."""
 
     def test_undo_of_confirmed_answer_keeps_other_place_of_same_reply(self):
         with fcb.files() as (jp, md, version):
             rep = fcb.ConflictOfLaptopAndCloud.conflicted(self, jp, md, version)        # r4: «та» → «тот»
-            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied_check", rep.get("outcomes"))
+            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "diverged", rep.get("outcomes"))
             self.press(jp, version, "«дальнейшем»", "r3")                               # та же реплика, r3
             rep = self.apply(jp, md)
             self.assertEqual(self.outcomes(rep)["r3"]["outcome"], "applied", rep.get("outcomes"))
-            self.press(jp, version, fcb.REPLACE, "r4")                                  # подтверждение r4
+            label = review_pack.places_report(jp)["labels"]["r4"]
+            review_pack.add_answers(jp, DB.answers_for(jp, [{                     # выбор человека на r4
+                "id": "r4", "version": version, "option": fcb.ConflictOfLaptopAndCloud.option(self, jp, "r4", fcb.REPLACE),
+                "seen_place_seq": label}]), "local", trusted_actor="human")
             rep = self.apply(jp, md)
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied", rep.get("outcomes"))
             self.assertEqual(len(transcript.load(jp)["segments"]), 1, "r3 и r4 — в одной реплике")

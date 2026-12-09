@@ -22,7 +22,13 @@ def _merge_free_reports(parts):
     return merged
 
 
-def apply_answers(jp, md):
+# Метки мест изменились, пока собирался черновик «Применить» (план Р, OR-1): транзакция отказывает, сборка — заново.
+LABELS_CHANGED = "review answers changed while applying"
+APPLY_RETRIES = 3
+ANSWERS_CHANGING = "Ответы меняются прямо сейчас — нажмите «Применить» ещё раз"
+
+
+def apply_answers(jp, md, *, actor="human", seen=None):
     """Применить ответы к указанной паре файлов готовой задачи.
 
     После применения (и после фиксации в sqlite) карточки ответов с исходом applied_open получают новую
@@ -31,8 +37,21 @@ def apply_answers(jp, md):
     замок ответов пакета — без вложения.
 
     Применение держит `conspect.write_lock`. При записи сверяются ожидаемые ревизии, чтобы изменения из другой
-    операции сохранились. Проигравшая операция получает `storage.Conflict`."""
-    report = _apply_once(jp, md)
+    операции сохранились. Проигравшая операция получает `storage.Conflict`.
+
+    actor — вид автора решения (план Р, SV-6): страница и rt — human (пользователь установки), MCP — model.
+    seen {rN: метка} — метки мест, которые видел вход: место с другой меткой не применяется. Пока собирается
+    черновик, ответ может прийти: тогда запись отказывает и черновик собирается заново, до APPLY_RETRIES раз."""
+    import storage
+    for _ in range(APPLY_RETRIES):
+        try:
+            report = _apply_once(jp, md, actor=actor, seen=seen)
+            break
+        except storage.Conflict as ex:
+            if str(ex) != LABELS_CHANGED:
+                raise
+    else:
+        raise CoreError(ANSWERS_CHANGING)
     return _replace_open_cards(jp, report)
 
 
@@ -107,36 +126,28 @@ def refresh_unapplicable_cards(jp, report):
     return report
 
 
-def _apply_once(jp, md):
+def _place_labels(state):
+    """{rN: place_seq} всех мест пакета по состоянию — метки, взятые при сборке черновика (OR-1)."""
+    return {aid: place["place_seq"] for aid, place in (state.get("places") or {}).items()}
+
+
+def _apply_once(jp, md, *, actor="human", seen=None):
     import conspect
+    import storage
     import recordings
     import review_answers
     import review_pack
     store, binding = recordings.open_for_document(jp)
-    try:      # соединение закрывается и при исключении до основного try
-        state = review_pack.answers_state(jp, {"answers": {}})
-        applied = review_answers.applied_map(state)
-        # Р-4: ответ с пометкой переноса «место уже решено» (только событие legacy_import/already_decided) не
-        # применяется (review_pack.decisions) и подтверждения не ждёт; любой другой ответ без автора — как прежде
-        if any(answer.get("kind") not in ("skip", "repeat") and
-               applied.get(aid) != review_answers.answer_signature(answer) and
-               answer.get("actor_kind") != "human" and
-               (answer.get("confirmation_context") or {}).get("actor_kind") != "human" and
-               not review_pack.legacy_decided(state, aid, answer)
-               for aid, answer in state.get("answers", {}).items()):
-            raise CoreError("Ответ неизвестного происхождения нельзя применять как человеческий; "
-                            "необходимо явное подтверждение")
-    except BaseException:
-        store.close()
-        raise
     try:
         with conspect.write_lock(jp):
             import transcript
             initial = recordings.load_recording(store, binding["recording_id"])
-            state = recordings.read_review_pack_state(jp)
+            # то же соединение, без второго; место, чья метка изменилась после просмотра, не входит (OR-1)
+            state = review_answers.pack_state(store, binding["recording_id"], seen=seen)
             expected = state["_expected_versions"]
-            context = recordings.operation_context(store, "human")
+            context = recordings.operation_context(store, actor)
             manifest = state.get("manifest") or {}
+            labels = _place_labels(state)
             source = _answer_source_snapshot(store, binding["recording_id"], manifest)
             sources = _answer_item_sources(store, binding["recording_id"], manifest)
             guard = _answer_revision_conflicts(initial, manifest, state, source, sources=sources)
@@ -148,10 +159,11 @@ def _apply_once(jp, md):
                 draft["revision_conflicts"] = {**anchors, **guard}
                 report = _apply_locked(jp, md)
                 candidate = recordings.merge_answer_draft(draft["data"], draft["state"])
-            if candidate == initial:
+                decisions = draft["state"].get("_new_decisions") or None
+            _skipped_places(report, state, labels)
+            if candidate == initial and not decisions:
                 return _answers_synced(store, binding["recording_id"], jp, report)
             def verify_guard(transaction_store):
-                import storage
                 head = recordings.recording_head(transaction_store, binding["recording_id"])
                 if head is None or dict(head) != expected:
                     raise storage.Conflict("recording changed while applying answers")
@@ -161,10 +173,19 @@ def _apply_once(jp, md):
                 originals = _answer_item_sources(transaction_store, binding["recording_id"], manifest)
                 if _answer_revision_conflicts(current, manifest, state, original, sources=originals) != guard:
                     raise storage.Conflict("answer source changed while applying answers")
+                rows = transaction_store.review_answer_rows(binding["recording_id"])
+                if any(review_pack.place_seq(rows, item) != labels.get(item.get("id"))
+                       for item in manifest.get("items") or []):
+                    raise storage.Conflict(LABELS_CHANGED)     # пришёл ответ, пока собирался черновик (OR-1)
 
-            result = recordings.commit_recording_data(
-                store, binding["recording_id"], candidate, expected,
-                context=context, precommit=verify_guard)
+            try:
+                result = recordings.commit_recording_data(
+                    store, binding["recording_id"], candidate, expected,
+                    context=context, precommit=verify_guard, decisions=decisions)
+            except storage.Conflict as ex:
+                if str(ex) == storage.REVIEW_ROWS_CHANGED:
+                    raise storage.Conflict(LABELS_CHANGED) from ex
+                raise
             if result.get("unchanged"):     # commit ничего не записал: как при candidate == initial
                 return _answers_synced(store, binding["recording_id"], jp, report)
             completed = recordings.materialize_recording(store, binding["recording_id"])
@@ -172,6 +193,26 @@ def _apply_once(jp, md):
             return _answers_refreshed(store, binding["recording_id"], jp, report)
     finally:
         store.close()
+
+
+def _skipped_places(report, state, labels):
+    """Места, которые «Применить» пропустило по исходу (расхождение, ждёт подтверждения, метка изменилась после
+    просмотра) — в отчёт строкой с номером и причиной (SV-3: выводится из того же чтения, что черновик)."""
+    import review_pack
+    numbers = review_pack.card_order(state.get("manifest"))
+    rows = []
+    for aid, place in sorted((state.get("places") or {}).items(), key=lambda pair: numbers.get(pair[0]) or 0):
+        outcome = ("place_changed" if aid in (state.get("_skip") or ()) and place["state"] == review_pack.PLACE_READY
+                   else "diverged" if place["state"] == review_pack.PLACE_DIVERGED
+                   else "waiting_confirmation" if place["state"] == review_pack.PLACE_WAITING else None)
+        if outcome:
+            rows.append({"id": aid, "card": numbers.get(aid), "outcome": outcome,
+                         "why": review_pack.OUTCOME_REASONS[outcome]})
+    if rows:
+        report["skipped_places"] = rows
+        report["outcomes"] = sorted((report.get("outcomes") or []) + rows,
+                                    key=lambda row: (row.get("card") or 0, row["id"]))
+    return report
 
 
 def _answers_synced(store, recording_id, jp, report):
@@ -257,11 +298,11 @@ def _apply_locked(jp, md, revision_conflicts=None):
         revision_conflicts = draft.get("revision_conflicts")
     revision_conflicts = dict(revision_conflicts or {})
     import freeform
+    # «Не отменять» (план Р, 2.2): решение kept по строке keep — применённый ответ остаётся
+    kept_places = P.mark_kept(jp)
     state_before = P.answers_state(jp, {"answers": {}})
     applied_before = review_answers.applied_map(state_before)
-    # места, где ответы ноутбука и облака расходились (К-23): применённый более поздний ответ ждёт проверки
-    conflicted = {c.get("id") for c in state_before.get("conflicts") or []}
-    conflict_was = {c.get("id"): c.get("was") for c in state_before.get("conflicts") or []}
+    # Расходящиеся ответы места (бывший К-23) «Применить» пропускает целиком (раздел 3): их нет в answers.
     decisions, rep = P.decisions(jp)
     free = P.free_answers(jp)
     # К-В3: свой текст поверх применённого — только вместе со снятием прежнего (replace), иначе правка легла бы
@@ -436,7 +477,7 @@ def _apply_locked(jp, md, revision_conflicts=None):
     human_after = set(rep.get("human_after") or [])
     for aid in requested_ids:
         if aid in successful:
-            checked = aid in human_after or (aid in free and aid in conflicted)
+            checked = aid in human_after
             outcomes[aid] = "reverted" if aid in undone else "applied_check" if checked else "applied"
         elif aid in revision_conflicts:
             outcomes[aid] = "apply_conflict"
@@ -540,12 +581,6 @@ def _apply_locked(jp, md, revision_conflicts=None):
     manifest_now = P.manifest(jp) or {}
     items_now = {item.get("id"): item for item in manifest_now.get("items") or []}
     for aid in stored:
-        if outcomes[aid] == "applied_check":
-            was = conflict_was.get(aid)
-            add_detail(aid, "раньше на это место был другой ответ" +
-                       (f" ({review_answers.describe_answer(was, items_now[aid])})" if was and aid in items_now else "") +
-                       "; ответы ноутбука и облака расходились")
-    for aid in stored:
         if outcomes[aid] == "applied_open":
             note = (places_now.get(aid) or {}).get("note") or ""
             add_detail(aid, "слова интервала изменились после ответа" if "нужна новая проверка" in note else
@@ -586,6 +621,8 @@ def _apply_locked(jp, md, revision_conflicts=None):
         return out
 
     rep["outcomes"] = [row(aid) for aid in sorted(stored, key=lambda x: (states[x]["card"] or 0, x))]
+    if kept_places:
+        rep["kept_answers"] = kept_places
     # уточнения — под карточку в черновике записи
     P.remember_outcome_details(jp, {aid: (stored[aid].get("ts"), stored[aid].get("source"),
                                           [text for text in fresh[aid] if text != P.OUTCOME_REASONS[outcomes[aid]]])

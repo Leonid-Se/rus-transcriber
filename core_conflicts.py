@@ -1667,8 +1667,39 @@ def sync_recording_documents(recording_id):
         store.close()
 
 
+def _unconfirmed_targets(state, answer_ids):
+    """Адреса подтверждения (план Р, OR-7): answer_id ответа без автора или «rN» (номер места — программа сама находит
+    его единственный неподтверждённый ответ). Один вызов — не больше одного ответа на место.
+    -> [(rN, строка ответа)]"""
+    import review_pack
+    numbers = review_pack.card_order(state.get("manifest"))
+    rows = {r["answer_id"]: r for r in state.get("_answer_rows") or []}
+    out, places = [], set()
+    for ident in answer_ids:
+        place = (state.get("places") or {}).get(ident)
+        if place is not None:
+            waiting = place.get("unconfirmed") or []
+            if len(waiting) > 1:
+                raise core.CoreError(f"на №{numbers.get(ident, '?')} два ответа без автора — подтвердите один")
+            if not waiting:
+                raise core.CoreError(f"на №{numbers.get(ident, '?')} нет ответа, ждущего подтверждения")
+            ident = waiting[0]
+        row = rows.get(ident)
+        aid = row["place_key"] if row else None
+        if row is None or ident not in ((state.get("places") or {}).get(aid) or {}).get("unconfirmed", []):
+            if row is not None and ((state.get("places") or {}).get(aid) or {}).get("state") == review_pack.PLACE_DIVERGED:
+                raise core.CoreError("ответы на это место расходятся — выберите ответ в локальной карточке")
+            raise core.CoreError("ответ отсутствует, уже подтверждён или имеет человеческое происхождение")
+        if aid in places:
+            raise core.CoreError(f"на №{numbers.get(aid, '?')} два ответа без автора — подтвердите один")
+        places.add(aid)
+        out.append((aid, row))
+    return out
+
+
 def prepare_answer_confirmation(recording_id, answer_ids):
-    """Снимок и точное содержимое ответов для явного подтверждения человеком."""
+    """Снимок и точное содержимое ответов для явного подтверждения человеком. answer_ids — answer_id ответов без
+    автора или номера мест «rN» (по одному ответу на место)."""
     import recordings
     import review_pack
     import unicodedata
@@ -1681,19 +1712,15 @@ def prepare_answer_confirmation(recording_id, answer_ids):
         store.current_identity()
         binding = recordings.document_binding(store, recording_id)
         path = binding["root"] / binding["paths"]["json"]
-        state = recordings.read_review_pack_state(path)
+        import review_answers
+        state = review_answers.read_pack_state(path)
         manifest = state.get("manifest") or {}
         items = {item["id"]: item for item in manifest.get("items") or []}
-        applied = review_pack._applied_map(state)
-        conflicted = {item.get("id") for item in state.get("conflicts") or []}
         lines, numbers = [], review_pack.card_order(manifest)
-        for ident in answer_ids:
-            answer = state["answers"].get(ident)
+        targets = _unconfirmed_targets(state, answer_ids)
+        for ident, row in targets:
+            answer = review_pack.row_answer(row)
             item = items.get(ident)
-            if not answer or not item or answer.get("actor_kind") == "human":
-                raise core.CoreError("ответ отсутствует или уже имеет человеческое происхождение")
-            if ident in conflicted or ident in applied:
-                raise core.CoreError("конфликтующий или ранее применённый ответ нужно проверить в локальной карточке")
             kind = answer.get("kind")
             question = item.get("question") or "Как правильно?"
             source_text = item.get("text") or ""
@@ -1715,15 +1742,16 @@ def prepare_answer_confirmation(recording_id, answer_ids):
             if (any(not isinstance(value, str) for value in values) or not text or
                     any(unicodedata.category(ch).startswith("C") for value in values for ch in value)):
                 raise core.CoreError("ответ нельзя полностью и однозначно показать для подтверждения")
-            detail = [f"Карточка №{numbers[ident]} ({ident}): {question}; место: {source_text}",
+            detail = [f"Карточка №{numbers[ident]}: {question}; место: {source_text}",
                       f"Ответ: {text}; действие: {decision}"]
             if any(len(line) > 200 for line in detail):
                 raise core.CoreError("ответ слишком длинный для полного подтверждения; используйте карточку")
             lines.extend(detail)
         if sum(len(line) + 1 for line in lines) > 900:
             raise core.CoreError("ответы не помещаются в окно подтверждения; выберите меньше")
-        encoded = _answer_confirmation_hash(state, answer_ids)
-        return {"recording_id": recording_id, "answer_ids": list(answer_ids),
+        ids = [row["answer_id"] for _aid, row in targets]
+        encoded = _answer_confirmation_hash(state, ids)
+        return {"recording_id": recording_id, "answer_ids": ids,
                 "state_hash": hashlib.sha256(encoded).hexdigest(), "lines": lines}
     except (OSError, ValueError, KeyError) as ex:
         raise core.CoreError(f"не удалось подготовить подтверждение ответов: {ex}") from ex
@@ -1732,22 +1760,24 @@ def prepare_answer_confirmation(recording_id, answer_ids):
 
 
 def _answer_confirmation_hash(state, answer_ids):
-    ids = set(answer_ids)
-    manifest = state.get("manifest") or {}
-    relevant_items = [item for item in manifest.get("items") or [] if item.get("id") in ids]
-    conflicts = [row for row in state.get("conflicts") or []
-                 if row.get("id") in ids or ids.intersection(row.get("cards") or [])]
-    value = {"version": state.get("version"), "answers": {
-                 aid: state.get("answers", {}).get(aid) for aid in sorted(ids)},
-             "items": relevant_items,
-             "applied_answers": {aid: (state.get("applied_answers") or {}).get(aid) for aid in sorted(ids)},
-             "conflicts": conflicts}
+    """Хэш того, что видел человек: исходные строки ответов (не их подтверждения) и карточки их мест."""
+    rows = {r["answer_id"]: r for r in state.get("_answer_rows") or []}
+    chosen = [rows.get(ident) for ident in answer_ids]
+    places = {row["place_key"] for row in chosen if row}
+    items = [item for item in (state.get("manifest") or {}).get("items") or [] if item.get("id") in places]
+    value = {"version": state.get("version"), "items": items,
+             "answers": [None if row is None else {k: row.get(k) for k in (
+                 "answer_id", "place_key", "place_uid", "pack_version", "card_rev", "payload", "source",
+                 "author_kind", "author_user_id", "state")} for row in chosen]}
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def confirm_review_answers(snapshot):
-    """Зафиксировать отдельного подтверждающего, не меняя автора исходного ответа."""
+    """Зафиксировать подтверждение человеком строкой (план Р, SR-5, SV-4): автор — подтвердивший человек,
+    confirms_answer_id — исходный ответ, исходная строка не меняется. Сверка хэша исходной строки — внутри
+    транзакции записи."""
     import recordings
+    import review_answers
     import review_pack
     current = prepare_answer_confirmation(snapshot["recording_id"], snapshot["answer_ids"])
     if current != snapshot:
@@ -1759,14 +1789,28 @@ def confirm_review_answers(snapshot):
     finally:
         store.close()
     with recordings.operation_for_document(path, "human"):
-        state = recordings.read_review_pack_state(path)
-        encoded = _answer_confirmation_hash(state, snapshot["answer_ids"])
-        if hashlib.sha256(encoded).hexdigest() != snapshot["state_hash"]:
-            raise core.CoreError("ответы изменились после запроса подтверждения")
         context = recordings.context_for_document(path)
-        for ident in snapshot["answer_ids"]:
-            state["answers"][ident]["confirmation_context"] = context
-        review_pack._write_answers(path, state)
+        store, binding = recordings.open_for_document(path)
+        try:
+            recording_id = binding["recording_id"]
+
+            def build(tx):
+                state = review_answers.pack_state(tx, recording_id)
+                if hashlib.sha256(_answer_confirmation_hash(state, snapshot["answer_ids"])).hexdigest() != \
+                        snapshot["state_hash"]:
+                    raise core.CoreError("ответы изменились после запроса подтверждения")
+                targets = _unconfirmed_targets(state, snapshot["answer_ids"])
+                rows = []
+                for _aid, row in targets:
+                    rows.append({key: row[key] for key in ("place_key", "place_uid", "pack_version", "card_rev",
+                                                           "card_fp")} |
+                                {"source": "local", "confirms_answer_id": row["answer_id"],
+                                 "payload": {"kind": "confirm", "ts": review_answers.answer_now()}})
+                return rows, {}
+
+            store.submit_review_answers(recording_id, {"confirm": snapshot}, str(uuid.uuid4()), context, build=build)
+        finally:
+            store.close()
     return {"recording_id": snapshot["recording_id"], "confirmed": snapshot["answer_ids"]}
 
 

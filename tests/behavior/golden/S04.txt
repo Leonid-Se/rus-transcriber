@@ -23,9 +23,9 @@ version: <версия пакета>
 
 ## Ответы человека на странице
 
-r1 — вариант 2: {"accepted": [{"answer": "2: шли", "id": "r1", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "total": 3}
-r2 — «Пропустить»: {"accepted": [{"id": "r2", "kind": "skip", "stored": false}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "total": 3}
-r3 — свой текст «ладненько» (не совпадает с вариантом): {"accepted": [{"answer": "свой ответ: ладненько", "id": "r3", "kind": "free"}], "answered": 2, "conflicts": [], "free": [{"id": "r3", "text": "ладненько"}], "rejected": [], "total": 3}
+r1 — вариант 2: {"accepted": [{"answer": "2: шли", "id": "r1", "kind": "option"}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 3}
+r2 — «Пропустить»: {"accepted": [{"id": "r2", "kind": "skip", "stored": false}], "answered": 1, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 3}
+r3 — свой текст «ладненько» (не совпадает с вариантом): {"accepted": [{"answer": "свой ответ: ладненько", "id": "r3", "kind": "free"}], "answered": 2, "conflicts": [], "free": [{"id": "r3", "text": "ладненько"}], "rejected": [], "submission_id": "<id>", "total": 3}
 
 ## Состояние ответов до «Применить»
 
@@ -91,7 +91,7 @@ written: true
    варианты: 1) завтра; 2) как есть
    реплика: Анна: до ⟦завтро⟧
    клип: 4.6 с, место 1.9–2.6 с клипа
-r4 — вариант 1: {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 3, "conflicts": [], "free": [], "rejected": [], "total": 4}
+r4 — вариант 1: {"accepted": [{"answer": "1: завтра", "id": "r4", "kind": "option"}], "answered": 3, "conflicts": [], "free": [], "rejected": [], "submission_id": "<id>", "total": 4}
 
 ## Полная пересборка при ответе, ждущем «Применить» (rebuild=true)
 

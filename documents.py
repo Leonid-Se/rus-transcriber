@@ -962,7 +962,60 @@ def _select_scalars(value, fields):
     return result
 
 
-def _public_review(review):
+def _public_answer(row):
+    payload = row.get("payload") or {}
+    public = _select_scalars(payload, {"version": (str,), "kind": (str,), "text": (str,),
+                                       "option": (int, type(None)), "ts": (str,)})
+    public.update(answer_id=row["answer_id"], id=row["place_key"], source=row["source"], actor_kind=row["author_kind"])
+    if public["actor_kind"] not in storage.ACTOR_KINDS:
+        raise ValueError("invalid answer actor")
+    for key in ("author_ref", "initiated_by"):
+        if key in payload:
+            public[key] = _public_ref(payload[key])
+    if public["actor_kind"] != "human" and (public.get("author_ref") or {}).get("user_id") is not None:
+        raise ValueError("automatic answer cannot have a human author")
+    if row.get("chooses_answer_ids"):
+        public["choice"] = True
+    return public
+
+
+def _public_decisions(review, rows):
+    """Договор формата (план Р, SR-7): applications — решения из итога снимка (undo.review_pack.decisions) по
+    порядку, answers — все ответы, на которые они ссылаются (и снятые отменой и заменой). Неприменённых ответов
+    в документе нет (А7). -> (answers, applications)"""
+    pack = (review.get("undo") or {}).get("review_pack") or {}
+    listed = pack.get("decisions") or []
+    if not isinstance(listed, list):
+        raise ValueError("review decisions must be a list")
+    answers_by = {row["answer_id"]: row for row in rows.get("answers") or []}
+    decisions_by = {row["decision_id"]: row for row in rows.get("decisions") or []}
+    answers, applications = {}, []
+    for ident in listed:
+        row = decisions_by.get(ident)
+        if row is None:
+            raise ValueError("application references missing decision")
+        outcome = row.get("outcome") or {}
+        public = {"decision_id": ident, "kind": row["kind"], "id": row["place_key"],
+                  "answer_ids": list(row.get("answer_ids") or []),
+                  "outcome": outcome.get("outcome") if isinstance(outcome.get("outcome"), str) else row["kind"]}
+        if isinstance(outcome.get("answer_id"), str):
+            public["answer_id"] = outcome["answer_id"]
+        if isinstance(outcome.get("confirmed_by"), dict):
+            public["confirmed_by"] = dict(outcome["confirmed_by"])
+        if isinstance(row.get("created_at"), str):
+            public["at"] = row["created_at"]
+        if row.get("author"):
+            storage._context(row["author"])
+            public["context"] = row["author"]
+        for answer_id in public["answer_ids"] + ([public["answer_id"]] if "answer_id" in public else []):
+            if answer_id not in answers_by:
+                raise ValueError("application references missing answer")
+            answers.setdefault(answer_id, _public_answer(answers_by[answer_id]))
+        applications.append(public)
+    return answers, applications
+
+
+def _public_review(review, review_rows=None, review_revision=None):
     result = _select_scalars(review, {"review_done": (bool, type(None))})
     result["review"] = []
     for item in review.get("review", []):
@@ -984,41 +1037,16 @@ def _public_review(review):
             # итог прослушивания человеком — без автора, времени и отпечатка
             public["listening"] = {"result": listening["result"]}
         result["review"].append(public)
-    result["answers"] = {}
-    for ident, answer in review.get("answers", {}).items():
-        public = _select_scalars(answer, {"id": (str,), "version": (str,), "kind": (str,),
-                                          "text": (str,), "source": (str,), "actor_kind": (str,),
-                                          "option": (int, type(None)), "ts": (str,),
-                                          "legacy_author_label": (str,)})
-        if "actor_kind" in public and public["actor_kind"] not in storage.ACTOR_KINDS:
-            raise ValueError("invalid answer actor")
-        for key in ("author_ref", "initiated_by"):
-            if key in answer:
-                public[key] = _public_ref(answer[key])
-        if "confirmation_context" in answer:
-            storage._context(answer["confirmation_context"])
-            public["confirmation_context"] = answer["confirmation_context"]
-        if (public.get("actor_kind") in ("model", "system", "unknown") and
-                public.get("author_ref", {}).get("user_id") is not None):
-            raise ValueError("automatic answer cannot have a human author")
-        result["answers"][ident] = public
-    actions = review.get("applications", [])
-    if not isinstance(actions, list):
-        raise ValueError("applications must be a list")
-    result["applications"] = []
-    for action in actions:
-        if not isinstance(action, dict):
-            raise ValueError("invalid application")
-        public = _select_scalars(action, {"id": (str,), "kind": (str,), "answer_id": (str,),
-                                          "version": (str,), "action": (str,), "outcome": (str,),
-                                          "answer_source": (str, type(None)), "answer_ts": (str, type(None)),
-                                          "at": (str,)})
-        if "answer_id" in public and public["answer_id"] not in result["answers"]:
-            raise ValueError("application references missing answer")
-        if "context" in action:
-            storage._context(action["context"])
-            public["context"] = action["context"]
-        result["applications"].append(public)
+    result["answers"], result["applications"] = _public_decisions(review, review_rows or {})
+    restored = [d for d in (review_rows or {}).get("decisions") or []
+                if d.get("kind") == "restored" and d.get("result_review_revision") == review_revision]
+    if restored:
+        # возврат версии — одной строкой по строке restored этой ревизии разбора (план Р, 2.2)
+        row = restored[-1]
+        result["restored"] = {"decision_id": row["decision_id"], "from_review_revision": row["restored_from_revision"]}
+        if row.get("author"):
+            storage._context(row["author"])
+            result["restored"]["context"] = row["author"]
     if "question_version" in review:
         if not isinstance(review["question_version"], str):
             raise ValueError("invalid question version")
@@ -1122,7 +1150,7 @@ def _author_refs(value):
 
 def prepare(recording_id, source_revision, review_revision, document_revision,
             transcript, review, source_context, review_context, generated_at,
-            *, source_content_context=None, annotation=None, document_paths=None):
+            *, source_content_context=None, annotation=None, document_paths=None, review_rows=None):
     """Вернуть bytes MD/JSON/manifest без I/O; время передаёт вызывающий сервис."""
     storage._uuid(recording_id)
     for version in (source_revision, review_revision, document_revision):
@@ -1178,7 +1206,7 @@ def prepare(recording_id, source_revision, review_revision, document_revision,
                            ("file", "duration", "recorded_at", "recorded_timezone", "container",
                             "codec", "audio_sha256", "audio_available")}}
     payload = {"passport": passport, "transcript": public_transcript,
-               "review": _public_review(review),
+               "review": _public_review(review, review_rows, review_revision),
                "source_action": source_context, "review_action": review_context,
                "source_content_action": source_content_context,
                "annotation": annotation, "statistics": statistics}

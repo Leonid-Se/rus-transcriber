@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import test_answer_outcomes as base  # noqa: E402  (тот же sandbox и те же правила исходов)
+import db_record  # noqa: E402
 
 core, recordings, review_pack, settings, transcript = (base.core, base.recordings, base.review_pack,
                                                        base.settings, base.transcript)
@@ -61,7 +62,7 @@ def files(before=None):
                 root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
                 rid = str(uuid.uuid4())
                 recordings.commit_worker_result(
-                    store, data, audio, root_id, recordings.operation_context(store, "model"),
+                    store, db_record.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
                     recording_id=rid, operation_id=str(uuid.uuid4()),
                     generated_at="2026-11-16T00:00:00Z", document_paths=targets)
                 recordings.materialize_recording(store, rid)

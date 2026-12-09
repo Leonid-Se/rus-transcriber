@@ -183,6 +183,23 @@ class Drafts(unittest.TestCase):
           if (freeOf(second).value !== "прежний текст") throw Error("текст не остался в поле: " + JSON.stringify(freeOf(second).value));
         ''')
 
+    def test_answer_on_card_with_other_answer_carries_place_label(self):
+        """O373-2: ответ на карточку с чужим ответом (ждёт подтверждения или расходятся) несёт метку места — это выбор;
+        на готовой карточке метки нет."""
+        self.run_page(r'''
+          const it = item({place_uid: "u1"}); man.items = [it]; reset();
+          const sent = [];
+          global.fetch = async (url, opts) => { if (url === "api/answer") sent.push(JSON.parse(opts.body));
+                                                return {ok: true, status: 200, json: async () => ({answers: {}, accepted: []})}; };
+          api = localApi();
+          for (const [state, seq] of [["waiting", 7], ["diverged", 8], ["ready", 9]]) {
+            man.places = {c1: {state, place_seq: seq}};
+            await api.answer({id: "c1", version: man.version, option: 1});
+          }
+          const labels = sent.map(b => b.seen_place_seq);
+          if (JSON.stringify(labels) !== JSON.stringify([7, 8, undefined])) throw Error("метки: " + JSON.stringify(labels));
+        ''')
+
     def test_unknown_outcome_is_not_confirmed_by_another_revision(self):
         """T280-5: ответ, отправленный на редакцию 1, потерян; перечитанный ответ на редакцию 2 с тем же вариантом и примечанием
         его не подтверждает; ответ на ту же редакцию — подтверждает."""

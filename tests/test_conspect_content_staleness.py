@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 import conspect
+import db_record  # noqa: E402
 import core
 import llm_provider
 import model_tasks
@@ -58,7 +59,7 @@ class ConspectContentStalenessTests(unittest.TestCase):
                              {"start": 2, "end": 4, "speaker": "Спикер 2",
                               "words": [{"w": f"w{i}", "s": i, "e": i + 1} for i in range(2, 4)]}]}
         recordings.commit_worker_result(
-            self.store, data, self.source, root_id, recordings.operation_context(self.store, "model"),
+            self.store, db_record.with_place_uids(data), self.source, root_id, recordings.operation_context(self.store, "model"),
             recording_id=recording_id, operation_id=str(uuid.uuid4()),
             generated_at="2026-01-01T00:00:00Z", document_paths=paths)
         recordings.materialize_recording(self.store, recording_id)
@@ -115,8 +116,7 @@ class ConspectContentStalenessTests(unittest.TestCase):
             review["question_version"] = "pack-1"
             review["questions"] = [{"id": item["id"], "word_ids": item.get("word_ids", [])}
                                    for item in review.get("review", [])]
-            review["answers"] = {item["id"]: {"id": item["id"], "version": "pack-1", "choice": "a"}
-                                 for item in review.get("review", [])}
+            # блок Р: сами ответы — строки review_answers, в снимке разбора их нет
         self.commit(request, change)
 
     # События, которые меняют содержание задания.

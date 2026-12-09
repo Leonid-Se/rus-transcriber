@@ -1565,12 +1565,49 @@ def _confirm_conspect_analysis_locked(snapshot):
             "external_publication": "not_tracked"}
 
 
-def apply_answers(job_id):
-    """Применить сохранённые ответы человека; аудио не удаляется."""
+def apply_answers(job_id, *, actor="human", seen=None):
+    """Применить сохранённые ответы; аудио не удаляется. actor — вид автора решения (MCP — model), seen — метки
+    мест, которые видел вход (план Р, раздел 3)."""
     jp, md = job_json(job_id)
     if not jp:
         raise CoreError("Расшифровка не найдена или ещё не готова")
-    return core_apply.apply_answers(jp, md)
+    return core_apply.apply_answers(jp, md, actor=actor, seen=seen)
+
+
+def review_answers_report(job_id):
+    """Ответы по местам пакета (план Р, раздел 3, А7): {version, places: [{id, card, state, state_ru, place_seq,
+    why?, answers}], labels {rN: метка}} — для rt review-answers и `--seen`."""
+    import review_pack
+    jp, _ = job_json(job_id)
+    if not jp:
+        raise CoreError("Расшифровка не найдена или ещё не готова")
+    if not review_pack.manifest(jp):
+        raise CoreError("Пакет разбора не собран: review-build")
+    return review_pack.places_report(jp)
+
+
+def review_answers_text(rep):
+    """Построчно «№N — состояние — ответы (автор, время, выбор)»; места без ответов не показываются."""
+    lines = []
+    for row in rep.get("places") or []:
+        if row["state"] == "none":
+            continue
+        answers = []
+        for ans in row.get("answers") or []:
+            # вариант — с 1, как на карточке (номер 0 — первый вариант, не «нет ответа»)
+            what = (f"вариант {ans['option'] + 1}" if type(ans.get("option")) is int else
+                    f"«{ans['text']}»" if ans.get("text") else ans.get("kind") or "ответ")
+            extra = [ans.get("author") or "", ans.get("ts") or ""]
+            if ans.get("choice"):
+                extra.append("выбор")
+            if ans.get("confirmed"):
+                extra.append("подтверждён")
+            answers.append(f"{what} ({', '.join(x for x in extra if x)})")
+        line = f"№{row.get('card', '?')} — {row['state_ru']} — {'; '.join(answers) or 'нет ответов'}"
+        if row.get("why"):
+            line += f" — {row['why']}"
+        lines.append(line)
+    return "\n".join(lines) or "Ответов нет"
 
 
 def edit_span(job_id, t1, t2, text, speaker="", note="", by=None):

@@ -276,18 +276,21 @@ class WrittenButFileChangedMeanwhile(unittest.TestCase):
 class CardsPageWriteOutcome(unittest.TestCase):
     helper = test_recordings.WorkerSnapshotTests()
 
-    def test_card_answer_with_a_busy_file_is_recorded_and_says_the_file_follows_later(self):
+    def test_card_answer_with_a_busy_file_is_recorded_without_writing_the_file(self):
+        """План Р: ответ на карточку — строка review_answers, файлы записи он не пишет; занятый файл ему не мешает
+        (файл обновит «Применить»)."""
         import review_pack
         question = {"id": "r1", "question": "Проверьте", "options": [
             {"label": "Другое слово", "decision": {"text": "другое"}}]}
         with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):
             pack = review_pack.build(jp, [question])
             row = {"id": "r1", "version": pack["version"], "text": "другое", "heard": False}
+            before = md.read_bytes()
             with busy({md.name}):
-                with self.assertRaises(documents.NotSynced) as caught:
-                    review_pack.add_answers(jp, [row], "local", trusted_actor="human")
-            self.assertEqual(caught.exception.status, "later")
-            self.assertEqual(review_page.safe_error(caught.exception), str(caught.exception))
+                rep = review_pack.add_answers(jp, db_record.answers_for(jp, [row]), "local", trusted_actor="human")
+            self.assertEqual([r["id"] for r in rep["accepted"]], ["r1"])
+            self.assertEqual(review_pack.answers_state(jp)["answers"]["r1"]["text"], "другое")
+            self.assertEqual(md.read_bytes(), before)
 
 
 class RestoreAnswersHonestly(unittest.TestCase):
@@ -468,7 +471,7 @@ class OneRussianTextEverywhere(unittest.TestCase):
                 address = urlsplit(url)
                 conn = http.client.HTTPConnection("127.0.0.1", address.port, timeout=10)
                 try:
-                    conn.request("POST", address.path + "api/apply", body=json.dumps({"version": "v1"}).encode(),
+                    conn.request("POST", address.path + "api/apply", body=json.dumps({"version": "v1", "seen": {}}).encode(),
                                  headers={"Origin": f"http://127.0.0.1:{address.port}",
                                           "Content-Type": "application/json"})
                     response = conn.getresponse()

@@ -328,6 +328,13 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     return null;
   };
   const hasConflict = (it) => (man.conflicts || []).some(c => c.id === it.id);
+  // блок Р: исход места (готово, расхождение, ждёт подтверждения), ответы и метка; ключ каждой отправки
+  const placeOf = (id) => (man.places || man.place_answers || {})[id];
+  // UUID v4: randomUUID есть только в защищённом контексте; getRandomValues — везде (без Math.random: ключ не угадывается)
+  const newKey = () => crypto.randomUUID ? crypto.randomUUID() :
+    "10000000-1000-4000-8000-100000000000".replace(/[018]/g, c => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16));
+  function placeLabels() { const out = {}; for (const [id, p] of Object.entries(man.places || {})) out[id] = p.place_seq; return out; }
+  let planLabels = null;
   // Отмена применённого ответа: при подготовленной отмене — «Не отменять» (строка edit-row), иначе — «Отменить ответ»
   // (в режиме изменения, К-В3; было — «Подготовить отмену» рядом с «Изменить ответ»). В-1: без снимка (undo === false)
   // кнопок нет — только строка с шагом (card). К-16: отмена из облака — «Не отменять».
@@ -415,8 +422,10 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
                   applied_check: "применён — проверьте: ответы ноутбука и облака расходились",
                   listen_mismatch: "не применён — ответ не совпадает со словами",
                   not_heard: "не применён — место не прослушано целиком",
+                  diverged: "не применён — ответы расходятся: выберите ответ", waiting_confirmation: "не применён — ждёт подтверждения человеком",
+                  place_changed: "не применён — пришёл новый ответ: проверьте выбор",
                   hint: "не применён — см. подсказку", cloud_saved: "сохранён в облаке — не применён",
-                  cloud_keep: "отмена снята — перенесётся на ноутбук; применённый ответ на месте",
+                  cloud_keep: "«Не отменять» сохранён в облаке — применённый ответ на месте; если на ноутбуке ответ отменили, выберите там",
                   cloud_revert: "отмена сохранена в облаке — применённый ответ пока на месте"};
   // Заголовок — состояние ответа; расхождение ответов ноутбука и облака — отдельной строкой под ответом (К-23).
   const cardStatus = (it, a) =>
@@ -439,7 +448,8 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   const FREE_STATUS = "не применён — ответ шире карточки";
   // T295-5: у отказа своя записанная причина, не «карточку не сверить» (её говорит плашка 9.3)
   const ownRefusal = (it, a) => stateOf(it, a) === "apply_conflict" && !!whyOf(it) && whyOf(it) !== SOURCE_WHY;
-  const CONFLICT_TEXT = "ответы ноутбука и облака расходились — проверьте";
+  const CONFLICT_TEXT_LOCAL = "ответы расходятся — ваш ответ на этой карточке станет выбором";
+  const CONFLICT_TEXT_CLOUD = "ответы расходятся — выберите ответ на странице карточек на ноутбуке";
   const PENDING_NO_UNDO_STATUS = "новый ответ — не внесётся";
   // К-В3: отказ замены приходит исходом undo_conflict, но человек не отменял ответ, а менял его. К-В4: новый ответ
   // не внесён (место не найдено, слова изменились…), прежний возвращён — программа помечает previous_kept.
@@ -548,10 +558,16 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
           await reloadManifest(() => seq === loadSeq);
           if (seq !== loadSeq) return answers;
         }
-        man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; man.portion = s.portion; live = pick(Object.values(s.answers || {}));
+        man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.places = s.places || {}; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; man.portion = s.portion; live = pick(Object.values(s.answers || {}));
         const merged = merge(); resolveLost(merged); return merged; },
       async answer(a) {
-        return reloadAfter(this, await post("api/answer", a));
+        // код места — из показанной карточки (SV-1); ключ нажатия (2.3); на месте с чужим ответом (расходятся или ждёт
+        // подтверждения) ответ — выбор с меткой (O373-2); совпавший с ожидающим программа считает его подтверждением
+        const it = (man.items || []).find(x => x.id === a.id) || {};
+        const body = {...a, place_uid: it.place_uid, submit_id: newKey()};
+        const place = placeOf(a.id);
+        if (place && (place.state === "diverged" || place.state === "waiting")) body.seen_place_seq = place.place_seq;
+        return reloadAfter(this, await post("api/answer", body));
       },
       async event(e) {
         const r = await fetch("api/event", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(e)});
@@ -566,7 +582,9 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         return j;
       },
       async apply() {
-        return reloadAfter(this, await post("api/apply", {version: man.version}));
+        // метки мест, которые показал список перед «Применить» (OR-1): изменившееся место не применится
+        const seen = planLabels || placeLabels(); planLabels = null;
+        return reloadAfter(this, await post("api/apply", {version: man.version, seen}));
       },
       async plan() {
         const r = await fetch("api/plan", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({version: man.version})});
@@ -691,11 +709,25 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     const assets = await claude.use("assets");
     if (!db) throw new Error("db");
     const col = db.collection("answers");
+    let page = null;
+    async function pageId() {
+      if (page) return page;
+      // тот же вид обращения к базе, что у ответов: список документов коллекции и запись документа
+      const pages = db.collection("page");
+      const got = await pages.get();
+      const known = got.docs.map(d => d.data()).find(d => d && d.page_id);
+      page = known ? known.page_id : newKey();
+      if (!known) await pages.doc("id").set({page_id: page});
+      return page;
+    }
     return {
       voiceMode: assets ? "file" : null,
       async load() { const s = await col.get(); live = pick(s.docs.map(d => d.data())); return merge(); },
       async answer(a) {
-        const doc = {...a, source: "cloud", ts: new Date().toISOString().slice(0, 19)};
+        // OR-9, SV-7: постоянный код страницы (свой документ, не от версии пакета) и код каждого ответа; код места
+        const it = (man.items || []).find(x => x.id === a.id) || {};
+        const doc = {...a, source: "cloud", ts: new Date().toISOString().slice(0, 19), page_id: await pageId(),
+                     cloud_answer_uid: newKey(), place_uid: it.place_uid};
         // Н-А2: «сохранён в облаке» — только после записи; при отказе на карточке остаётся прежнее
         await col.doc(`${man.version}--${a.id}`).set(doc);
         live[a.id] = doc; answers = merge(); return {};
@@ -775,7 +807,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     box.append(k, v, m);
     const note = programNote(it, a);
     if (note) { const w = document.createElement("span"); w.className = "m"; w.textContent = note; box.append(w); }
-    if (hasConflict(it)) { const w = document.createElement("span"); w.className = "m conflict"; w.textContent = CONFLICT_TEXT; box.append(w); }
+    if (hasConflict(it)) { const w = document.createElement("span"); w.className = "m conflict"; w.textContent = LOCAL ? CONFLICT_TEXT_LOCAL : CONFLICT_TEXT_CLOUD; box.append(w); }
     return box;
   }
   // РАР-5.1, решение 7: пакет собран порциями по минутам — объём работы, а не проверка правильности стенограммы
@@ -1182,6 +1214,14 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
       c.append(note);
     }
     if (a) c.append(lastAnswer(a, it));
+    const place = placeOf(it.id);
+    if (!a && place && (place.state === "diverged" || place.state === "waiting")) {
+      // спорное или ждущее место: действующего ответа нет — показать ответы места (только чтение) и что делать
+      const w = document.createElement("div"); w.className = "m conflict";
+      const list = (place.answers || []).map(x => `${x.author}: ${x.kind === "free" ? "«" + (x.text || "") + "»" : x.kind === "option" || x.kind === "recommended" ? "вариант " + ((x.option ?? 0) + 1) : x.kind}`).join("; ");
+      w.textContent = (place.state === "diverged" ? (LOCAL ? CONFLICT_TEXT_LOCAL : CONFLICT_TEXT_CLOUD) : "ждёт подтверждения человеком") + (list ? ` (${list})` : "");
+      c.append(w);
+    }
     const state = document.createElement("div"); state.className = "state";
     if (stale) { c.append(staleView(it, a, state), state); return c; }
     // нет звука места (или он не загрузился) и место не прослушано раньше — кнопок прослушивания нет (раздел 10)
@@ -1441,6 +1481,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     let plan;
     try { plan = await api.plan(); } catch (e) { if (seq === planSeq) box.hidden = true; return false; }
     if (seq !== planSeq) return false;
+    planLabels = plan.labels || null;          // O373-3: метки — только из последнего списка, не из запоздавшего
     const rows = plan.rows || [];
     if (!rows.length) { box.hidden = true; box.replaceChildren(); return true; }
     const by = (g) => rows.filter(r => g.includes(r.group));
@@ -1555,7 +1596,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     } catch (e) { $("sub").textContent = "Пакет разбора не найден: " + e.message; return; }
     answers = merge();
     if (man.applied) { showAll = true; $("f-all").setAttribute("aria-pressed", "true"); $("f-open").setAttribute("aria-pressed", "false");
-      note(`Ответы применены к стенограмме ${when(man.applied_at)}.` + (man.clips_removed ? " Клипы удалены." : "")
+      note("Ответы применены к стенограмме" + (man.applied_at ? ` ${when(man.applied_at)}` : "") + "." + (man.clips_removed ? " Клипы удалены." : "")
            + " Любой ответ можно изменить или отменить — изменения применятся по команде «применяй ответы».", ""); }
     const hadLost = restoreState();         // T280-3: черновики и невыясненные исходы до перезагрузки
     try {

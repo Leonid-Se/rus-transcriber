@@ -25,6 +25,8 @@ if "paths" not in sys.modules:
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import test_pause_buttons_short_answers as six  # noqa: E402
+import db_record  # noqa: E402
+import review_answers  # noqa: E402
 from test_pause_buttons_short_answers import SILENCE, files, questions, result  # noqa: E402
 
 core_apply = six.core_apply
@@ -91,13 +93,10 @@ class Apply(six.Case):
         if source == "local":
             return self.save(jp, version, aid, option=n, **row)
         six.Case._ts += 1
-        rep = review_pack.add_answers(jp, [{"id": aid, "version": version, "option": n,
-                                            "ts": f"2026-11-25T12:00:{six.Case._ts % 60:02d}", **row}], "cloud")
-        # облачный ответ применяется после подтверждения человека — как confirm_review_answers
-        with recordings.operation_for_document(jp, "human"):
-            state = recordings.read_review_pack_state(jp)
-            state["answers"][aid]["confirmation_context"] = recordings.context_for_document(jp)
-            review_pack._write_answers(jp, state)
+        rep = review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": aid, "version": version, "option": n,
+                                            "ts": f"2026-11-25T12:00:{six.Case._ts % 60:02d}", **row}]), "cloud")
+        # облачный ответ применяется после подтверждения человека — строкой подтверждения
+        db_record.confirm_answer(jp, aid)
         return rep
 
     def outcome(self, jp, md):
@@ -123,7 +122,7 @@ class Apply(six.Case):
             self.assertEqual(outcome, "applied", rep.get("outcomes"))
             self.assertFalse(self.place_open(jp))
             # «Применить» (запись стенограммы вместе с пакетом) прослушанное не снимает
-            self.assertEqual(recordings.read_review_pack_state(jp)["heard"], {"": [[1.0, 2.0]]})
+            self.assertEqual(review_answers.read_pack_state(jp)["heard"], {"": [[1.0, 2.0]]})
 
     def test_heard_survives_reload_upsert_and_rebuild(self):
         """heard в базе: перечитывается, остаётся после замены карточки и пересборки пакета; кнопка — сразу."""
@@ -132,7 +131,7 @@ class Apply(six.Case):
         with files(data) as (jp, md, version):
             self.assertEqual(review_pack.manifest(jp)["audio_sha256"], SHA)
             review_pack.add_interaction_event(jp, "r1", version, "place_heard", SESSION)
-            self.assertEqual(recordings.read_review_pack_state(jp)["heard"], {SHA: [[1.0, 2.0]]})
+            self.assertEqual(review_answers.read_pack_state(jp)["heard"], {SHA: [[1.0, 2.0]]})
             qs = questions()
             qs[0]["question"] = "Что в паузе? (уточнено)"
             rep = review_pack.upsert_cards(jp, [qs[0]], why="тест")
@@ -143,7 +142,7 @@ class Apply(six.Case):
             review_pack.build(jp, copy.deepcopy(questions()))
             new = review_pack.manifest(jp)["version"]
             self.assertNotEqual(new, version)
-            self.assertEqual(recordings.read_review_pack_state(jp)["heard"], {SHA: [[1.0, 2.0]]})
+            self.assertEqual(review_answers.read_pack_state(jp)["heard"], {SHA: [[1.0, 2.0]]})
             self.listen(jp, new, rev=review_pack.card_rev(review_pack.manifest(jp)["items"][0]), played=False)
             outcome, rep = self.outcome(jp, md)
             self.assertEqual(outcome, "applied", rep.get("outcomes"))
@@ -156,7 +155,7 @@ class Apply(six.Case):
             self.assertEqual(outcome, "not_heard", rep.get("outcomes"))
         with files() as (jp, md, version):
             self.listen(jp, version, source="cloud", played=True)
-            self.assertEqual(recordings.read_review_pack_state(jp)["heard"], {"": [[1.0, 2.0]]})
+            self.assertEqual(review_answers.read_pack_state(jp)["heard"], {"": [[1.0, 2.0]]})
             outcome, rep = self.outcome(jp, md)
             self.assertEqual(outcome, "applied", rep.get("outcomes"))
 
@@ -174,21 +173,21 @@ class Apply(six.Case):
         """10.6: пакет до обновления, место доиграно до конца раньше — кнопка применяется без нового прослушивания."""
         # пакет собран до раздела 10: heard в состоянии нет
         with mock.patch.object(review_pack, "_heard_carried", return_value=None),                 files() as (jp, md, version):
-            state = recordings.read_review_pack_state(jp)
+            state = review_answers.read_pack_state(jp)
             self.assertNotIn("heard", state)
             state["manifest"].pop("audio_sha256", None)
             review_pack._write_answers(jp, state)
             recordings.append_review_event(jp, {"id": "r1", "version": version, "type": "audio_ended",
                                                 "session": SESSION, "source": "local"})
-            raw = recordings.read_review_pack_state(jp)
+            raw = review_answers.read_pack_state(jp)
             self.assertNotIn("heard", raw)
             self.listen(jp, version, played=False)
-            self.assertEqual(recordings.read_review_pack_state(jp).get("heard"), None)
+            self.assertEqual(review_answers.read_pack_state(jp).get("heard"), None)
             outcome, rep = self.outcome(jp, md)
             self.assertEqual(outcome, "applied", rep.get("outcomes"))
             # первое событие страницы после обновления переносит прежнее audio_ended в heard (10.6)
             review_pack.add_interaction_event(jp, "r2", version, "card_visible", SESSION)
-            self.assertEqual(recordings.read_review_pack_state(jp)["heard"], {"": [[1.0, 2.0]]})
+            self.assertEqual(review_answers.read_pack_state(jp)["heard"], {"": [[1.0, 2.0]]})
 
 
 def card_page(body):

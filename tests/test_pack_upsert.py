@@ -86,7 +86,7 @@ def files(data=None, qs=None):
                 root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
                 rid = str(uuid.uuid4())
                 recordings.commit_worker_result(
-                    store, data, audio, root_id, recordings.operation_context(store, "model"),
+                    store, DB.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
                     recording_id=rid, operation_id=str(uuid.uuid4()),
                     generated_at="2026-11-16T00:00:00Z", document_paths=targets)
                 recordings.materialize_recording(store, rid)
@@ -106,7 +106,7 @@ class Case(unittest.TestCase):
         Case._ts += 1
         answer = {"id": aid, "version": version, "ts": f"2026-11-25T10:{Case._ts // 60:02d}:{Case._ts % 60:02d}",
                   **row}
-        return review_pack.add_answers(jp, [answer], "local", trusted_actor="human")
+        return review_pack.add_answers(jp, DB.answers_for(jp, [answer]), "local", trusted_actor="human")
 
     @staticmethod
     def item(jp, aid):
@@ -158,7 +158,7 @@ class ReplaceTests(Case):
             stored = review_pack.answers_state(jp)
             self.assertNotIn("r1", stored["answers"])
             self.assertEqual([(r["id"], r.get("rev")) for r in stored["rejected"]],
-                             [("r1", 1), ("r1", None), ("r1", 3)])
+                             [("r1", 1), ("r1", 1), ("r1", 3)])     # блок Р: card_rev строки обязателен, без rev — 1
             # старая страница без rev: карточка не менялась — ответ принят
             self.assertEqual(self.save(jp, version, "r3", option=1)["accepted"][0]["id"], "r3")
 
@@ -193,18 +193,17 @@ class ReplaceTests(Case):
             self.save(jp, version, "r1", option=1)
             stale = copy.deepcopy(review_pack.answers_state(jp)["answers"]["r1"])
             self.save(jp, version, "r3", option=0)
-            review_pack.add_answers(jp, [{"id": "r3", "version": version, "option": 1,
-                                          "ts": "2026-11-25T11:00:00"}], "cloud", trusted_actor="human")
+            review_pack.add_answers(jp, DB.answers_for(jp, [{"id": "r3", "version": version, "option": 1,
+                                          "ts": "2026-11-25T11:00:00", "page_id": "p1"}]), "cloud")
             self.assertEqual([c["id"] for c in review_pack.answers_state(jp)["conflicts"]], ["r3"])
             review_pack.upsert_cards(jp, [question("r1", "вам"), question("r3", "тут")], why="тест")
             state = review_pack.answers_state(jp)
             self.assertEqual(state["conflicts"], [])
             self.assertEqual([c["id"] for c in self.item(jp, "r3")["history"][0]["conflicts"]], ["r3"])
             self.assertEqual(self.item(jp, "r1")["history"][0]["answer"]["option"], 1)
-            state["answers"]["r1"] = stale                    # как после обрыва между manifest и ответами
-            free = {k: v for k, v in stale.items() if k != "option"}
-            state["answers"]["r3"] = dict(free, id="r3", kind="free", text="тута")   # свой текст старой редакции
-            review_pack._write_answers(jp, state)
+            # блок Р: «обрыв между manifest и ответами» больше невозможен — ответы старой редакции остаются строками
+            # таблицы с прежним card_rev и в ответы места новой редакции не входят
+            self.assertTrue(stale["answer_id"])
             decisions, rep = review_pack.decisions(jp)
             self.assertEqual(decisions, [])
             self.assertIn("r1", rep["unanswered"])
@@ -361,12 +360,9 @@ class CloudTests(Case):
             self.save(jp, version, "r1", kind="free", text="вон", audio=voice, heard=True)
             self.assertEqual(self.outcomes(core_apply.apply_answers(jp, md))["r1"], "applied")
             review_pack.upsert_cards(jp, [question("r1", "вам", "Новый вопрос")], why="тест")
-            self.assertEqual(self.item(jp, "r1")["history"][0]["answer"]["audio"], voice)   # на ноутбуке цел
+            # блок Р: в строках ответов абсолютных путей нет (урок П2-6) — путь голосового файла не хранится
+            self.assertNotIn("audio", self.item(jp, "r1")["history"][0]["answer"])
             self.save(jp, version, "r3", kind="free", text="тот", audio=voice, heard=True)
-            state = review_pack.answers_state(jp)
-            # подпись применённого ответа в виде словаря с путём (на случай прежнего формата)
-            state.setdefault("applied_answers", {})["r3"] = {"kind": "free", "text": "тот", "audio": voice}
-            review_pack._write_answers(jp, state)
             bundle = review_pack.cloud_bundle(jp)
             raw = (review_pack.pack_dir(jp) / bundle["files"]["manifest.json"]).read_text(encoding="utf-8")
             for marker in (user, Path(_TMP).name):
@@ -374,7 +370,7 @@ class CloudTests(Case):
             cloud = json.loads(raw)
             self.assertEqual((cloud["answers"]["r3"]["text"], cloud["answers"]["r3"]["heard"]), ("тот", True))
             self.assertNotIn("audio", cloud["answers"]["r3"])
-            self.assertEqual(cloud["applied_answers"]["r3"], {"kind": "free", "text": "тот"})
+            self.assertNotIn("r3", cloud.get("applied_answers") or {})     # ответ r3 ещё не применён
             [past] = next(i for i in cloud["items"] if i["id"] == "r1")["history"]
             self.assertEqual(past["answer"]["text"], "вон")
             self.assertNotIn("audio", past["answer"])

@@ -264,10 +264,15 @@ def edits(g, jp):
         g.line(dump(keep))
 
 
+def place_uid(jp, aid):
+    """Код места из показанной карточки (блок Р, SV-1) — его отправляет страница с каждым ответом."""
+    return next((it for it in (P.manifest(jp) or {}).get("items") or [] if it.get("id") == aid), {}).get("place_uid")
+
+
 def answer(jp, version, aid, ts, **row):
     """Ответ человека со страницы карточек (как `review_page`: POST api/answer)."""
-    return P.add_answers(jp, [{"id": aid, "version": version, "ts": f"2026-11-29T10:00:{ts:02d}", **row}],
-                         "local", trusted_actor="human")
+    return P.add_answers(jp, [{"id": aid, "version": version, "ts": f"2026-11-29T10:00:{ts:02d}",
+                               "place_uid": place_uid(jp, aid), **row}], "local", trusted_actor="human")
 
 
 def isolated_db(ctx, data_dir):

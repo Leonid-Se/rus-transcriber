@@ -1123,6 +1123,7 @@ def _review_places(words, segments, turns, full_ann, cfg, label_name, evidence, 
     items.sort(key=lambda item: item["t"])
     for index, item in enumerate(items, 1):
         item["id"] = f"r{index}"
+        item.setdefault("place_uid", transcript.new_place_uid())   # код места — один раз, до записи снимка
     quality["missed_speech"] = [{"t1": s, "t2": e} for s, e, _ in missed]
     quality["missed_speech_diagnostics"] = missed_diagnostics
     for seg in segments:

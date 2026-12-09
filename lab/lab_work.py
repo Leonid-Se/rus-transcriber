@@ -30,6 +30,9 @@ OUTCOME_ROW = {
     "apply_conflict": "not_applied", "blocked_preflight": "not_applied", "source_conflict": "not_applied",
     "not_found": "not_applied", "not_applied": "not_applied", "pause_refused": "not_applied", "hint": "not_applied",
     "listen_mismatch": "not_applied",
+    # блок Р: место с расхождением ответов, ждущее подтверждения или с новым ответом после просмотра — не применено
+    # (ответ без автора ждёт подтверждения человеком — сохранён, не применён)
+    "diverged": "not_applied", "waiting_confirmation": "saved_not_applied", "place_changed": "not_applied",
     # раздел 10: кнопка прослушивания, а место не прослушано целиком — ответ не применён
     "not_heard": "not_applied",
     # К-23: применён, но на место был другой ответ и человек его ещё не проверил — в основной счёт не идёт
@@ -69,8 +72,10 @@ def read_recordings(db_path):
             recording_id = row["recording_id"]
             first = store.get_revision(recording_id, "transcript", 1)
             current = store.get_current(recording_id)
+            # блок Р: ответы и решения — строки таблиц; состояние пакета — тем же путём, что у программы
             records.append({"recording_id": recording_id, "first": first["payload"],
-                            "current": current["transcript"]["payload"], "review": current["review"]["payload"]})
+                            "current": current["transcript"]["payload"], "review": current["review"]["payload"],
+                            "pack": _repo("review_answers").pack_state(store, recording_id)})
         return records
     finally:
         store.close()
@@ -260,16 +265,10 @@ def min_confidence(rec, a, b):
 
 # ── места и ответы ───────────────────────────────────────────────────────────────────────────────
 
-def _pack_state(review):
-    """Ответы и события пакета из снимка разбора — тем же порядком, что recordings.read_review_pack_state."""
-    pack = (review.get("undo") or {}).get("review_pack") or {}
-    store = {"answers": review.get("answers") or {}, "rejected": review.get("rejected") or [],
-             "applied_answers": pack.get("applied_answers") or {}, "applied_at": pack.get("applied_at"),
-             "undo_snapshots": pack.get("undo_snapshots") or {},
-             "application_events": pack.get("application_events") or []}
-    if "applied_answers" not in pack:
-        store.pop("applied_answers")
-    return store, pack.get("manifest") or {}
+def _pack_state(rec_row):
+    """Ответы и события пакета записи — review_answers.pack_state (строки ответов и решений, итог снимка)."""
+    store = rec_row["pack"]
+    return store, store.get("manifest") or {}
 
 
 def _text_decision(answer, item):
@@ -287,6 +286,9 @@ def _text_decision(answer, item):
 
 def classify_answer(aid, item, answer, states, RP):
     """Строка учёта места карточки. -> (строка, состояние ответа)."""
+    waiting = (states.get(aid) or {}).get("state")
+    if answer is None and waiting in ("diverged", "waiting_confirmation"):
+        return OUTCOME_ROW[waiting], waiting      # блок Р: ответы есть, действующего нет
     if answer is None or not RP.answer_is_current(answer, item):
         old = [h for h in item.get("history") or [] if isinstance(h, dict) and h.get("answer")]
         return ("previous_revision" if old or answer is not None else "unanswered"), None
@@ -311,7 +313,7 @@ def recording_places(rec_row, hyp, W):
     import lab_analyze
     RP = _repo("review_pack")
     first_words = _words_of(rec_row["first"])
-    store, man = _pack_state(rec_row["review"])
+    store, man = _pack_state(rec_row)
     states = RP.answer_states_of(store, man)
     items = {str(it.get("id")): it for it in man.get("items") or [] if isinstance(it, dict)}
     decisions = lab_analyze.recording_decisions(rec_row["current"], rec_row["review"], W)["decisions"]

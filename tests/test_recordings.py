@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import time
 import conspect
+import db_record  # noqa: E402
 import core
 import core_apply
 import unittest
@@ -60,7 +61,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
     def answer(self, jp, pack, free=False):
         row = {"id": "r1", "version": pack["version"]}
         row.update({"kind": "free", "text": "первый"} if free else {"option": 0})
-        review_pack.add_answers(jp, [row], "local", trusted_actor="human")
+        review_pack.add_answers(jp, db_record.answers_for(jp, [row]), "local", trusted_actor="human")
 
     @staticmethod
     def strip_word_ids(jp):
@@ -81,7 +82,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
             self.assertEqual(result["applied_from_answers"], 1)
             self.assertEqual(helper.card_state(jp)[0], ["первый", "два", "последний"])
             self.assertEqual(review_pack.manifest(jp), manifest)
-            review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "kind": "revert"}],
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"], "kind": "revert"}]),
                                     "local", trusted_actor="human")
             self.assertEqual(core_apply.apply_answers(jp, md)["reverted"], ["r1"])
             self.assertEqual(helper.card_state(jp)[0], ["один", "два", "последний"])
@@ -160,8 +161,8 @@ class AnswerRevisionGuardTests(unittest.TestCase):
         helper, data = self.fixture()
         with helper.answer_files(data) as (jp, md):
             pack = self.build(jp)
-            review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
-                                          "kind": "free", "text": "один другой три"}],
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"],
+                                          "kind": "free", "text": "один другой три"}]),
                                     "local", trusted_actor="human")
             before = copy.deepcopy(transcript.load(jp)["segments"])
             result = core_apply.apply_answers(jp, md)
@@ -202,7 +203,7 @@ class AnswerRevisionGuardTests(unittest.TestCase):
                 self.strip_word_ids(jp)
                 transcript.edit_span(jp, md, *edit, by="human")
                 before = copy.deepcopy(transcript.load(jp)["segments"])
-                review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 0}],
+                review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"], "option": 0}]),
                                         "local", trusted_actor="human")
                 result = core_apply.apply_answers(jp, md)
                 self.assertEqual(transcript.load(jp)["segments"], before)
@@ -390,7 +391,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                 root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
                 rid = str(uuid.uuid4())
                 recordings.commit_worker_result(
-                    store, data, audio, root_id, recordings.operation_context(store, "model"),
+                    store, db_record.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
                     recording_id=rid, operation_id=str(uuid.uuid4()),
                     generated_at="2026-11-16T00:00:00Z", document_paths=targets)
                 recordings.materialize_recording(store, rid)
@@ -414,7 +415,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                 row.update(answer)
             else:
                 row.update(text=answer[0], heard=answer[1])
-            review_pack.add_answers(jp, [row], "local", trusted_actor="human")
+            review_pack.add_answers(jp, db_record.answers_for(jp, [row]), "local", trusted_actor="human")
             result = core_apply.apply_answers(jp, md)
         return result
 
@@ -501,7 +502,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                     root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
                     rid = str(uuid.uuid4())
                     recordings.commit_worker_result(
-                        store, data, audio, root_id, recordings.operation_context(store, "model"),
+                        store, db_record.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
                         recording_id=rid, operation_id=str(uuid.uuid4()),
                         generated_at="2026-11-16T00:00:00Z", document_paths=targets)
                     recordings.materialize_recording(store, rid)
@@ -533,7 +534,7 @@ class WorkerSnapshotTests(unittest.TestCase):
         def applied_option(jp, md):
             """Пакет собран и ответ-вариант применён: у всех вариантов теста это одно и то же начало."""
             pack = review_pack.build(jp, [question])
-            review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 0}],
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"], "option": 0}]),
                                     "local", trusted_actor="human")
             core_apply.apply_answers(jp, md)
             return pack
@@ -549,8 +550,8 @@ class WorkerSnapshotTests(unittest.TestCase):
                 pack = self.stage_result
                 before = transcript.load(jp)
                 self.assertEqual(before["segments"][0]["words"][0]["w"], "другое")
-                review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
-                                              "text": text, "heard": mode == "voice"}],
+                review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"],
+                                              "text": text, "heard": mode == "voice"}]),
                                         "local", trusted_actor="human")
                 result = core_apply.apply_answers(jp, md)
                 after = transcript.load(jp)
@@ -773,11 +774,15 @@ class WorkerSnapshotTests(unittest.TestCase):
                 draft_id, draft_operation = str(uuid.uuid4()), str(uuid.uuid4())
                 final_id, final_operation = str(uuid.uuid4()), str(uuid.uuid4())
 
+                prepared = {}           # у мест коды (план Р, 2.0); повтор операции — те же данные, те же коды
+
                 def commit(layout, recording_id, operation_id):
-                    data = self.worker_result()
-                    data["file"] = str(source)
+                    if recording_id not in prepared:
+                        data = self.worker_result()
+                        data["file"] = str(source)
+                        prepared[recording_id] = db_record.with_place_uids(data)
                     return recordings.commit_worker_result(
-                        store, data, str(source), root_id, context,
+                        store, copy.deepcopy(prepared[recording_id]), str(source), root_id, context,
                         recording_id=recording_id, operation_id=operation_id,
                         generated_at="2026-11-16T00:00:00+00:00",
                         document_paths=layout["paths"])
@@ -907,7 +912,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                     {"label": "Другое", "decision": {"text": "другое"}}]}
                 def cut_with_concurrent_change(_source, t1, _t2, _out):
                     Path(_out).write_bytes(b"new clip")
-                    state = recordings.read_review_pack_state(json_path)
+                    state = review_answers.read_pack_state(json_path)
                     # параллельная ревизия разбора без документа; событие карточки её больше не создаёт (Х1)
                     state["heard"] = {"": [[0.0, 0.1]]}
                     recordings.write_review_pack_state(json_path, state)
@@ -980,15 +985,17 @@ class WorkerSnapshotTests(unittest.TestCase):
                         process.terminate()
                         process.wait(timeout=10)
                     accepted = review_pack.add_answers(
-                        json_path, [{"id": "r1", "version": pack["version"], "option": 0}], "local")
+                        json_path, db_record.answers_for(json_path, [{"id": "r1", "version": pack["version"], "option": 0}]), "local")
                     self.assertEqual(accepted["answered"], 1)
                     self.assertFalse((review_pack.pack_dir(json_path) / "answers.json").exists())
-                    self.assertEqual(review_pack.answers_state(json_path)["answers"]["r1"]["option"], 0)
+                    # ответ без автора ждёт подтверждения (план Р): он среди ответов места, не действующий
+                    [row] = review_pack.answers_state(json_path)["places"]["r1"]["answers"]
+                    self.assertEqual(row["payload"]["option"], 0)
                     stale = review_pack.answers_state(json_path)
                     fresh = review_pack.answers_state(json_path)
-                    fresh["heard"] = {"": [[0.0, 0.1]]}     # ревизия разбора без документа (Х1: не событие)
+                    fresh["heard"] = {"": [[0.0, 0.2]]}     # ревизия разбора без документа (Х1: не событие)
                     recordings.write_review_pack_state(json_path, fresh)
-                    stale["answers"] = {}
+                    stale["heard"] = {"": [[0.5, 0.6]]}     # ответы — строки (план Р): устаревает итог снимка
                     with self.assertRaises(storage.Conflict):
                         recordings.write_review_pack_state(json_path, stale)
                     with mock.patch.object(recordings, "materialize_recording", return_value=[]):
@@ -1028,7 +1035,7 @@ class WorkerSnapshotTests(unittest.TestCase):
                 collision_paths["md"] = stored_conspects[0]["md_relative"]
                 with self.assertRaises(storage.Conflict):
                     recordings.commit_worker_result(
-                        store, self.worker_result(), str(source), root_id, context,
+                        store, db_record.with_place_uids(self.worker_result()), str(source), root_id, context,
                         recording_id=str(uuid.uuid4()), operation_id=str(uuid.uuid4()),
                         generated_at="2026-11-16T00:00:00+00:00",
                         document_paths=collision_paths)
@@ -1206,7 +1213,7 @@ class BackendSelectionTests(unittest.TestCase):
                     mock.patch.object(worker, "diarize",
                                       return_value=([(0.0, 1.0, "s1")], {}, None, None)), \
                     mock.patch.object(voices, "Embedder", FakeEmbedder), \
-                    mock.patch.object(worker, "run_words", return_value=data):
+                    mock.patch.object(worker, "run_words", return_value=db_record.with_place_uids(data)):
                 worker.main()
             result = json.loads(status.read_text(encoding="utf-8"))
             self.assertEqual(result["state"], "done")
@@ -1227,10 +1234,10 @@ class BackendSelectionTests(unittest.TestCase):
                     checked.close()
                 pack = review_pack.build(jp, [{"id": "r1", "question": "Проверьте",
                                                "options": [{"label": "Оставить", "decision": {}}]}])
-                review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 0}],
+                review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"], "option": 0}]),
                                         "local", trusted_actor="human")
                 self.assertEqual(core_apply.apply_answers(jp, md)["applied_from_answers"], 1)
-                review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "kind": "revert"}],
+                review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"], "kind": "revert"}]),
                                         "local", trusted_actor="human")
                 self.assertEqual(core_apply.apply_answers(jp, md)["reverted"], ["r1"])
                 conspect.save_linked(jp, "Краткий", "Обсуждается «тест».")
@@ -1300,7 +1307,7 @@ class BackendSelectionTests(unittest.TestCase):
                 data["review"][0].pop("word_ids")
                 rid = str(uuid.uuid4())
                 recordings.commit_worker_result(
-                    store, data, audio, root_id, recordings.operation_context(store, "model"),
+                    store, db_record.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
                     recording_id=rid, operation_id=str(uuid.uuid4()), generated_at="2026-11-16T00:00:00Z",
                     document_paths=targets)
                 recordings.materialize_recording(store, rid)
@@ -1313,25 +1320,24 @@ class BackendSelectionTests(unittest.TestCase):
                         mock.patch.object(review_pack, "cut_clip",
                                           side_effect=lambda _s, t1, _t2, _out: t1):
                     pack = review_pack.build(jp, [item])
-                    review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 0}], "local")
-                    answer = review_pack.answers_state(jp)["answers"]["r1"]
+                    review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"], "option": 0}]), "local")
+                    # блок Р: ответ неизвестного автора ждёт подтверждения — он среди ответов места, не «готово»
+                    [row] = review_pack.answers_state(jp)["places"]["r1"]["answers"]
+                    answer = review_pack.row_answer(row)
                     self.assertEqual(answer["actor_kind"], "unknown")
                     self.assertIsNone(answer["author_ref"]["user_id"])
                     self.assertEqual(answer["initiated_by"]["user_name_snapshot"], "Первый")
-                    document = store.get_document(rid, recordings.document_binding(store, rid)["document_revision"])
-                    public_answer = json.loads(document["json"])["review"]["answers"]["r1"]
-                    self.assertEqual(public_answer["option"], 0)
-                    self.assertEqual(public_answer["initiated_by"]["user_name_snapshot"], "Первый")
-                    with self.assertRaisesRegex(core.CoreError, "неизвестного происхождения"):
-                        core_apply.apply_answers(jp, md)
+                    waiting = core_apply.apply_answers(jp, md)      # ждёт подтверждения: пропущен с причиной
+                    self.assertEqual(next(r for r in waiting["outcomes"] if r["id"] == "r1")["outcome"],
+                                     "waiting_confirmation")
                     import server
                     import confirm
                     with mock.patch.object(confirm, "require", side_effect=confirm.NotConfirmed("отказ")):
                         self.assertIn("отказ", asyncio.run(server.request_review_answer_verification(rid, ["r1"])))
-                    self.assertNotIn("confirmation_context", review_pack.answers_state(jp)["answers"]["r1"])
+                    self.assertEqual(review_pack.answers_state(jp)["places"]["r1"]["state"], "waiting")
                     with mock.patch.object(confirm, "require", return_value="dialog") as approved:
                         response = asyncio.run(server.request_review_answer_verification(rid, ["r1"]))
-                    self.assertEqual(json.loads(response)["confirmed"], ["r1"])
+                    self.assertEqual(json.loads(response)["confirmed"], [answer["answer_id"]])   # точный ответ места
                     approved.assert_called_once()
                     settings.set_user_display_name(store, "Второй")
                     before = store.get_current(rid)
@@ -1369,12 +1375,23 @@ class BackendSelectionTests(unittest.TestCase):
                     self.assertIn("r1", review_pack.answers_state(jp)["applied_answers"])
                     applied_state = review_pack.answers_state(jp)
                     self.assertEqual(applied_state["answers"]["r1"]["actor_kind"], "unknown")
-                    self.assertEqual(applied_state["answers"]["r1"]["confirmation_context"]["author_ref"]
-                                     ["user_name_snapshot"], "Первый")
+                    decided = {d["decision_id"]: d for d in applied_state["_decision_rows"]}
+                    in_force = decided[applied_state["in_force"]["r1"]]
+                    self.assertEqual(list(in_force["outcome"]["confirmed_by"]), [answer["answer_id"]])
+                    # в документе — ответ решения (план Р, А7), с тем, кто начал отправку
+                    public_answer = json.loads(document["json"])["review"]["answers"][answer["answer_id"]]
+                    self.assertEqual(public_answer["option"], 0)
+                    self.assertEqual(public_answer["initiated_by"]["user_name_snapshot"], "Первый")
                     self.assertEqual(applied_state["application_events"][-1]["context"]["author_ref"]
                                      ["user_name_snapshot"], "Второй")
                     self.assertEqual(transcript.load(jp)["review"][0]["status"], "resolved")
-                    review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"], "option": 1}],
+                    # ответ человека расходится с внесённым ответом другого автора (план Р); решает выбор с меткой
+                    review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"], "option": 1}]),
+                                            "local", trusted_actor="human")
+                    self.assertEqual(review_pack.answers_state(jp)["places"]["r1"]["state"], "diverged")
+                    label = review_pack.places_report(jp)["labels"]["r1"]
+                    review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"], "option": 1,
+                                                                            "seen_place_seq": label}]),
                                             "local", trusted_actor="human")
                     human_answer = review_pack.answers_state(jp)["answers"]["r1"]
                     self.assertEqual(human_answer["actor_kind"], "human")
@@ -1385,24 +1402,24 @@ class BackendSelectionTests(unittest.TestCase):
                     self.assertEqual(changed["pending_new"], [])
                     self.assertEqual(changed["replaced"], ["r1"])
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "другое")
-                    review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
-                                                  "kind": "revert"}], "local", trusted_actor="human")
+                    review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"],
+                                                  "kind": "revert"}]), "local", trusted_actor="human")
                     undone = core_apply.apply_answers(jp, md)
                     self.assertEqual(undone["reverted"], ["r1"])
                     self.assertEqual(transcript.load(jp)["review"][0]["status"], "open")
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "тест")
                     self.assertNotIn("r1", review_pack.answers_state(jp)["applied_answers"])
-                    review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
-                                                  "kind": "free", "text": "новое"}], "local", trusted_actor="human")
+                    review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"],
+                                                  "kind": "free", "text": "новое"}]), "local", trusted_actor="human")
                     free = core_apply.apply_answers(jp, md)
                     self.assertIn("r1", free["free_text"]["successful_ids"])
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "новое")
-                    review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
-                                                  "kind": "revert"}], "local", trusted_actor="human")
+                    review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"],
+                                                  "kind": "revert"}]), "local", trusted_actor="human")
                     self.assertEqual(core_apply.apply_answers(jp, md)["reverted"], ["r1"])
                     self.assertEqual(transcript.load(jp)["segments"][0]["words"][0]["w"], "тест")
-                    review_pack.add_answers(jp, [{"id": "r1", "version": pack["version"],
-                                                  "option": 0}], "local", trusted_actor="human")
+                    review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": pack["version"],
+                                                  "option": 0}]), "local", trusted_actor="human")
                     with mock.patch.object(recordings, "materialize_recording", return_value=[]):
                         with self.assertRaisesRegex(core.CoreError, "документа не завершено"):
                             core_apply.apply_answers(jp, md)

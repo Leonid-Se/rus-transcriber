@@ -24,6 +24,7 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 import core  # noqa: E402
+import db_record  # noqa: E402
 import core_apply  # noqa: E402
 import quotes  # noqa: E402
 import recordings  # noqa: E402
@@ -268,7 +269,7 @@ def pause_files(data=None, questions=None):
                 root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
                 rid = str(uuid.uuid4())
                 recordings.commit_worker_result(
-                    store, data, audio, root_id, recordings.operation_context(store, "model"),
+                    store, db_record.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
                     recording_id=rid, operation_id=str(uuid.uuid4()),
                     generated_at="2026-11-16T00:00:00Z", document_paths=targets)
                 recordings.materialize_recording(store, rid)
@@ -287,7 +288,7 @@ class PauseCase(unittest.TestCase):
         PauseCase._ts += 1
         answer = {"id": aid, "version": version, "ts": f"2026-11-23T10:{PauseCase._ts // 60:02d}:"
                   f"{PauseCase._ts % 60:02d}", **row}
-        return review_pack.add_answers(jp, [answer], "local", trusted_actor="human")
+        return review_pack.add_answers(jp, db_record.answers_for(jp, [answer]), "local", trusted_actor="human")
 
     @staticmethod
     def flat(jp):

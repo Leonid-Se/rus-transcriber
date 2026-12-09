@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 import core
+import db_record  # noqa: E402
 import core_apply
 import documents
 import recordings
@@ -394,8 +395,8 @@ class EveryWritePathChecksFirst(unittest.TestCase):
         pack = review_pack.build(jp, [question])
         row = {"id": "r1", "version": pack["version"], "text": "другое", "heard": False}
         if name == "card":
-            return lambda: review_pack.add_answers(jp, [row], "local", trusted_actor="human")
-        review_pack.add_answers(jp, [row], "local", trusted_actor="human")
+            return lambda: review_pack.add_answers(jp, db_record.answers_for(jp, [row]), "local", trusted_actor="human")
+        review_pack.add_answers(jp, db_record.answers_for(jp, [row]), "local", trusted_actor="human")
         return lambda: core_apply.apply_answers(jp, md)
 
     @staticmethod
@@ -406,7 +407,9 @@ class EveryWritePathChecksFirst(unittest.TestCase):
         transcript.save(data, jp)
 
     def test_manual_edit_of_any_file_stops_every_path_before_the_database(self):
-        for name in ("save", "card", "answers", "restore"):
+        # блок Р: ответ на карточку — строка review_answers, файлы записи он не пишет (план Р, раздел 6), поэтому пути
+        # «card» здесь нет: проверка ручной правки — у «Применить» (answers), которое пишет документ
+        for name in ("save", "answers", "restore"):
             for kind in KINDS:
                 with self.subTest(path=name, kind=kind):
                     with self.helper.answer_files(self.helper.answer_result(word_ids=True)) as (jp, md):

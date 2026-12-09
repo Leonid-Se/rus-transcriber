@@ -41,6 +41,21 @@ import uuid
 from pathlib import Path
 
 from review_answers import (  # noqa: F401
+    CARD_FP_FIELDS as _CARD_FP_FIELDS,
+    card_fp as _card_fp,
+    PLACE_DIVERGED,
+    PLACE_READY,
+    PLACE_WAITING,
+    derive,
+    mark_kept,
+    new_decision,
+    place_answers,
+    place_seq,
+    place_skip_why,
+    in_force_answer,
+    place_summary,
+    read_pack_state,
+    row_answer,
     ANCHOR_CAUSE,
     ANCHOR_CONFLICT_WHY,
     ANCHOR_DETAIL_PREFIX,
@@ -92,7 +107,6 @@ from review_answers import (  # noqa: F401
     _now,
     _place_words,
     _read_answers,
-    _reject_keep,
     _same,
     _seen_fp,
     _sig,
@@ -223,8 +237,6 @@ def cut_clip(src, start, stop, out):
 
 # Поля карточки, по которым её замена считается тем же вопросом (повтор ничего не пишет). Контекст соседних
 # реплик (reply/before/after) сюда не входит: правка соседнего места не делает вопрос другим.
-_CARD_FP_FIELDS = ("question", "options", "recommended", "answer_mode", "word_ids", "listen_fp", "t1", "t2",
-                   "speaker", "text")
 # Копии для «Не отменять» нужны только живому ответу, не ответу в истории карточки.
 _ANSWER_PRIVATE = ("applied_answer", "keep_request")
 # В облако не уходит и путь к голосовому файлу на этом компьютере (в нём имя пользователя Windows):
@@ -415,6 +427,9 @@ def _card(T, data, it, q, context):
         "options": [{"label": str(o.get("label", "")), "decision": o.get("decision") or {}} for o in opts],
         "recommended": None if it.get("asr_problem") or gap or contradiction else q.get("recommended"),
         "note": note, "priority": card_priority(it, context)}
+    if it.get("place_uid"):
+        # код места (блок Р, TR-3): ответ несёт его от показа до записи; в отпечаток вопроса не входит
+        manifest_item["place_uid"] = it["place_uid"]
     if contradiction:
         # варианты привязаны к словам, которые видел человек: ответ сверяется с ними при «Применить»
         manifest_item["seen_fp"] = _seen_fp(data, it)
@@ -583,15 +598,11 @@ def check_rebuild(json_path):
     """Ранняя проверка перед пересборкой (до резки клипов): RebuildRefused, если есть ждущие ответы.
     build повторяет её под замком ответов."""
     import recordings
-    store = recordings.read_review_pack_state(json_path)
+    store = read_pack_state(json_path)
     rep = rebuild_check(store, store.get("manifest") or {})
     if rep["waiting"]:
         raise RebuildRefused(rep["waiting"])
     return rep
-
-
-def _card_fp(item, skip=()):
-    return json.dumps({k: item.get(k) for k in _CARD_FP_FIELDS if k not in skip}, ensure_ascii=False, sort_keys=True)
 
 
 def _same_question(old, new):
@@ -710,7 +721,7 @@ def _build_pack(json_path, items, T, data, src, review, pd, clips_dir, portion=N
         out.append(_attach_clip(manifest_item, times, src, clips_dir / f"{n}.mp3", pd, strict=True))
     body = json.dumps(out, ensure_ascii=False, sort_keys=True)
     version = time.strftime("%Y%m%d%H%M%S-") + hashlib.sha1(body.encode()).hexdigest()[:6]
-    man = {"version": version, "pack_rev": 0, "job_json": str(json_path), "audio": src.name,
+    man = {"version": version, "pack_rev": 0, "audio": src.name,
            "audio_sha256": data.get("audio_sha256"),
            "recording_id": data.get("recording_id"), "source_revision": data.get("source_revision"),
            "speakers": data.get("speakers"), "created": _now(),
@@ -745,7 +756,8 @@ def _build_write(json_path, data, pd, clips_dir, out, skipped, version, man):
         expected_versions = ans.get("_expected_versions")
         # прослушанные отрезки — факт о звуке записи, не о вопросах: переходят в новый пакет (раздел 10)
         heard = _heard_carried(ans, man)
-        ans = {"version": version, "answers": {}, "conflicts": [], "rejected": [], "heard": heard}
+        # ответы и решения — строки таблиц, остаются; в силе на новых вопросах ничего нет (план Р, 2.2)
+        ans = {"version": version, "heard": heard, "decisions": list(ans.get("decisions") or []), "in_force": {}}
         if expected_versions is not None:
             ans["_expected_versions"] = expected_versions
     ans["version"] = version
@@ -796,6 +808,8 @@ def _history_row(old, answer, applied, conflicts, why):
            "recommended": old.get("recommended"), "clip": old.get("clip"), "at": _now(), "why": why}
     if answer_is_current(answer, old):
         row["answer"] = {k: copy.deepcopy(v) for k, v in answer.items() if k not in _ANSWER_PRIVATE}
+        if answer.get("answer_id"):
+            row["answer_id"] = answer["answer_id"]      # история хранит ссылку; ответ собирается по строке (план Р)
         row["applied"] = applied
     if conflicts:
         row["conflicts"] = conflicts
@@ -834,6 +848,18 @@ def _refresh_priority(items, index, old, new, rep):
         rep.setdefault("priority_updated", []).append(old["id"])
 
 
+def _answer_with_applied(store, aid):
+    """Действующий ответ места для истории; поверх применённого — с копией применённого (applied_answer), её
+    теперь даёт строка решения в силе, а не копия в ответе."""
+    answer = copy.deepcopy((store.get("answers") or {}).get(aid))
+    applied = in_force_answer(store, aid)
+    if answer is None:
+        return applied
+    if applied is not None and _sig(applied) != _sig(answer):
+        answer["applied_answer"] = applied
+    return answer
+
+
 def _put_card(store, items, index, old, new, applied, why, rep, reverted=False):
     """Записать карточку new в список items (общее для upsert_cards и append_cards). Новая — в конец; заменённая
     (old) уходит в history с её ответом, ответ, отметка применения и снимок отмены прежней редакции снимаются."""
@@ -843,18 +869,18 @@ def _put_card(store, items, index, old, new, applied, why, rep, reverted=False):
         items.append(new)
         rep["added"].append({"id": aid, "rev": 1, "clip": bool(new["clip"])})
         return
-    answers = store.setdefault("answers", {})
-    conflicts = [c for c in store.get("conflicts") or [] if c.get("id") == aid]
-    rows, not_carried = _history_rows(old, answers.get(aid), applied.get(aid), conflicts, why, reverted)
+    answer = _answer_with_applied(store, aid)
+    conflicts = [{"id": aid, "answer_ids": [a.get("answer_id") for a in c.get("answers") or []]}
+                 for c in store.get("conflicts") or [] if c.get("id") == aid]
+    rows, not_carried = _history_rows(old, answer, applied.get(aid), conflicts, why, reverted)
     new["history"] = list(old.get("history") or []) + rows
     if not_carried:
         rep.setdefault("answers_not_carried", []).append({"id": aid, "rev": card_rev(old)})
-    answers.pop(aid, None)
-    if conflicts:
-        store["conflicts"] = [c for c in store["conflicts"] if c.get("id") != aid]
-    if "applied_answers" in store:
-        store["applied_answers"].pop(aid, None)
-    (store.get("undo_snapshots") or {}).pop(aid, None)
+    # ответы прежней редакции остаются строками; в силе на новой редакции ничего нет
+    (store.get("answers") or {}).pop(aid, None)
+    store["conflicts"] = [c for c in store.get("conflicts") or [] if c.get("id") != aid]
+    for field in ("in_force", "applied_answers", "undo_snapshots"):
+        (store.get(field) or {}).pop(aid, None)
     items[index[aid]] = new
     rep["replaced"].append({"id": aid, "rev": new["rev"], "clip": bool(new["clip"])})
 
@@ -1399,6 +1425,34 @@ def _automation_diagnostic(data, item):
             "speech_interval": dict(turn) if turn else None}
 
 
+STATE_RU = {PLACE_READY: "готово", PLACE_DIVERGED: "ответы расходятся", PLACE_WAITING: "ждёт подтверждения",
+            "none": "нет ответа"}
+
+
+def places_report(json_path, state=None):
+    """Ответы по местам (план Р, А7): одно чтение строк — для MCP review_pack_info и rt review-answers. state —
+    уже прочитанное состояние пакета (answers_state), иначе читается здесь.
+    -> {"version", "places": [{id, card, state, state_ru, place_seq, why?, answers}], "labels": {rN: метка}}"""
+    state = state if state is not None else answers_state(json_path)
+    man = state.get("manifest") or {}
+    numbers = card_order(man)
+    rows = []
+    for item in man.get("items") or []:
+        aid = item["id"]
+        place = (state.get("places") or {}).get(aid)
+        if place is None:
+            continue
+        summary = place_summary(place)
+        row = {"id": aid, "card": numbers.get(aid), "state": summary["state"],
+               "state_ru": STATE_RU.get(summary["state"], summary["state"]), "place_seq": summary["place_seq"],
+               "answers": summary["answers"]}
+        why = place_skip_why(summary["state"])
+        if why:
+            row["why"] = f"№{numbers.get(aid, '?')}: {why}"
+        rows.append(row)
+    return {"version": man.get("version"), "places": rows, "labels": {r["id"]: r["place_seq"] for r in rows}}
+
+
 def answers_state(json_path, default=None):
     return _read_answers(json_path, {"answers": {}} if default is None else default)
 
@@ -1548,7 +1602,10 @@ def cloud_bundle(json_path, artifact_url=None):
                answer_states=answer_states_of(store, man, outcome_details=False,
                                               stale=source_unavailable_ids(man, transcript_revisions(json_path))),
                conflicts=[{"id": c["id"]} for c in store.get("conflicts") or []],
-               applied=bool(store.get("applied_at")), applied_at=store.get("applied_at"),
+               # облачный договор (план Р, TR-9): по каждой карточке — действующие ответы, исход места и метка;
+               # облако их только показывает, на спорной карточке — «ответы расходятся, решите на ноутбуке»
+               place_answers={aid: _cloud_place(place) for aid, place in (store.get("places") or {}).items()},
+               applied=bool(store.get("applied_answers")),
                clips_removed=not have, artifact_url=meta.get("artifact_url"),
                heard_ids=heard_ids(store, man))
     out.pop("job_json", None)                        # пути ноутбука в облако не нужны
@@ -1571,6 +1628,15 @@ def cloud_bundle(json_path, artifact_url=None):
     return {"base": str(pd), "files": files, "remove": sorted(set(clips) - set(have)),
             "artifact_url": meta.get("artifact_url"),
             "applied": out["applied"], "answered": len(out["answers"]), "items": len(man["items"])}
+
+
+def _cloud_place(place):
+    summary = place_summary(place)
+    for row in summary["answers"]:
+        row.pop("author_user_id", None)
+    if summary["state"] == "diverged":
+        summary["why"] = "ответы расходятся, решите на ноутбуке"
+    return summary
 
 
 def _cloud_answer(a):

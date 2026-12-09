@@ -35,6 +35,8 @@ PROJECT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT))
 
 import core  # noqa: E402
+import db_record  # noqa: E402
+import review_answers  # noqa: E402
 import core_apply  # noqa: E402
 import legacy_anchors as LA  # noqa: E402
 import recordings  # noqa: E402
@@ -130,7 +132,7 @@ def add_recording(db, folder, name, migrated=True, mutate=None, pack=True, new_s
         root_id, targets = recordings.prepare_new_layout(store, layout["root"], layout["paths"])
         rid = str(uuid.uuid4())
         recordings.commit_worker_result(
-            store, data, audio, root_id, recordings.operation_context(store, "model"),
+            store, db_record.with_place_uids(data), audio, root_id, recordings.operation_context(store, "model"),
             recording_id=rid, operation_id=str(uuid.uuid4()),
             generated_at="2026-11-28T00:00:00Z", document_paths=targets)
         recordings.materialize_recording(store, rid)
@@ -171,11 +173,11 @@ def report(db, rid=None):
 class Case(unittest.TestCase):
     _ts = 0
 
-    def answer(self, jp, version, aid, option=0, rev=None):
+    def answer(self, jp, version, aid, option=0, rev=None, **extra):
         Case._ts += 1
-        return review_pack.add_answers(jp, [{"id": aid, "version": version, "kind": "option", "option": option,
+        return review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": aid, "version": version, "kind": "option", "option": option,
                                              "ts": f"2026-11-28T10:00:{Case._ts:02d}",
-                                             **({"rev": rev} if rev else {})}],
+                                             **({"rev": rev} if rev else {}), **extra}]),
                                        "local", trusted_actor="human")
 
     @staticmethod
@@ -283,31 +285,24 @@ class ReviewFixes(Case):
             self.assertNotIn("изменились", state["why"])
 
     def test_confirm_of_check_on_wrong_words_is_refused(self):
-        """T265c-1: ответы ноутбука и облака разошлись, облачный внесён с отметкой «проверьте» (до защиты); человек
-        подтверждает его на ноутбуке. Подтверждение прежде проходило без сверки привязки и закрывало место на чужих
-        словах."""
+        """T265c-1: ответы ноутбука и облака разошлись; человек выбирает облачный на ноутбуке. Прежде подтверждение
+        «проверьте» проходило без сверки привязки и закрывало место на чужих словах. В плане Р отметки «проверьте»
+        нет (расхождение решает выбор), но выбор применяется тем же путём — со сверкой привязки."""
         with record() as (jp, md, version, _db, _rid):
             self.answer(jp, version, "r1", option=0)
             Case._ts += 1
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "kind": "option", "option": 1,
-                                          "ts": f"2026-11-28T10:00:{Case._ts:02d}"}], "cloud")
-            with recordings.operation_for_document(jp, "human"):
-                state = recordings.read_review_pack_state(jp)
-                state["answers"]["r1"]["confirmation_context"] = recordings.context_for_document(jp)
-                review_pack._write_answers(jp, state)
-            with mock.patch.object(LA, "card_conflicts", return_value={}):
-                rep = core_apply.apply_answers(jp, md)
-            self.assertEqual(next(r for r in rep["outcomes"] if r["id"] == "r1")["outcome"], "applied_check")
-            self.assertEqual(self.place(jp, "r1")["status"], "human")
-            after = transcript.load(jp)["segments"]
-            self.answer(jp, version, "r1", option=1)          # человек подтверждает тот же ответ
-            st = review_pack.answers_state(jp)
-            self.assertTrue(review_pack.confirms_check(st["answers"]["r1"], st.get("application_events") or []))
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "kind": "option", "option": 1,
+                                          "ts": f"2026-11-28T10:00:{Case._ts:02d}"}]), "cloud")
+            self.assertEqual(review_pack.answers_state(jp)["places"]["r1"]["state"], "diverged")
+            before = transcript.load(jp)["segments"]
+            label = review_pack.places_report(jp)["labels"]["r1"]
+            self.answer(jp, version, "r1", option=1, seen_place_seq=label)     # выбор человека
+            self.assertEqual(review_pack.answers_state(jp)["places"]["r1"]["state"], "ready")
             row = next(r for r in core_apply.apply_answers(jp, md)["outcomes"] if r["id"] == "r1")
             self.assertEqual(row["outcome"], "apply_conflict")
             self.assertEqual(row["why"], review_pack.ANCHOR_CONFLICT_WHY)
-            self.assertEqual(self.place(jp, "r1")["status"], "human", "место закрыто на чужих словах")
-            self.assertEqual(transcript.load(jp)["segments"], after)
+            self.assertNotEqual(self.place(jp, "r1")["status"], "resolved", "место закрыто на чужих словах")
+            self.assertEqual(transcript.load(jp)["segments"], before)
 
     def test_card_rebuilt_after_repair_applies(self):
         """О265c-2: после ремонта (верные word_ids и отметка) пересобранная карточка вносится."""
@@ -345,8 +340,8 @@ class ReviewFixes(Case):
     def test_leave_to_human_from_card_passes(self):
         with record() as (jp, md, version, _db, _rid):
             Case._ts += 1
-            review_pack.add_answers(jp, [{"id": "r1", "version": version, "kind": "human",
-                                          "ts": f"2026-11-28T10:00:{Case._ts:02d}"}], "local", trusted_actor="human")
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r1", "version": version, "kind": "human",
+                                          "ts": f"2026-11-28T10:00:{Case._ts:02d}"}]), "local", trusted_actor="human")
             self.assertIsNone(review_pack.answer_guard(jp, md, "r1", {"kind": "human", "version": version}))
             rep = core_apply.apply_answers(jp, md)
             self.assertNotEqual(next(r for r in rep["outcomes"] if r["id"] == "r1")["outcome"], "apply_conflict")
@@ -717,12 +712,10 @@ class Repair(Case):
         def patches(old, new):
             return [{"start": n, "remove": 1, "restore": [copy.deepcopy(a)]}
                     for n, (a, b) in enumerate(zip(old, new)) if a != b]
-        state = review_pack.answers_state(jp)
-        state["undo_snapshots"][aid] = {"format": 2, "edits_before": len(before.get("edits") or []),
-                                        "segment_patches": patches(before["segments"], after["segments"]),
-                                        "review_patches": patches(before["review"], after["review"]),
-                                        "after": transcript._undo_fingerprint(after)}
-        review_pack._write_answers(jp, state)
+        db_record.set_undo_snapshot(jp, aid, {"format": 2, "edits_before": len(before.get("edits") or []),
+                                              "segment_patches": patches(before["segments"], after["segments"]),
+                                              "review_patches": patches(before["review"], after["review"]),
+                                              "after": transcript._undo_fingerprint(after)})
         self.answer(jp, version, "r3")
         core_apply.apply_answers(jp, md)
         self.assertEqual(self.place(jp, "r3")["status"], "resolved")
@@ -841,7 +834,7 @@ class RepairReview(Case):
         with record() as (jp, md, version, _db, _rid):
             self.as_before_fix(jp, md, version, "r1", option=1)
             self.answer(jp, version, "r1", option=0)
-            self.assertIn("applied_answer", review_pack.answers_state(jp)["answers"]["r1"])
+            self.assertEqual(review_pack.answers_state(jp)["applied_answers"]["r1"], ["option", 1, None])
             repair()
             rows = [r for r in self.card(jp, "r1")["history"] if r.get("answer")]
             self.assertEqual([(r["answer"]["option"], r["applied"], r.get("reverted", False)) for r in rows],
@@ -872,7 +865,7 @@ class RepairReview(Case):
             self.assertIn({"id": "r1", "why": LA.LEFT_CARD_NOT_REBUILT}, result["left"])
             after = review_pack.answers_state(jp)
             self.assertEqual(after["answers"]["r1"], before["answers"]["r1"])
-            self.assertEqual(after["answers"]["r1"]["applied_answer"]["option"], 1)
+            self.assertEqual(after["applied_answers"]["r1"], ["option", 1, None])
             self.assertEqual(after["applied_answers"]["r1"], before["applied_answers"]["r1"])
             self.assertIn("r1", after["undo_snapshots"])
             self.assertEqual(transcript.load(jp)["segments"][0], words[0], "снят ответ на месте, которое не тронуто")
@@ -895,7 +888,7 @@ class RepairReview(Case):
             self.assertEqual(backups(db), [])
             self.assertEqual(head(db, rid)["source_revision"], before["source_revision"])
             self.assertFalse(report(db, rid)["repaired"])
-            self.assertIn("applied_answer", review_pack.answers_state(jp)["answers"]["r1"])
+            self.assertEqual(review_pack.answers_state(jp)["applied_answers"]["r1"], ["option", 1, None])
 
     def test_new_answer_after_backup_writes_nothing(self):
         """T270b-1: ответ появился после резерва, до записи под замком — ремонт не пишет (резерв — состояние перед

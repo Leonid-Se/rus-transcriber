@@ -18,6 +18,7 @@ from unittest import mock
 from urllib.parse import quote, urlsplit
 
 import documents
+import db_record  # noqa: E402
 import model_tasks
 import paths
 import recordings
@@ -88,7 +89,7 @@ class P5ServiceTests(unittest.TestCase):
                 "quality": {}, "review": [], "review_done": False,
                 "segments": [{"start": 0, "end": count, "speaker": "Спикер 1", "words": words}]}
         recordings.commit_worker_result(
-            self.store, data, self.source, root_id, recordings.operation_context(self.store, "model"),
+            self.store, db_record.with_place_uids(data), self.source, root_id, recordings.operation_context(self.store, "model"),
             recording_id=ident, operation_id=str(uuid.uuid4()),
             generated_at="2026-01-01T00:00:00Z", document_paths=doc_paths)
         recordings.materialize_recording(self.store, ident)
@@ -312,7 +313,7 @@ class ScreenRecordingListTests(unittest.TestCase):
         if recorded_at is not None:
             data["recorded_at"] = recorded_at
         recordings.commit_worker_result(
-            self.store, data, source, root_id, recordings.operation_context(self.store, "model"),
+            self.store, db_record.with_place_uids(data), source, root_id, recordings.operation_context(self.store, "model"),
             recording_id=ident, operation_id=str(uuid.uuid4()),
             generated_at="2026-01-01T00:00:00Z", document_paths=doc_paths)
         if review:

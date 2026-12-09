@@ -78,8 +78,6 @@
   "core_conflicts.py -> documents._digest": 6,
   "core_conflicts.py -> documents._file_digest": 1,
   "core_conflicts.py -> documents._read_only_target": 3,
-  "core_conflicts.py -> review_pack._applied_map": 1,
-  "core_conflicts.py -> review_pack._write_answers": 1,
   "core_conflicts.py -> storage._DRIVE_REMOVABLE": 1,
   "core_conflicts.py -> storage._connect": 2,
   "core_conflicts.py -> storage._drive_type": 1,

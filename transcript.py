@@ -1610,6 +1610,13 @@ def human_confirmation(word, data=None):
     return None
 
 
+def new_place_uid():
+    """Постоянный код появления места разбора (блок Р, TR-3): ставится там, где месту выдаётся номер rN, и не
+    меняется, пока место живёт. Номер rN выдаётся повторно (после возврата версии, при повторной обработке), код —
+    нет: ответ применяется только к месту с тем же кодом."""
+    return str(uuid.uuid4())
+
+
 def _next_place_id(data):
     numbers = [int(m.group(1)) for i in data.get("review") or [] for m in [re.fullmatch(r"r(\d+)", str(i.get("id")))]
                if m]
@@ -1630,7 +1637,8 @@ def propose_contradiction(data, words, proposal, confirmed=None):
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     current = " ".join(w["w"] for w in words)
     if item is None:
-        item = {"id": _next_place_id(data), "status": "open", "t": words[0]["s"], "t1": words[0]["s"],
+        item = {"id": _next_place_id(data), "place_uid": new_place_uid(), "status": "open", "t": words[0]["s"],
+                "t1": words[0]["s"],
                 "t2": words[-1]["s"], "speaker": proposal.get("speaker_now"), "reasons": [CONTRADICTION],
                 "text": current, "word_ids": ids}
         places.append(item)

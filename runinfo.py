@@ -342,11 +342,15 @@ def memory_status():
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
                 return {"total_mb": int(m.total // 2 ** 20), "free_mb": int(m.avail // 2 ** 20)}
         else:
-            info = {}
-            for line in Path("/proc/meminfo").read_text(encoding="ascii", errors="replace").splitlines():
-                k, _, v = line.partition(":")
-                info[k.strip()] = int(v.split()[0]) if v.split() else 0
-            return {"total_mb": info["MemTotal"] // 1024, "free_mb": info["MemAvailable"] // 1024}
+            from resource_limits import memory_budget
+            memory = memory_budget()
+            total, free = memory["host_total_bytes"], memory["effective_available_bytes"]
+            limit = memory["cgroup_limit_bytes"]
+            if total is not None and limit is not None:
+                total = min(total, limit)
+            return {"total_mb": total // 2 ** 20 if total is not None else None,
+                    "free_mb": free // 2 ** 20 if free is not None else None,
+                    "cgroup_checked": memory["quota_checked"]}
     except Exception:
         pass
     return {"total_mb": None, "free_mb": None}
@@ -403,9 +407,8 @@ def other_heavy_jobs(jobs_dir, limit, own_slots=0):
         import jobslots
         busy = 0
         slots = Path(jobs_dir) / "slots"
-        for n in range(max(1, int(limit or 1))):
-            p = slots / f"slot{n}.lock"
-            if not p.is_file():
+        for p in slots.glob("slot*.lock"):
+            if not re.fullmatch(r"slot[0-9]+\.lock", p.name) or not p.is_file():
                 continue
             with open(p, "a+") as f:
                 if not jobslots._try_lock(f):
@@ -546,9 +549,11 @@ def hardware(run=None):
                     break
         except OSError:
             pass
+        from resource_limits import cpu_budget
+        budget = cpu_budget() if sys.platform == "linux" else None
         return {"status": "partial", "cpu": {"model": cpu_model or platform.processor() or None,
                                              "cores": None, "threads": os.cpu_count(), "max_mhz": None,
-                                             "features": features},
+                                             "features": features, "process_budget": budget},
                 "memory": {"total_mb": memory_status()["total_mb"]}, "devices": []}
     try:
         raw = (run or _powershell)(_HARDWARE_PS)
@@ -685,11 +690,12 @@ def new_run_id(now=None):
 
 
 # Пути в тексте ошибок: в кавычках — до закрывающей кавычки; путь Windows без кавычек — до конца
-# строки (в нём бывают пробелы, границу не угадать); путь POSIX — до пробела. Адреса https:// не трогаются.
+# строки: в путях бывают пробелы и границу нельзя угадать. Адреса https:// не трогаются.
 _PATHS = re.compile(r"""(['"])(?:[A-Za-z]:[\\/]|\\\\|/)[^'"\r\n]*\1"""
                     r"""|(?<![A-Za-z])[A-Za-z]:[\\/][^\r\n"'<>|]*"""
                     r"""|(?<![\w\\])\\\\[^\r\n"'<>|]+"""
-                    r"""|(?<![\w/:.])/(?:home|Users|tmp|var|mnt|root|opt|usr|etc)/[^\s"']*""")
+                    r"""|(?<![\w])(?i:file)://[^\r\n]*"""
+                    r"""|(?<![\w/:.])/(?!/)[^\s"'<>|][^\r\n]*""")
 
 
 def scrub(value):

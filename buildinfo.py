@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -187,6 +188,12 @@ def windows_venv_python(program):
     return Path(program) / ".venv" / "Scripts" / "python.exe"
 
 
+def venv_python(program):
+    if os.name == "nt":
+        return windows_venv_python(program)
+    return Path(program) / ".venv" / "bin" / "python"
+
+
 def installation_root(here):
     """Return the program root for a clone, a staged app, or an installed app."""
     here = Path(here)
@@ -207,10 +214,13 @@ def application_dir(root):
 
 
 def program_command(script, root=None):
-    """Команда PowerShell запуска модуля программы для человека, с абсолютными путями: выполняется из любой папки.
+    """Команда запуска модуля программы для человека, с абсолютными путями: выполняется из любой папки.
     В установленной копии — её частный Python и модуль в app, в клоне — python окружения разработчика."""
     base = installation_root(Path(root) if root is not None else Path(__file__).resolve().parent)
     app = application_dir(base)
+    if os.name != "nt":
+        python = sys.executable if app == base else str(venv_python(base))
+        return f'{shlex.quote(python)} {shlex.quote(str(app / script))}'
     if app == base:
         return f'python "{app / script}"'
     return f'& "{base / ".venv" / "Scripts" / "python.exe"}" "{app / script}"'
@@ -218,9 +228,10 @@ def program_command(script, root=None):
 
 
 def program_hint(script, args="", root=None):
-    """Команда запуска модуля для текста подсказки человеку, с названием терминала: `&` работает только в PowerShell."""
+    """Команда запуска модуля для текста подсказки человеку, с названием терминала."""
     command = program_command(script, root) + (f" {args}" if args else "")
-    return f"в PowerShell: `{command}`"
+    terminal = "PowerShell" if os.name == "nt" else "терминале"
+    return f"в {terminal}: `{command}`"
 
 
 def installed_file_hashes(root, files):

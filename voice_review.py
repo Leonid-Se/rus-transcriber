@@ -52,6 +52,8 @@ def main():
     a = ap.parse_args()
     st = Status(a.status)
     try:
+        if not V.available():
+            raise RuntimeError("Локальный голосовой разбор недоступен на этой платформе.")
         man = P.manifest(a.json_path)
         if not man:
             raise RuntimeError("пакет разбора не собран")

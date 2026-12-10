@@ -237,7 +237,7 @@ def _observed_recognize(model, pieces, batches, *, pad=None, kwargs=None, progre
 
 class OnnxASR:
     def __init__(self, model="v3_e2e_rnnt", device="CPU", provider="openvino", pad_to=0.0, batch=1,
-                 quant=None, language=None, allow_npu=False):
+                 quant=None, language=None, allow_npu=False, ort_threads=0):
         import onnx_asr
         _ort_windows_openvino_libs()
         have = available_providers()
@@ -282,6 +282,15 @@ class OnnxASR:
             self.name += f":b{self.batch}"
         self.language = language
         kw = {"quantization": quant} if quant else {}
+        threads = int(ort_threads or 0)
+        if threads < 0:
+            raise ValueError("ort_threads не может быть отрицательным")
+        if threads:
+            import onnxruntime as ort
+            options = ort.SessionOptions()
+            options.intra_op_num_threads = threads
+            options.inter_op_num_threads = 1
+            kw["sess_options"] = options
         onnx_name = ONNX_NAMES.get(model, model)
         if not quant and onnx_name in EXTERNAL_DATA_MODELS:
             kw["path"] = _plain_model_dir(onnx_name)
@@ -562,8 +571,11 @@ class WhisperCT2:
     def __init__(self, model="large-v3-turbo", compute_type="int8", cpu_threads=0, language="ru"):
         from faster_whisper import WhisperModel
         threads = int(cpu_threads or 0)
-        if threads <= 0:
-            threads = os.cpu_count() or 4
+        if threads < 0:
+            raise ValueError("ct2_threads не может быть отрицательным")
+        if threads == 0:
+            from resource_limits import cpu_budget
+            threads = cpu_budget()["effective"]
         self.model = WhisperModel(model, device="cpu", compute_type=compute_type, cpu_threads=threads)
         self.language = language
         self.name = f"whisper-ct2:{compute_type}:t{threads}"
@@ -642,6 +654,12 @@ def make_asr(cfg):
     pad = cfg.get("pad_to_seconds", 0)
     batch = cfg.get("asr_batch", 1)
     allow_npu = bool(cfg.get("asr_allow_npu", False))
+    ort_threads = int(cfg.get("ort_threads", 0) or 0)
+    if ort_threads < 0:
+        raise ValueError("ort_threads не может быть отрицательным")
+    if ort_threads == 0 and "cpu_budget_percent" in cfg:
+        from resource_limits import threads_per_job
+        ort_threads = threads_per_job(cfg.get("max_heavy_jobs", 2), cfg["cpu_budget_percent"])
     if backend == "auto":
         order = [("openvino", device)]
         if device != "CPU":          # при явном выборе процессора DirectML не пробуем: он всегда GPU
@@ -662,7 +680,7 @@ def make_asr(cfg):
             quant = cfg.get("asr_quant") if b != "onnx-cpu" else cfg.get("asr_quant_cpu", cfg.get("asr_quant"))
             return OnnxASR(model, device=d or "CPU", provider=prov, pad_to=pad if b != "onnx-cpu" else 0,
                            batch=batch, quant=quant, language=cfg.get("asr_language"),
-                           allow_npu=allow_npu), errors
+                           allow_npu=allow_npu, ort_threads=ort_threads), errors
         except Exception as ex:
             errors.append(f"{b}{':' + d if d else ''}: {type(ex).__name__}: {ex}")
             print(f"[asr] {errors[-1]} → пробую следующий вариант", file=sys.stderr, flush=True)

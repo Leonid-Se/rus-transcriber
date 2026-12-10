@@ -208,7 +208,8 @@ class ParallelSelfCheckTests(unittest.TestCase):
 
     def test_by_default_tests_run_in_groups_with_a_group_timeout_inside_the_limit(self):
         self.env(None)
-        with mock.patch.object(selfcheck.os, "cpu_count", return_value=8), \
+        with mock.patch.object(selfcheck.sys, "platform", "win32"), \
+                mock.patch.object(selfcheck.os, "cpu_count", return_value=8), \
                 mock.patch.object(selfcheck, "_run_tree", return_value=(0, PARALLEL_OK)) as tree:
             result = selfcheck.run_tests(timeout=720)
         cmd, cwd, env, timeout = tree.call_args[0]
@@ -231,9 +232,19 @@ class ParallelSelfCheckTests(unittest.TestCase):
         tree.assert_not_called()
         self.assertEqual((result["ok"], result["mode"]), (True, "sequential"))
 
+    def test_linux_automatic_jobs_follow_visible_cpu_budget(self):
+        self.env(None)
+        with mock.patch.object(selfcheck.sys, "platform", "linux"), \
+             mock.patch("resource_limits.cpu_budget", return_value={"effective": 2}):
+            self.assertEqual(selfcheck._jobs_setting(), 2)
+        with mock.patch.object(selfcheck.sys, "platform", "linux"), \
+             mock.patch("resource_limits.cpu_budget", return_value={"effective": 1}):
+            self.assertIsNone(selfcheck._jobs_setting())
+
     def test_one_processor_runs_sequentially(self):
         self.env(None)
-        with mock.patch.object(selfcheck.os, "cpu_count", return_value=1), \
+        with mock.patch.object(selfcheck.sys, "platform", "win32"), \
+                mock.patch.object(selfcheck.os, "cpu_count", return_value=1), \
                 mock.patch.object(selfcheck, "_run_tree") as tree, self.sequential_ok():
             result = selfcheck.run_tests()
         tree.assert_not_called()

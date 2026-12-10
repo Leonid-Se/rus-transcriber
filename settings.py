@@ -26,8 +26,8 @@ DEFAULTS = {"asr_backend": "auto", "asr_device": "CPU", "asr_model": "v3_e2e_rnn
             "asr_third_mode": "all", "asr_third_quant": "fp16", "asr_third_quant_cpu": "int8",
             "asr_third_batch": 4, "asr_third_long_chunks": True, "asr_third_max_repeat": 3,
             "diar_embeddings": "auto", "diar_ov_device": "CPU", "diar_chunks_per_batch": 16,
-            "diar_segmentation_batch": 0, "torch_threads": 0,
-             "pipeline": "words", "max_heavy_jobs": 2, "default_group": "", "voice_auto_learn_default": True,
+            "diar_segmentation_batch": 0, "torch_threads": 0, "ort_threads": 0, "ct2_threads": 0,
+             "pipeline": "words", "max_heavy_jobs": 2, "cpu_budget_percent": 85, "worker_background": False, "default_group": "", "voice_auto_learn_default": True,
             "voice_quality_policy_default": "warn",
             # порог совпадения текста с эталоном при выборе устройства в тесте скорости.
             # 0.97 — обычный компромисс; для работы, где важнее точность, поднимите до 0.99.
@@ -51,6 +51,10 @@ CONFIG_TYPES = {**{key: type(value) for key, value in DEFAULTS.items()}, **EXTRA
 
 
 def _valid_config_value(key, value):
+    if key == "cpu_budget_percent":
+        return type(value) is int and 1 <= value <= 100
+    if key in ("ort_threads", "ct2_threads"):
+        return type(value) is int and value >= 0
     expected = CONFIG_TYPES.get(key)
     if expected is None:
         return True
@@ -126,7 +130,8 @@ def _save_overrides_locked(overrides, explicit=()):
             if k != "schema_version" and (k in keep or DEFAULTS.get(k, object()) != v)}
     # Неверное значение, уже лежащее в файле, при чужой записи не теряем: чтение берёт умолчание,
     # человек сам увидит и исправит. Новое верное значение того же ключа заменяет его (diff ниже).
-    preserved = {k: v for k, v in load_overrides().items()
+    previous = load_overrides()
+    preserved = {k: v for k, v in previous.items()
                  if k in CONFIG_TYPES and k not in usable and not _valid_config_value(k, v)}
     for key in preserved:
         print(f"config.json: значение {key} с неверным типом оставлено в файле как есть",
@@ -138,7 +143,19 @@ def _save_overrides_locked(overrides, explicit=()):
         json.dump(out, f, ensure_ascii=False, indent=2)
         tmp = f.name
     try:
-        os.replace(tmp, paths.CONFIG_FILE)
+        # Смена лимита и выдача места должны быть упорядочены одной блокировкой.
+        old_limit = previous.get("max_heavy_jobs", DEFAULTS["max_heavy_jobs"])
+        new_limit = out.get("max_heavy_jobs", DEFAULTS["max_heavy_jobs"])
+        if not _valid_config_value("max_heavy_jobs", old_limit):
+            old_limit = DEFAULTS["max_heavy_jobs"]
+        if not _valid_config_value("max_heavy_jobs", new_limit):
+            new_limit = DEFAULTS["max_heavy_jobs"]
+        if old_limit != new_limit:
+            import jobslots
+            with jobslots.file_lock(paths.JOBS / "slots" / "allocation.lock"):
+                os.replace(tmp, paths.CONFIG_FILE)
+        else:
+            os.replace(tmp, paths.CONFIG_FILE)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

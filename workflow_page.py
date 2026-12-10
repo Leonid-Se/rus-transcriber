@@ -72,11 +72,16 @@ def pick_audio_path():
     script = Path(__file__).resolve().with_name("file_dialog.py")
     try:
         out = subprocess.run([sys.executable, str(script)], capture_output=True,
-                             text=True, encoding="utf-8", timeout=300, creationflags=0x08000000).stdout.strip()
+                             text=True, encoding="utf-8", timeout=300, creationflags=0x08000000 if sys.platform == 'win32' else 0).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None
     return out or None
 
+
+def pick_audio_response():
+    if sys.platform != "win32":
+        return {"path": None, "reason": "Окно выбора недоступно. Введите полный путь к записи на сервере."}
+    return {"path": pick_audio_path()}
 
 def segment_text(segment):
     words = segment.get("words") or []
@@ -331,7 +336,7 @@ def make_server(port):
                     return self._send(200, SKELETON.replace("{BODY}", html).encode("utf-8"),
                                       "text/html; charset=utf-8")
                 if u == "api/pick":
-                    return self._send(200, {"path": pick_audio_path()})
+                    return self._send(200, pick_audio_response())
                 if u == "api/health":
                     return self._send(200, health())
                 if u == "api/autobackup/mirror":     # папка копии на другом диске (В-2): только свой экран

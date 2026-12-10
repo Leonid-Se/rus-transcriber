@@ -169,6 +169,18 @@ class ConditionsTests(unittest.TestCase):
             self.assertIn(reason, res["reasons"])
             self.assertIn(reason, runinfo.REASONS_RU)
 
+    def test_linux_memory_status_does_not_report_host_headroom_as_cgroup_headroom(self):
+        budget = {'host_total_bytes': 16 * 2**30, 'cgroup_limit_bytes': 4 * 2**30,
+                  'effective_available_bytes': 1 * 2**30, 'quota_checked': True}
+        with mock.patch.object(runinfo.os, 'name', 'posix'), \
+             mock.patch('resource_limits.memory_budget', return_value=budget):
+            self.assertEqual(runinfo.memory_status(),
+                             {'total_mb': 4096, 'free_mb': 1024, 'cgroup_checked': True})
+        budget.update(effective_available_bytes=None, quota_checked=False)
+        with mock.patch.object(runinfo.os, 'name', 'posix'), \
+             mock.patch('resource_limits.memory_budget', return_value=budget):
+            self.assertIsNone(runinfo.memory_status()['free_mb'])
+
     def test_other_heavy_jobs_counts_locked_slots(self):
         with tempfile.TemporaryDirectory() as d:
             jobs = Path(d) / "jobs"
@@ -180,6 +192,7 @@ class ConditionsTests(unittest.TestCase):
                 second = jobslots.acquire(jobs, 2, job_id="synthetic-2")   # проба места не заняла
                 try:
                     self.assertEqual(runinfo.other_heavy_jobs(jobs, 2, own_slots=1), 1)
+                    self.assertEqual(runinfo.other_heavy_jobs(jobs, 1, own_slots=0), 2)
                 finally:
                     second.close()
             finally:
@@ -194,6 +207,13 @@ class HardwareTests(unittest.TestCase):
               "memory": {"modules": 2, "total_mb": 16384, "speed_mhz": 4800},
               "devices": [{"name": "Synthetic Graphics", "class": "DISPLAY", "driver_version": "1.2.3.4",
                            "driver_date": "2026-03-04"}, "мусор"]}
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux process budget")
+    def test_linux_hardware_reports_process_budget_separately(self):
+        budget = {"affinity": 8, "quota": 2, "effective": 2, "quota_checked": True}
+        with mock.patch("resource_limits.cpu_budget", return_value=budget):
+            info = runinfo.hardware()
+        self.assertEqual(info["cpu"]["process_budget"], budget)
 
     def test_powershell_answer_is_parsed(self):
         hw = runinfo.hardware(run=lambda script: "\ufeff" + json.dumps(self.ANSWER))
@@ -277,7 +297,7 @@ class ScrubTests(unittest.TestCase):
                  r"не открыть 'C:\Users\someone\Мои записи\a b.onnx' (отказано)": "не открыть <путь> (отказано)",
                  r'load "D:/data/x y/model.bin" failed': "load <путь> failed",
                  r"сеть \\server\share\file недоступна": "сеть <путь>",
-                 "open /home/user/models/x.bin failed": "open <путь> failed",
+                 "open /home/user/models/x.bin failed": "open <путь>",
                  "архив https://example.com/org/repo/archive.zip#sha256=abc": None,
                  "dml: RuntimeError: DirectML недоступен (есть: ['CPUExecutionProvider'])": None,
                  "whisper-ct2:int8:t18": None}
@@ -327,8 +347,19 @@ class RunFileTests(unittest.TestCase):
         text = raw.decode("utf-8")
         self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
         self.assertNotIn("Планёрка", text)
+        self.assertNotIn("12 ноября.wav", text)
         self.assertNotIn(Path(d).name, text)
         self.assertIn("<путь>", text)
+
+    def test_scrub_posix_paths_with_spaces_and_keeps_urls(self):
+        for path in ("/dev/shm/Синтетика 12 ноября.wav", "/unusual-root/data/имя файла.wav",
+                     "/tmp/имя' остаток.wav"):
+            with self.subTest(path=path):
+                self.assertEqual(runinfo.scrub("Ошибка " + path), "Ошибка <путь>")
+        self.assertEqual(runinfo.scrub("Ошибка file:///tmp/секретный файл.wav"), "Ошибка <путь>")
+        self.assertEqual(runinfo.scrub("Ошибка FILE:///tmp/секретный файл.wav"), "Ошибка <путь>")
+        url = "https://example.test/a/b?c=1"
+        self.assertEqual(runinfo.scrub("Справка " + url), "Справка " + url)
 
     def test_units_index_keeps_the_path_locally(self):
         with tempfile.TemporaryDirectory() as d:

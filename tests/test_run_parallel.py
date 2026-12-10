@@ -68,6 +68,14 @@ class Synthetic(unittest.TestCase):
 
 
 class DiscoveryAndPlanTests(unittest.TestCase):
+    def test_linux_default_jobs_follow_budget_and_cap(self):
+        with mock.patch.object(rp.sys, "platform", "linux"), \
+             mock.patch("resource_limits.cpu_budget", return_value={"effective": 2}):
+            self.assertEqual(rp.default_jobs(), 2)
+        with mock.patch.object(rp.sys, "platform", "linux"), \
+             mock.patch("resource_limits.cpu_budget", return_value={"effective": 16}):
+            self.assertEqual(rp.default_jobs(), rp.MAX_JOBS)
+
     def test_launcher_and_table_are_not_picked_up_by_discover(self):
         for name in ("run_parallel.py", "parallel_durations.json"):
             self.assertFalse(fnmatch.fnmatch(name, rp.PATTERN), name)

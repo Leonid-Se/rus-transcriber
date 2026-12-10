@@ -1,0 +1,51 @@
+"""Synthetic Linux process identity parsing tests; no process is signalled."""
+import tempfile
+import unittest
+from pathlib import Path
+
+import linux_processes
+
+
+def stat(pid=123, name='test ) name', state='S'):
+    return f"{pid} ({name}) {state} 1 123 123 " + '0 ' * 15 + '999 0\n'
+
+
+class LinuxProcessTests(unittest.TestCase):
+    def test_extracts_process_group_session_and_start_with_parentheses(self):
+        record = linux_processes.parse_stat(stat())
+        self.assertEqual(record, {'pid': 123, 'state': 'S', 'parent': 1, 'group': 123,
+                                  'session': 123, 'started': 999})
+
+    def test_rejects_malformed_or_invalid_identity(self):
+        for value in ('', '1 (broken', '0 (x) S 1 1 1', stat(pid=-1), stat(state='bad')):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                linux_processes.parse_stat(value)
+
+    def test_process_name_need_not_be_ascii(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d) / '123'
+            folder.mkdir()
+            (folder / 'stat').write_bytes(stat(name='имя').encode('utf-8'))
+            self.assertEqual(linux_processes.read_stat(123, Path(d))['started'], 999)
+
+    def test_group_snapshot_selects_only_live_matching_members(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for pid, state in ((123, 'S'), (124, 'Z')):
+                folder = root / str(pid)
+                folder.mkdir()
+                (folder / 'stat').write_text(stat(pid=pid, state=state), encoding='ascii')
+            self.assertEqual([x['pid'] for x in linux_processes.group_snapshot(123, 123, root)], [123])
+            self.assertEqual(linux_processes.group_snapshot(999, 123, root), [])
+
+    def test_rejects_pid_mismatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d) / '99'
+            folder.mkdir()
+            (folder / 'stat').write_text(stat(), encoding='ascii')
+            with self.assertRaises(ValueError):
+                linux_processes.read_stat(99, Path(d))
+
+
+if __name__ == '__main__':
+    unittest.main()

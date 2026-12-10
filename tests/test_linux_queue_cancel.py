@@ -1,0 +1,160 @@
+"""Synthetic checks for pidfd cancellation; no real process is signalled."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import signal
+import unittest
+from unittest import mock
+
+import linux_queue_cancel as cancel
+
+
+class CancellationTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = []
+        for obj, name, value in ((os, 'pidfd_open', mock.Mock(side_effect=[100, 101])),
+                                 (os, 'getpid', mock.Mock(return_value=50)),
+                                 (os, 'getpgrp', mock.Mock(return_value=40)),
+                                 (os, 'close', mock.Mock()),
+                                 (signal, 'pidfd_send_signal', mock.Mock()),
+                                 (signal, 'SIGSTOP', 19), (signal, 'SIGKILL', 9), (signal, 'SIGCONT', 18)):
+            patcher = mock.patch.object(obj, name, value, create=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.leader = {'pid': 12, 'state': 'S', 'parent': 1, 'group': 12, 'session': 12, 'started': 34}
+        self.child = {'pid': 13, 'state': 'S', 'parent': 12, 'group': 12, 'session': 12, 'started': 35}
+
+    def test_wrong_identity_never_signals_even_to_resume(self):
+        with mock.patch.object(cancel.linux_processes, 'group_snapshot', return_value=[self.leader]), \
+             mock.patch.object(cancel.linux_processes, 'read_stat', return_value={**self.leader, 'started': 99}), \
+             mock.patch.object(cancel, '_process_token', return_value='a'), mock.patch.object(cancel, '_signal') as send:
+            with self.assertRaises(cancel.CancellationError):
+                cancel.terminate_group(12, 34, 'a')
+        send.assert_not_called()
+
+    def test_stops_then_kills_verified_members(self):
+        stopped = [{**self.leader, 'state': 'T'}, {**self.child, 'state': 'T'}]
+        with mock.patch.object(cancel.linux_processes, 'read_stat', side_effect=[self.leader, self.child]), \
+             mock.patch.object(cancel.linux_processes, 'group_snapshot',
+                               side_effect=[[self.leader, self.child], stopped, []]), \
+             mock.patch.object(cancel, '_process_token', return_value='a'), \
+             mock.patch.object(cancel.time, 'sleep'), mock.patch.object(cancel, '_signal') as send:
+            self.assertTrue(cancel.terminate_group(12, 34, 'a'))
+        self.assertEqual(send.call_args_list, [mock.call(100, signal.SIGSTOP), mock.call(101, signal.SIGSTOP),
+                                               mock.call(101, signal.SIGKILL), mock.call(100, signal.SIGKILL)])
+
+    def test_refused_child_stop_resumes_only_stopped_leader(self):
+        with mock.patch.object(cancel.linux_processes, 'read_stat', side_effect=[self.leader, self.child]), \
+             mock.patch.object(cancel.linux_processes, 'group_snapshot', return_value=[self.leader, self.child]), \
+             mock.patch.object(cancel, '_process_token', return_value='a'), \
+             mock.patch.object(cancel, '_signal', side_effect=[None, PermissionError('synthetic'), None]) as send:
+            with self.assertRaises(PermissionError):
+                cancel.terminate_group(12, 34, 'a')
+        self.assertEqual(send.call_args_list, [mock.call(100, signal.SIGSTOP), mock.call(101, signal.SIGSTOP),
+                                               mock.call(100, signal.SIGCONT)])
+
+    def test_missing_leader_is_safe_only_with_matching_token(self):
+        stopped = [{**self.child, 'state': 'T'}]
+        with mock.patch.object(cancel.linux_processes, 'read_stat', return_value=self.child), \
+             mock.patch.object(cancel.linux_processes, 'group_snapshot',
+                               side_effect=[[self.child], stopped, []]), \
+             mock.patch.object(cancel, '_process_token', return_value='a'), \
+             mock.patch.object(cancel.time, 'sleep'), mock.patch.object(cancel, '_signal') as send:
+            self.assertTrue(cancel.terminate_group(12, 34, 'a'))
+        self.assertEqual(send.call_args_list, [mock.call(100, signal.SIGSTOP), mock.call(100, signal.SIGKILL)])
+
+    def test_empty_snapshot_does_not_hide_live_leader(self):
+        with mock.patch.object(cancel.linux_processes, 'group_snapshot', return_value=[]), \
+             mock.patch.object(cancel.linux_processes, 'read_stat', return_value=self.leader), \
+             mock.patch.object(cancel, '_signal') as send:
+            with self.assertRaises(cancel.CancellationError):
+                cancel.terminate_group(12, 34, 'a')
+        send.assert_not_called()
+
+    def test_wrong_token_never_signals(self):
+        with mock.patch.object(cancel.linux_processes, 'read_stat', return_value=self.child), \
+             mock.patch.object(cancel.linux_processes, 'group_snapshot', return_value=[self.child]), \
+             mock.patch.object(cancel, '_process_token', return_value='other'), \
+             mock.patch.object(cancel, '_signal') as send:
+            with self.assertRaises(cancel.CancellationError):
+                cancel.terminate_group(12, 34, 'a')
+        send.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open') and
+                     hasattr(signal, 'pidfd_send_signal'), 'Linux pidfd required')
+class RealSyntheticGroupTests(unittest.TestCase):
+    def test_cancellation_after_synthetic_leader_exits(self):
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d) / 'child.pid'
+            code = ("import pathlib,subprocess,sys; "
+                    "p=subprocess.Popen([sys.executable,'-B','-c','import time; time.sleep(60)']); "
+                    "pathlib.Path(sys.argv[1]).write_text(str(p.pid)); sys.stdin.read()")
+            worker = subprocess.Popen([sys.executable, '-B', '-c', code, str(marker)],
+                                      stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, start_new_session=True,
+                                      env=dict(os.environ, RUS_TRANSCRIBER_QUEUE_TOKEN='a'))
+            child_handle = None
+            try:
+                deadline = time.monotonic() + 10
+                while not marker.exists() and time.monotonic() < deadline:
+                    if worker.poll() is not None:
+                        self.fail('synthetic leader exited early')
+                    time.sleep(0.02)
+                self.assertTrue(marker.exists())
+                child_pid = int(marker.read_text())
+                child_handle = os.pidfd_open(child_pid, 0)
+                leader = cancel.linux_processes.read_stat(worker.pid)
+                worker.stdin.close()
+                worker.wait(timeout=10)
+                self.assertTrue(cancel.terminate_group(worker.pid, leader['started'], 'a'))
+                self.assertEqual(cancel.linux_processes.group_snapshot(worker.pid, worker.pid), [])
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.wait(timeout=10)
+                if not worker.stdin.closed:
+                    worker.stdin.close()
+                if child_handle is not None:
+                    try:
+                        signal.pidfd_send_signal(child_handle, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.close(child_handle)
+
+    def test_cancellation_terminates_worker_and_child(self):
+        with tempfile.TemporaryDirectory() as d:
+            marker = Path(d) / 'child.pid'
+            code = ("import pathlib,subprocess,sys,time; "
+                    "p=subprocess.Popen([sys.executable,'-B','-c','import time; time.sleep(60)']); "
+                    "pathlib.Path(sys.argv[1]).write_text(str(p.pid)); time.sleep(60)")
+            worker = subprocess.Popen([sys.executable, '-B', '-c', code, str(marker)],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, start_new_session=True,
+                                      env=dict(os.environ, RUS_TRANSCRIBER_QUEUE_TOKEN='a'))
+            try:
+                deadline = time.monotonic() + 10
+                while not marker.exists() and time.monotonic() < deadline:
+                    if worker.poll() is not None:
+                        self.fail('synthetic worker exited early')
+                    time.sleep(0.02)
+                self.assertTrue(marker.exists())
+                child_pid = int(marker.read_text())
+                leader = cancel.linux_processes.read_stat(worker.pid)
+                child = cancel.linux_processes.read_stat(child_pid)
+                self.assertEqual((child['group'], child['session']), (worker.pid, worker.pid))
+                cancel.terminate_group(worker.pid, leader['started'], 'a')
+                worker.wait(timeout=10)
+                self.assertEqual(cancel.linux_processes.group_snapshot(worker.pid, worker.pid), [])
+            finally:
+                if worker.poll() is None:
+                    os.killpg(worker.pid, signal.SIGKILL)
+                    worker.wait(timeout=10)
+
+
+
+if __name__ == '__main__':
+    unittest.main()

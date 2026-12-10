@@ -1238,6 +1238,13 @@ def _local_voice_tool():
     return mcp.tool() if on else (lambda f: f)
 
 
+def _voice_unavailable():
+    import voice_io
+    if not voice_io.available():
+        return "Локальная озвучка, воспроизведение и запись с микрофона недоступны на этой платформе."
+    return None
+
+
 # ---------- пакет разбора: локальный и облачный режимы ----------
 @mcp.tool()
 def build_review_pack(job_id: str, items: list[dict] | None = None, rebuild: bool = False,
@@ -1338,6 +1345,8 @@ def start_voice_review(job_id: str, seconds: float = 5.0, ids: str = "", partici
     выбирают; чтобы принять её, назовите номер). ids — только эти места (через запятую), иначе все без
     ответа. participant — имя участника, который отвечает голосом (как в «Кто отвечает?» на странице карточек);
     без него ответы — от пользователя установки. Возвращает job_id; ход — transcription_status."""
+    if reason := _voice_unavailable():
+        return reason
     import review_pack
     import storage
     jp, _ = _job_json(job_id)
@@ -1614,6 +1623,8 @@ def apply_answers(job_id: str, drop_audio: bool = False, seen: dict | None = Non
 
 def _speak(text):
     """Озвучивает текст голосом Windows (Irina или другой русский) на этом компьютере."""
+    if reason := _voice_unavailable():
+        return reason
     import voice_io
     voice_io.speak(text)
     return json.dumps({"spoken": len(text), "voice": voice_io.voice()[1]}, ensure_ascii=False)
@@ -1621,6 +1632,8 @@ def _speak(text):
 
 def _play_clip(job_id, item_id):
     """Проигрывает на этом компьютере клип места из пакета разбора."""
+    if reason := _voice_unavailable():
+        return reason
     import review_pack as P
     import voice_io
     jp, _ = _job_json(job_id)
@@ -1637,6 +1650,8 @@ def _play_clip(job_id, item_id):
 def _listen_reply(seconds, job_id, item_id):
     """Сигнал, запись ответа с микрофона (seconds), распознавание GigaAM. С job_id и item_id — ещё и
     сопоставление с вариантами места и запись ответа в пакет (source=local)."""
+    if reason := _voice_unavailable():
+        return reason
     import review_pack as P
     import voice_io
     jp, _ = _job_json(job_id) if job_id else (None, None)

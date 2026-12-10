@@ -1038,6 +1038,7 @@ $("pick").onclick = async () => {
   try {
     const d = await call("api/pick");
     if (d.path) { $("audio").value = d.path; audioChanged(); say(""); }
+    else if (d.reason) { say(d.reason); }
   } catch (ex) { say(ex.message, true); }
 };
 function addPerson() {

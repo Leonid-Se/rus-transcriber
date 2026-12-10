@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import ast
 import os
+import shlex
+import sys
 from pathlib import Path
 
 DOC = "docs/model-download-certificate.md"
@@ -31,7 +33,11 @@ def expected_hashes(root=None) -> dict[str, str]:
     """Use hashes from the installed gigaam package when it can be read."""
     result = dict(HASHES)
     base = Path(_root(root))
-    source = base / ".venv" / "Lib" / "site-packages" / "gigaam" / "__init__.py"
+    if os.name == "nt":
+        packages = base / ".venv" / "Lib" / "site-packages"
+    else:
+        packages = base / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+    source = packages / "gigaam" / "__init__.py"
     if not source.is_file():
         return result
     try:
@@ -86,7 +92,7 @@ def certificate_hint(ex) -> str:
         return ""
     return (" Обнаружена ошибка проверки TLS-сертификата. Сначала проверьте хост "
             f"и код ошибки по инструкции: {doc_path()}. Если это истёкший сертификат CDN GigaAM, "
-            f"готовые команды разовой загрузки выведет запуск {hint_command()}")
+            f"подсказку выведет запуск {hint_command()}")
 
 
 def _root(root=None) -> str:
@@ -146,9 +152,29 @@ def manual_download_script(root=None) -> str:
     return "\n".join(lines)
 
 
+def _offline_check_script(base, python, hashes):
+    program = ("import hashlib, pathlib, sys\n"
+               "p = pathlib.Path(sys.argv[1])\n"
+               "try:\n"
+               "    with p.open('rb') as source:\n"
+               "        got = hashlib.file_digest(source, 'md5').hexdigest()\n"
+               "except OSError as exc:\n"
+               "    print(f'Не удалось прочитать {p}: {exc.strerror}', file=sys.stderr)\n"
+               "    sys.exit(1)\n"
+               "print(f'{p}: {got}')\n"
+               "sys.exit(0 if got == sys.argv[2] else 1)")
+    return "\n".join(shlex.join([python, "-c", program, str(Path(base) / "cache" / "gigaam" / name), md5])
+                     for name, md5 in hashes.items())
+
+
 def check_script(root=None) -> str:
-    """PowerShell-команды проверки сумм и загрузки моделей."""
+    """Команды проверки моделей; Linux-проверка не загружает файлы."""
     base = _root(root)
+    if os.name != "nt":
+        from buildinfo import application_dir, venv_python
+
+        python = sys.executable if application_dir(base) == Path(base) else str(venv_python(base))
+        return _offline_check_script(base, python, expected_hashes(root))
     dst = os.path.join(base, "cache", "gigaam")
     py = os.path.join(base, ".venv", "Scripts", "python.exe")
     application = os.fspath(_application(base))     # там лежит paths.py
@@ -173,6 +199,11 @@ def check_script(root=None) -> str:
 
 def print_instructions(root=None) -> None:
     """Печатает предупреждение и готовые команды для копирования."""
+    if os.name != "nt":
+        print("Проверка подготовленного кэша без загрузки моделей:")
+        print(check_script(root))
+        print("При отсутствии модели отдельно согласуйте её получение и настройку кэша.")
+        return
     print(CONSENT_NOTE)
     print()
     print("1) Скачать и проверить md5 (PowerShell):")

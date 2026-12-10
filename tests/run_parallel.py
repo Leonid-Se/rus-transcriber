@@ -72,6 +72,14 @@ DURATION_LINE = re.compile(r"(?:^|\s)(\d+\.\d+)s\s+\S+ \(([\w.]+)\)\s*$", re.M)
 DATA_SUBDIR = "data"                  # папка данных группы внутри её TEMP
 
 
+def default_jobs():
+    if sys.platform == "linux":
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        from resource_limits import cpu_budget
+        return min(MAX_JOBS, cpu_budget()["effective"])
+    return min(MAX_JOBS, os.cpu_count() or 1)
+
 # ---------- модули и раскладка ----------
 
 def list_modules(tests_dir):
@@ -491,7 +499,7 @@ def run(argv=None, *, repo=REPO, out=None, mutate=None):
     seed = None
     if args.shuffle is not None:
         seed = secrets.randbelow(10 ** 9) if args.shuffle == "random" else int(args.shuffle)
-    jobs = args.jobs or min(MAX_JOBS, os.cpu_count() or 1)
+    jobs = args.jobs or default_jobs()
     problems = []
     py = sys.executable
 

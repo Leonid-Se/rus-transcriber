@@ -196,8 +196,8 @@ def migration_link(store, recording_id):
 
 
 def same_location(a, b):
-    """Пути равны без учёта регистра (в базе `location` хранится через normcase, в старых задачах — как есть)."""
-    return os.path.normcase(str(a)).lower() == os.path.normcase(str(b)).lower()
+    """Compare paths according to the host platform."""
+    return os.path.normcase(str(a)) == os.path.normcase(str(b))
 
 
 def migrated_copies(store, legacy_path):

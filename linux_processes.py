@@ -15,7 +15,7 @@ def parse_stat(text):
         if len(state) != 1:
             raise ValueError
         parent, group, session, started = (int(fields[1]), int(fields[2]), int(fields[3]), int(fields[19]))
-        if parent < 0 or group <= 0 or session <= 0 or started < 0:
+        if parent < 0 or group < 0 or session < 0 or started < 0:
             raise ValueError
         return {'pid': pid, 'state': state, 'parent': parent, 'group': group,
                 'session': session, 'started': started}

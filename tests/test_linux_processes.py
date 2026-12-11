@@ -38,6 +38,14 @@ class LinuxProcessTests(unittest.TestCase):
             self.assertEqual([x['pid'] for x in linux_processes.group_snapshot(123, 123, root)], [123])
             self.assertEqual(linux_processes.group_snapshot(999, 123, root), [])
 
+    def test_snapshot_ignores_zero_group_kernel_process(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for pid, value in ((2, stat(pid=2).replace(' 1 123 123 ', ' 0 0 0 ')), (123, stat())):
+                folder = root / str(pid)
+                folder.mkdir()
+                (folder / 'stat').write_text(value, encoding='ascii')
+            self.assertEqual([x['pid'] for x in linux_processes.group_snapshot(123, 123, root)], [123])
     def test_rejects_pid_mismatch(self):
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d) / '99'

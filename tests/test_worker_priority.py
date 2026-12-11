@@ -7,6 +7,8 @@ import sys
 import unittest
 from unittest import mock
 
+from tests import support_isolated_data
+
 import settings
 import worker_priority
 

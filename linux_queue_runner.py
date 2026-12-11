@@ -14,8 +14,8 @@ HERE = Path(__file__).resolve().parent
 _ALLOWED = frozenset(('worker.py', 'bench.py'))
 
 
-def _command(job_id, request, jobs):
-    linux_queue_journal._job(job_id)
+def command(job_id, request, jobs):
+    linux_queue_journal.validate_job_id(job_id)
     if not isinstance(request, dict) or request.get('script') not in _ALLOWED:
         raise ValueError('unsupported queued script')
     source, args = request.get('source'), request.get('args')
@@ -35,7 +35,7 @@ def prepare_launch(journal, job_id, token, jobs, pid, started):
         state, number = journal._read_events(job_id)
         if not state or state.get('state') != 'starting' or state.get('token') != token:
             raise ValueError('queue claim is no longer active')
-        cmd = _command(job_id, state['request'], jobs)
+        cmd = command(job_id, state['request'], jobs)
         status_fd = linux_queue_fs.open_existing_file(journal.fd, job_id + '.json')
         with os.fdopen(status_fd, 'rb') as stream:
             raw = stream.read(1024 * 1024 + 1)
@@ -59,7 +59,7 @@ def main(argv=None):
     parser.add_argument('--job-id', required=True)
     parser.add_argument('--token', required=True)
     args = parser.parse_args(argv)
-    linux_queue_journal._job(args.job_id)
+    linux_queue_journal.validate_job_id(args.job_id)
     import buildinfo
     buildinfo.verify_application_start(HERE)
     expected = buildinfo.application_data_directory(HERE).resolve()

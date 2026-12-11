@@ -2,6 +2,8 @@ import sys
 import unittest
 from unittest import mock
 
+from tests import support_isolated_data
+
 import backends
 import settings
 import worker
@@ -69,6 +71,12 @@ class Ct2ThreadsTests(unittest.TestCase):
             worker._load_whisper("whisper-ct2", "CPU", "int8", "whisper",
                                  {"ct2_threads": 2, "torch_threads": 7}, None)
         self.assertEqual(ct2.call_args.kwargs["cpu_threads"], 2)
+
+    def test_ct2_falls_back_to_explicit_legacy_torch_limit(self):
+        with mock.patch.object(backends, "WhisperCT2") as ct2:
+            worker._load_whisper("whisper-ct2", "CPU", "int8", "whisper",
+                                 {"ct2_threads": 0, "torch_threads": 7}, None)
+        self.assertEqual(ct2.call_args.kwargs["cpu_threads"], 7)
 
     def test_linux_worker_divides_automatic_ct2_budget(self):
         with mock.patch.object(worker.sys, "platform", "linux"), \

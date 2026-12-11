@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 from support_queue_prototype import SyntheticQueue, synthetic_dispatch_pass
+from tests import support_isolated_data
+
 import core
 
 

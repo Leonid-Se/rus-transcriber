@@ -2,6 +2,8 @@
 import unittest
 from unittest import mock
 
+from tests import support_isolated_data
+
 import core
 import linux_queue_control as queue
 

@@ -2,6 +2,8 @@ import sys
 import unittest
 from unittest import mock
 
+from tests import support_isolated_data
+
 import server
 import voice_io
 import voice_review

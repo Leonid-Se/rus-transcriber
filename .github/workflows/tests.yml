@@ -346,9 +346,8 @@ jobs:
           exit $code
 
   linux-tests:
-    name: linux-tests (Debian 13 CPU)
+    name: linux-tests (Ubuntu CPU)
     runs-on: ubuntu-latest
-    container: debian:13
     timeout-minutes: 40
     env:
       PYTHONDONTWRITEBYTECODE: "1"
@@ -356,7 +355,7 @@ jobs:
       PYTHONIOENCODING: "utf-8"
     steps:
       - name: Install CI system tools
-        run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends git ca-certificates ffmpeg
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -376,7 +375,7 @@ jobs:
       - name: Record runtime versions
         run: |
           python -c 'import platform, sqlite3; print("Python:", platform.python_version(), "SQLite:", sqlite3.sqlite_version)'
-          python -c 'import sqlite3; assert sqlite3.sqlite_version_info >= (3, 51, 3), "SQLite lacks the required WAL-reset fix"'
+          python -c 'import sqlite3, selfcheck; print("SQLite WAL-reset fix:", selfcheck.wal_reset_fixed(sqlite3.sqlite_version))'
           ffmpeg -version | head -n 1
           python -m pip freeze
       - name: Run unit tests

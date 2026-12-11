@@ -24,9 +24,9 @@ def _open_bound_queue(data, jobs):
 
 def enqueue(data, jobs, job_id, script, source, args, kind, initial_state=None):
     """Publish status and immutable request without replacing an existing entry."""
-    linux_queue_journal._job(job_id)
+    linux_queue_journal.validate_job_id(job_id)
     request = {'script': script, 'source': str(Path(source).absolute()), 'args': list(args)}
-    linux_queue_runner._command(job_id, request, jobs)
+    linux_queue_runner.command(job_id, request, jobs)
     fd = _open_bound_queue(data, jobs)
     try:
         journal = linux_queue_journal.EventJournal(fd)
@@ -79,7 +79,7 @@ def ensure_dispatcher(data, jobs):
 
 
 def status(data, jobs, job_id):
-    linux_queue_journal._job(job_id)
+    linux_queue_journal.validate_job_id(job_id)
     fd = _open_bound_queue(data, jobs)
     try:
         return linux_queue_journal.EventJournal(fd).status(job_id)
@@ -88,7 +88,7 @@ def status(data, jobs, job_id):
 
 
 def read_status(data, jobs, job_id):
-    linux_queue_journal._job(job_id)
+    linux_queue_journal.validate_job_id(job_id)
     fd = _open_bound_queue(data, jobs)
     try:
         entry = linux_queue_fs.open_existing_file(fd, job_id + '.json')
@@ -108,7 +108,7 @@ def cancel(data, jobs, job_id):
     """Cancel a queued request or a verified running group; unknown states fail closed."""
     import linux_queue_cancel
     import linux_queue_dispatcher
-    linux_queue_journal._job(job_id)
+    linux_queue_journal.validate_job_id(job_id)
     fd = _open_bound_queue(data, jobs)
     try:
         journal = linux_queue_journal.EventJournal(fd)
@@ -120,7 +120,7 @@ def cancel(data, jobs, job_id):
             if current in ('done', 'error', 'cancelled', 'interrupted'):
                 return {'state': current, 'process_killed': False}
             if current == 'running':
-                finished = linux_queue_dispatcher._status(fd, job_id)
+                finished = linux_queue_dispatcher.read_status(fd, job_id)
                 if finished in ('done', 'error'):
                     return {'state': finished, 'process_killed': False}
             if current in ('queued', 'starting', 'running'):

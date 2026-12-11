@@ -56,7 +56,7 @@ class QueueRunnerTests(unittest.TestCase):
                         {'script': 'worker.py', 'source': '/x', 'args': ['--stat=/outside']}):
             with mock.patch.object(linux_queue_runner.Path, 'is_absolute', return_value=True), \
                  self.assertRaises(ValueError):
-                linux_queue_runner._command('a', request, '/jobs')
+                linux_queue_runner.command('a', request, '/jobs')
 
 
 if __name__ == '__main__':

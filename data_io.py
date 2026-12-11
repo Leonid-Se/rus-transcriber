@@ -406,6 +406,10 @@ def cleanup_jobs(days=30, apply=False):
             st = p.stat()
             if st.st_mtime >= cutoff:
                 continue
+            # Queue events and their status must remain together until queue-aware cleanup exists.
+            job_id = p.name[:-len(".voices_debug.json")] if p.name.endswith(".voices_debug.json") else p.stem
+            if sys.platform == "linux" and os.path.lexists(paths.JOBS / f"{job_id}.00000000.event"):
+                continue
             if active_job(p):
                 continue
             n += 1

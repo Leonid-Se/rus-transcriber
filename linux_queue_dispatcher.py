@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 _FINISHED = frozenset(('done', 'error', 'cancelled'))
 
 
-def _status(fd, job_id):
+def read_status(fd, job_id):
     try:
         entry = linux_queue_fs.open_existing_file(fd, job_id + '.json')
         with os.fdopen(entry, 'rb') as stream:
@@ -56,7 +56,7 @@ def reconcile(journal):
         active = _group_active(state['pid'], state['started'])
         if active is not False:
             continue
-        result = _status(journal.fd, job_id)
+        result = read_status(journal.fd, job_id)
         if result not in _FINISHED:
             result = 'cancelled' if state['state'] == 'cancelling' else 'error'
         try:

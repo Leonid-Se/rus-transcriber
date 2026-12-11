@@ -12,7 +12,7 @@ _ENTRY = re.compile(r'([a-z0-9_-]{1,48})\.([0-9]{8})\.event')
 _MAX_EVENTS = 64
 
 
-def _job(job_id):
+def validate_job_id(job_id):
     if not isinstance(job_id, str) or not _JOB.fullmatch(job_id):
         raise ValueError('invalid queue job id')
     return job_id
@@ -84,7 +84,7 @@ class EventJournal:
         linux_queue_fs.create_new_file(self.fd, f'{job_id}.{number:08d}.event', raw)
 
     def enqueue(self, job_id, request):
-        job_id = _job(job_id)
+        job_id = validate_job_id(job_id)
         if not isinstance(request, dict):
             raise ValueError('invalid request')
         with self._lock():
@@ -94,7 +94,7 @@ class EventJournal:
             self._append(job_id, number, event)
 
     def transition(self, job_id, event):
-        job_id = _job(job_id)
+        job_id = validate_job_id(job_id)
         with self._lock():
             state, number = self._read_events(job_id)
             result = queue_state.apply_event(state, event)
@@ -129,7 +129,7 @@ class EventJournal:
 
     def abandon_unstarted(self, job_id, token):
         """Resolve an unstarted claim without racing a cancellation or a runner."""
-        job_id = _job(job_id)
+        job_id = validate_job_id(job_id)
         with self._lock():
             state, number = self._read_events(job_id)
             if not state or state.get('token') != token or 'pid' in state:
@@ -159,6 +159,6 @@ class EventJournal:
         return False
 
     def status(self, job_id):
-        job_id = _job(job_id)
+        job_id = validate_job_id(job_id)
         with self._lock():
             return self._read_events(job_id)[0]

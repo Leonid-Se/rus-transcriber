@@ -16,7 +16,7 @@ class QueueControlTests(unittest.TestCase):
         journal._lock = mock.Mock(return_value=contextlib.nullcontext())
         journal._read_events.return_value = ({'state': 'queued'}, 1)
         with mock.patch.object(control, '_open_bound_queue', return_value=42), \
-             mock.patch.object(control.linux_queue_runner, '_command'), \
+             mock.patch.object(control.linux_queue_runner, 'command'), \
              mock.patch.object(control.linux_queue_journal, 'EventJournal', return_value=journal), \
              mock.patch.object(control.linux_queue_fs, 'create_new_file') as create, \
              mock.patch.object(control.os, 'close'):
@@ -30,7 +30,7 @@ class QueueControlTests(unittest.TestCase):
         journal._lock = mock.Mock(return_value=contextlib.nullcontext())
         journal._read_events.return_value = (None, 0)
         with mock.patch.object(control, '_open_bound_queue', return_value=42), \
-             mock.patch.object(control.linux_queue_runner, '_command'), \
+             mock.patch.object(control.linux_queue_runner, 'command'), \
              mock.patch.object(control.linux_queue_journal, 'EventJournal', return_value=journal), \
              mock.patch.object(control.linux_queue_fs, 'create_new_file') as create, \
              mock.patch.object(control.os, 'close'):

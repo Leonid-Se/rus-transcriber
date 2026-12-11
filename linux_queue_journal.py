@@ -1,5 +1,5 @@
 """Append-only Linux queue journal; process launch is handled separately."""
-from contextlib import contextmanager, closing
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -21,6 +21,16 @@ def _job(job_id):
 def _entry(name):
     match = _ENTRY.fullmatch(name)
     return (match.group(1), int(match.group(2))) if match else None
+
+
+@contextmanager
+def _scan(directory_fd):
+    fd = os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=directory_fd)
+    try:
+        with os.scandir(fd) as entries:
+            yield entries
+    finally:
+        os.close(fd)
 
 
 class EventJournal:
@@ -47,7 +57,7 @@ class EventJournal:
 
     def _read_events(self, job_id):
         names = []
-        with closing(os.fdopen(os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=self.fd), 'rb')) as directory, os.scandir(directory.fileno()) as entries:
+        with _scan(self.fd) as entries:
             for entry in entries:
                 match = _entry(entry.name)
                 if match and match[0] == job_id:
@@ -98,7 +108,7 @@ class EventJournal:
         with self._lock():
             candidate = None
             active = 0
-            with closing(os.fdopen(os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=self.fd), 'rb')) as directory, os.scandir(directory.fileno()) as entries:
+            with _scan(self.fd) as entries:
                 for entry in entries:
                     parsed = _entry(entry.name)
                     if not parsed or parsed[1] != 0:
@@ -134,7 +144,7 @@ class EventJournal:
 
     def job_ids(self):
         """Iterate job IDs without holding all queue entries in memory."""
-        with closing(os.fdopen(os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=self.fd), 'rb')) as directory, os.scandir(directory.fileno()) as entries:
+        with _scan(self.fd) as entries:
             for entry in entries:
                 parsed = _entry(entry.name)
                 if parsed and parsed[1] == 0:

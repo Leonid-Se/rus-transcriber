@@ -84,7 +84,7 @@ class DispatcherTests(unittest.TestCase):
         journal.job_ids.return_value = iter(['job'])
         journal.status.return_value = {'state': 'running', 'pid': 12, 'started': 34, 'token': 'a'}
         with mock.patch.object(dispatcher, '_group_active', return_value=False), \
-             mock.patch.object(dispatcher, '_status', return_value='done'):
+             mock.patch.object(dispatcher, 'read_status', return_value='done'):
             dispatcher.reconcile(journal)
         journal.transition.assert_called_once_with('job', {'kind': 'finish', 'token': 'a', 'result': 'done'})
 

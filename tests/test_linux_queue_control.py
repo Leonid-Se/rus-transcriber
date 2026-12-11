@@ -59,7 +59,7 @@ class QueueControlTests(unittest.TestCase):
         with mock.patch.object(control, '_open_bound_queue', return_value=42), \
              mock.patch.object(control.linux_queue_journal, 'EventJournal', return_value=journal), \
              mock.patch.object(control.os, 'close'), \
-             mock.patch.object(linux_queue_dispatcher, '_status', return_value='running'), \
+             mock.patch.object(linux_queue_dispatcher, 'read_status', return_value='running'), \
              mock.patch.object(linux_queue_cancel, 'terminate_group', return_value=True) as terminate:
             self.assertEqual(control.cancel('/data', '/data/jobs', 'job'),
                              {'state': 'cancelled', 'process_killed': True})
@@ -73,7 +73,7 @@ class QueueControlTests(unittest.TestCase):
         with mock.patch.object(control, '_open_bound_queue', return_value=42), \
              mock.patch.object(control.linux_queue_journal, 'EventJournal', return_value=journal), \
              mock.patch.object(control.os, 'close'), \
-             mock.patch.object(linux_queue_dispatcher, '_status', return_value='done'), \
+             mock.patch.object(linux_queue_dispatcher, 'read_status', return_value='done'), \
              mock.patch.object(linux_queue_cancel, 'terminate_group') as terminate:
             self.assertEqual(control.cancel('/data', '/data/jobs', 'job'),
                              {'state': 'done', 'process_killed': False})
@@ -87,7 +87,7 @@ class QueueControlTests(unittest.TestCase):
         with mock.patch.object(control, '_open_bound_queue', return_value=42), \
              mock.patch.object(control.linux_queue_journal, 'EventJournal', return_value=journal), \
              mock.patch.object(control.os, 'close'), \
-             mock.patch.object(linux_queue_dispatcher, '_status', return_value='running'), \
+             mock.patch.object(linux_queue_dispatcher, 'read_status', return_value='running'), \
              mock.patch.object(linux_queue_cancel, 'terminate_group', side_effect=linux_queue_cancel.CancellationError):
             with self.assertRaises(linux_queue_cancel.CancellationError):
                 control.cancel('/data', '/data/jobs', 'job')

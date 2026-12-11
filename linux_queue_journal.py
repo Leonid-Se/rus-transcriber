@@ -47,7 +47,7 @@ class EventJournal:
 
     def _read_events(self, job_id):
         names = []
-        with os.scandir(self.fd) as entries:
+        with os.scandir(os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=self.fd)) as entries:
             for entry in entries:
                 match = _entry(entry.name)
                 if match and match[0] == job_id:
@@ -98,7 +98,7 @@ class EventJournal:
         with self._lock():
             candidate = None
             active = 0
-            with os.scandir(self.fd) as entries:
+            with os.scandir(os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=self.fd)) as entries:
                 for entry in entries:
                     parsed = _entry(entry.name)
                     if not parsed or parsed[1] != 0:
@@ -134,7 +134,7 @@ class EventJournal:
 
     def job_ids(self):
         """Iterate job IDs without holding all queue entries in memory."""
-        with os.scandir(self.fd) as entries:
+        with os.scandir(os.open('.', os.O_RDONLY | os.O_DIRECTORY, dir_fd=self.fd)) as entries:
             for entry in entries:
                 parsed = _entry(entry.name)
                 if parsed and parsed[1] == 0:

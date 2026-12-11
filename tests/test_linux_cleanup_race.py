@@ -1,8 +1,10 @@
 """Synthetic Linux cleanup versus queue publication, including interruption."""
 import os
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -98,3 +100,49 @@ class CleanupRaceTests(unittest.TestCase):
                 data_io.cleanup_jobs(0, apply=True)
                 self.assertFalse((jobs / (job + '.json')).exists())
                 self.assertFalse((jobs / (job + '.00000000.event')).exists())
+
+    def test_killed_enqueue_releases_lock_and_cleanup_removes_orphan(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'data'
+            jobs = data / 'jobs'
+            jobs.mkdir(parents=True)
+            ready = Path(d) / 'ready'
+            job = '20260101-000001-tabcde'
+            script = """
+import sys, time
+from pathlib import Path
+from unittest import mock
+import linux_queue_control as control, linux_queue_fs as fs
+data, jobs, ready, job = map(Path, sys.argv[1:])
+job = str(job)
+original = fs.create_new_file
+def create(fd, name, content):
+    original(fd, name, content)
+    if name == job + '.json':
+        ready.write_text('ready', encoding='ascii')
+        time.sleep(60)
+with mock.patch.object(fs, '_mount_type'), \\
+     mock.patch.object(control, '_open_bound_queue', side_effect=lambda a, b: fs.open_queue(a, b)), \\
+     mock.patch.object(fs, 'create_new_file', side_effect=create):
+    control.enqueue(data, jobs, job, 'worker.py', '/synthetic.wav', [], 'transcribe')
+"""
+            child = subprocess.Popen([sys.executable, '-B', '-c', script, str(data), str(jobs), str(ready), job],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists(), 'synthetic child did not publish its status')
+                child.kill()
+                child.wait(timeout=10)
+                with mock.patch.object(paths, 'DATA_DIR', data), mock.patch.object(paths, 'JOBS', jobs), \
+                     mock.patch.object(core, 'job_process_alive', return_value=False), \
+                     mock.patch.object(linux_queue_fs, '_mount_type'):
+                    data_io.cleanup_jobs(0, apply=True)
+                self.assertFalse((jobs / (job + '.json')).exists())
+                self.assertFalse((jobs / (job + '.00000000.event')).exists())
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=10)
+                child.stderr.close()

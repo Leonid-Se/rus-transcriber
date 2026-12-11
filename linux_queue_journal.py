@@ -55,6 +55,10 @@ class EventJournal:
         finally:
             os.close(fd)
 
+    def locked(self):
+        """Serialize queue changes with maintenance."""
+        return self._lock()
+
     def _read_events(self, job_id):
         names = []
         with _scan(self.fd) as entries:

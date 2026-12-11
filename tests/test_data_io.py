@@ -1,5 +1,6 @@
 """Проверки переноса данных на выдуманной группе (Анна, Борис, Вера, Глеб). Запуск: python -m unittest discover -s tests"""
 import atexit
+import contextlib
 import shutil
 import json
 import os
@@ -319,7 +320,8 @@ class T(unittest.TestCase):
             path.write_text('{"state":"starting"}', encoding='utf-8')
             timestamp = time.time() - 40 * 86400
             os.utime(path, (timestamp, timestamp))
-        with patch.object(data_io.sys, 'platform', 'linux'):
+        with patch.object(data_io.sys, 'platform', 'linux'), \
+             patch.object(data_io, '_cleanup_queue_lock', return_value=contextlib.nullcontext()):
             data_io.cleanup_jobs(30, apply=True)
         for path in files:
             self.assertTrue(path.exists())

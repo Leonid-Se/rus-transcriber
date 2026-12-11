@@ -45,8 +45,7 @@ def _group_active(pid, started):
 
 def reconcile(journal):
     """Close completed claims only after the visible group is empty."""
-    for job_id in journal.job_ids():
-        state = journal.status(job_id)
+    for job_id, state in journal.states():
         if not state or state['state'] not in ('running', 'cancelling'):
             continue
         if 'pid' not in state:
@@ -67,8 +66,7 @@ def reconcile(journal):
 
 def recover_unstarted(journal):
     """A new dispatcher invalidates incomplete claims before a runner can execute them."""
-    for job_id in journal.job_ids():
-        state = journal.status(job_id)
+    for job_id, state in journal.states():
         if state and state['state'] in ('starting', 'cancelling') and 'pid' not in state:
             journal.abandon_unstarted(job_id, state['token'])
 

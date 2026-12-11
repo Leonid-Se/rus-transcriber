@@ -59,15 +59,16 @@ class EventJournal:
         """Serialize queue changes with maintenance."""
         return self._lock()
 
-    def _read_events(self, job_id):
-        names = []
-        with _scan(self.fd) as entries:
-            for entry in entries:
-                match = _entry(entry.name)
-                if match and match[0] == job_id:
-                    names.append((match[1], entry.name))
-                    if len(names) > _MAX_EVENTS:
-                        raise ValueError('too many queue events')
+    def _read_events(self, job_id, selected_names=None):
+        names = [] if selected_names is None else list(selected_names)
+        if selected_names is None:
+            with _scan(self.fd) as entries:
+                for entry in entries:
+                    match = _entry(entry.name)
+                    if match and match[0] == job_id:
+                        names.append((match[1], entry.name))
+        if len(names) > _MAX_EVENTS:
+            raise ValueError('too many queue events')
         names.sort()
         if [number for number, _ in names] != list(range(len(names))):
             raise ValueError('missing or duplicated queue event')
@@ -80,6 +81,57 @@ class EventJournal:
                 raise ValueError('queue event too large')
             state = queue_state.apply_event(state, json.loads(raw.decode('utf-8')))
         return state, len(names)
+
+    def _job_batches(self, prefix=''):
+        """Partition job ids by prefix until each batch fits in bounded memory."""
+        ids, children, exact, overflow = set(), set(), False, False
+        with _scan(self.fd) as entries:
+            for entry in entries:
+                parsed = _entry(entry.name)
+                if not parsed or parsed[1] != 0 or not parsed[0].startswith(prefix):
+                    continue
+                job = parsed[0]
+                if len(job) == len(prefix):
+                    exact = True
+                else:
+                    children.add(job[len(prefix)])
+                if not overflow:
+                    ids.add(job)
+                    if len(ids) > 256:
+                        overflow = True
+                        ids.clear()
+        if not overflow:
+            if ids:
+                yield sorted(ids)
+            return
+        if exact:
+            yield [prefix]
+        for char in sorted(children):
+            yield from self._job_batches(prefix + char)
+
+    def _batch_states(self, ids):
+        names = {job: [] for job in ids}
+        with _scan(self.fd) as entries:
+            for entry in entries:
+                parsed = _entry(entry.name)
+                if parsed and parsed[0] in names:
+                    found = names[parsed[0]]
+                    found.append((parsed[1], entry.name))
+                    if len(found) > _MAX_EVENTS:
+                        raise ValueError('too many queue events')
+        return [(job, *self._read_events(job, names[job])) for job in ids]
+
+    def _states_locked(self):
+        for ids in self._job_batches():
+            yield from self._batch_states(ids)
+
+    def states(self):
+        """Snapshot bounded batches under the journal lock; no lock is held when yielding."""
+        for ids in self._job_batches():
+            with self._lock():
+                batch = self._batch_states(ids)
+            for job, state, _ in batch:
+                yield job, state
 
     def _append(self, job_id, number, event):
         if number >= _MAX_EVENTS:
@@ -112,20 +164,14 @@ class EventJournal:
         with self._lock():
             candidate = None
             active = 0
-            with _scan(self.fd) as entries:
-                for entry in entries:
-                    parsed = _entry(entry.name)
-                    if not parsed or parsed[1] != 0:
-                        continue
-                    job_id = parsed[0]
-                    state, _ = self._read_events(job_id)
-                    if state and state['state'] in ('starting', 'running', 'cancelling'):
-                        active += 1
-                    if state and state['state'] == 'queued' and (candidate is None or job_id < candidate):
-                        candidate = job_id
+            for job_id, state, number in self._states_locked():
+                if state and state['state'] in ('starting', 'running', 'cancelling'):
+                    active += 1
+                if state and state['state'] == 'queued' and (candidate is None or job_id < candidate[0]):
+                    candidate = (job_id, state, number)
             if candidate is None or active >= limit:
                 return None
-            state, number = self._read_events(candidate)
+            candidate, state, number = candidate
             event = {'kind': 'claim', 'token': token}
             result = queue_state.apply_event(state, event)
             self._append(candidate, number, event)
@@ -156,8 +202,7 @@ class EventJournal:
 
     def has_work_locked(self):
         """Check pending or active jobs while the caller holds the journal lock."""
-        for job_id in self.job_ids():
-            state, _ = self._read_events(job_id)
+        for _, state, _ in self._states_locked():
             if state and state['state'] in ('queued', 'starting', 'running', 'cancelling'):
                 return True
         return False

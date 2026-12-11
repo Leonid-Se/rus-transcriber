@@ -81,8 +81,7 @@ class DispatcherTests(unittest.TestCase):
     def test_reconcile_requires_empty_group_and_uses_matching_token(self):
         journal = mock.Mock()
         journal.fd = 42
-        journal.job_ids.return_value = iter(['job'])
-        journal.status.return_value = {'state': 'running', 'pid': 12, 'started': 34, 'token': 'a'}
+        journal.states.return_value = iter([('job', {'state': 'running', 'pid': 12, 'started': 34, 'token': 'a'})])
         with mock.patch.object(dispatcher, '_group_active', return_value=False), \
              mock.patch.object(dispatcher, 'read_status', return_value='done'):
             dispatcher.reconcile(journal)
@@ -90,17 +89,15 @@ class DispatcherTests(unittest.TestCase):
 
     def test_unknown_group_never_finishes(self):
         journal = mock.Mock()
-        journal.job_ids.return_value = iter(['job'])
-        journal.status.return_value = {'state': 'running', 'pid': 12, 'started': 34, 'token': 'a'}
+        journal.states.return_value = iter([('job', {'state': 'running', 'pid': 12, 'started': 34, 'token': 'a'})])
         with mock.patch.object(dispatcher, '_group_active', return_value=None):
             dispatcher.reconcile(journal)
         journal.transition.assert_not_called()
 
     def test_restart_invalidates_only_unstarted_claims(self):
         journal = mock.Mock()
-        journal.job_ids.return_value = iter(['a', 'b'])
-        journal.status.side_effect = [{'state': 'starting', 'token': 'a'},
-                                      {'state': 'running', 'token': 'b', 'pid': 2}]
+        journal.states.return_value = iter([('a', {'state': 'starting', 'token': 'a'}),
+                                            ('b', {'state': 'running', 'token': 'b', 'pid': 2})])
         dispatcher.recover_unstarted(journal)
         journal.abandon_unstarted.assert_called_once_with('a', 'a')
 

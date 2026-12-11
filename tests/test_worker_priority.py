@@ -9,6 +9,7 @@ from unittest import mock
 
 from tests import support_isolated_data
 
+import osdeps
 import settings
 import worker_priority
 
@@ -16,7 +17,7 @@ import worker_priority
 class WorkerPriorityTests(unittest.TestCase):
     def test_default_does_not_change_priority(self):
         self.assertFalse(settings.DEFAULTS['worker_background'])
-        with mock.patch.object(worker_priority.os, 'nice', create=True) as nice:
+        with mock.patch.object(osdeps.os, 'nice', create=True) as nice:
             worker_priority.apply_background_priority(False)
         nice.assert_not_called()
 
@@ -28,8 +29,8 @@ class WorkerPriorityTests(unittest.TestCase):
             self.assertFalse(settings._valid_config_value('cpu_budget_percent', value))
 
     def test_linux_nice_and_errors(self):
-        with mock.patch.object(worker_priority.sys, 'platform', 'linux'), \
-             mock.patch.object(worker_priority.os, 'nice', create=True) as nice:
+        with mock.patch.object(osdeps.sys, 'platform', 'linux'), \
+             mock.patch.object(osdeps.os, 'nice', create=True) as nice:
             worker_priority.apply_background_priority(True)
             nice.assert_called_once_with(10)
             nice.side_effect = PermissionError('synthetic')
@@ -40,8 +41,8 @@ class WorkerPriorityTests(unittest.TestCase):
         kernel = mock.MagicMock()
         kernel.GetCurrentProcess.return_value = 123
         kernel.SetPriorityClass.return_value = 1
-        with mock.patch.object(worker_priority.sys, 'platform', 'win32'), \
-             mock.patch.object(worker_priority.os, 'name', 'nt'), \
+        with mock.patch.object(osdeps.sys, 'platform', 'win32'), \
+             mock.patch.object(osdeps.os, 'name', 'nt'), \
              mock.patch.object(ctypes, 'WinDLL', return_value=kernel, create=True), \
              mock.patch.object(ctypes, 'get_last_error', return_value=5, create=True):
             worker_priority.apply_background_priority(True)

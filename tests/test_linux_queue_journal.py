@@ -30,8 +30,7 @@ class QueueJournalTests(unittest.TestCase):
         states = {'a': ({'state': 'cancelled'}, 2), 'b': ({'state': 'queued'}, 1),
                   'c': ({'state': 'queued'}, 1)}
         with mock.patch.object(journal, '_lock', return_value=contextlib.nullcontext()), \
-             mock.patch.object(linux_queue_journal, '_scan', return_value=scan), \
-             mock.patch.object(journal, '_read_events', side_effect=lambda job: states[job]), \
+             mock.patch.object(journal, '_states_locked', return_value=iter((job, state, number) for job, (state, number) in states.items())), \
              mock.patch.object(journal, '_append') as append:
             chosen, state = journal.claim_next('token', 2)
         self.assertEqual(chosen, 'b')
@@ -48,8 +47,7 @@ class QueueJournalTests(unittest.TestCase):
         states = {'a': ({'state': 'running'}, 2), 'b': ({'state': 'running'}, 2),
                   'c': ({'state': 'queued'}, 1)}
         with mock.patch.object(journal, '_lock', return_value=contextlib.nullcontext()), \
-             mock.patch.object(linux_queue_journal, '_scan', return_value=scan), \
-             mock.patch.object(journal, '_read_events', side_effect=lambda job: states[job]), \
+             mock.patch.object(journal, '_states_locked', return_value=iter((job, state, number) for job, (state, number) in states.items())), \
              mock.patch.object(journal, '_append') as append:
             self.assertIsNone(journal.claim_next('token', 1))
         append.assert_not_called()

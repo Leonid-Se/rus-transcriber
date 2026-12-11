@@ -5,7 +5,8 @@ taskkill, powershell, путь с папкой Scripts), и сверяет фа�
 с таким приёмом роняет тест: вынесите зависимое от системы в общее место или осознанно добавьте файл
 в список с причиной в PR (исследование переноса, раздел 4).
 
-Список ALLOWED — снимок на сегодня. Он должен только сокращаться: когда линия Linux соберёт всё
+Список ALLOWED для рабочего кода сокращается к общей платформенной границе osdeps.py; отдельные
+тесты платформенного поведения перечисляются явно с причиной. Когда линия Linux соберёт всё
 зависящее от Windows в один модуль (osdeps.py), в списке останется он да служебные файлы.
 Файл из списка, где приёмов уже нет, тоже роняет тест — чтобы список не оставался лишним.
 
@@ -46,11 +47,14 @@ ALLOWED = {
     "voice_io.py": "winmm, creationflags (только Windows)",
     "workflow_page.py": "creationflags без условия (на POSIX ошибка)",
     "file_dialog.py": "окно выбора файла Windows: comdlg32 и user32 через ctypes (вне Windows отвечает пусто)",
+    "osdeps.py": "общая платформенная граница: приоритет процессов Windows и Linux",
     # тексты с путём .venv\Scripts
     "download_hint.py": "команды PowerShell и путь .venv\\Scripts",
     # служебное и лаборатория
     "lab/lab_sandbox.py": "CREATE_NO_WINDOW",
     "tools/agent_workspaces.py": "msvcrt, kernel32, PowerShell",
+    "tests/test_file_dialog.py": "проверка платформенного флага окна",
+    "tests/test_worker_priority.py": "проверка платформенного приоритета и наследования",
     # тесты Windows-части
     "tests/run_parallel.py": "taskkill, creationflags (с условием os.name)",
     "tests/test_conflict_replace.py": "msvcrt.locking в проверке блокировки",

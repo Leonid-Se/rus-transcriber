@@ -67,6 +67,8 @@ class EventJournal:
                     match = _entry(entry.name)
                     if match and match[0] == job_id:
                         names.append((match[1], entry.name))
+                        if len(names) > _MAX_EVENTS:
+                            raise ValueError('too many queue events')
         if len(names) > _MAX_EVENTS:
             raise ValueError('too many queue events')
         names.sort()

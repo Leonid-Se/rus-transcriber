@@ -52,6 +52,27 @@ class QueueJournalTests(unittest.TestCase):
             self.assertIsNone(journal.claim_next('token', 1))
         append.assert_not_called()
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux descriptor operations')
+    def test_batched_scan_handles_shared_prefix_and_corrupt_events(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'data'
+            jobs = data / 'jobs'
+            jobs.mkdir(parents=True)
+            with mock.patch.object(linux_queue_fs, '_mount_type'):
+                fd = linux_queue_fs.open_queue(data, jobs)
+                try:
+                    journal = linux_queue_journal.EventJournal(fd)
+                    for i in range(300):
+                        name = f'sharedprefix-{i:04d}.00000000.event'
+                        (jobs / name).write_text('{"kind":"enqueue","request":{}}', encoding='utf-8')
+                    self.assertEqual(len(list(journal.states())), 300)
+                    self.assertEqual(journal.claim_next('token', 2)[0], 'sharedprefix-0000')
+                    (jobs / 'sharedprefix-0001.00000002.event').write_text('{}', encoding='utf-8')
+                    with self.assertRaisesRegex(ValueError, 'missing or duplicated'):
+                        list(journal.states())
+                finally:
+                    os.close(fd)
+
     @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open'), 'Linux pidfd required')
     def test_many_requests_and_lowered_limit_with_real_synthetic_processes(self):
         with tempfile.TemporaryDirectory() as d:

@@ -71,3 +71,30 @@ class CleanupRaceTests(unittest.TestCase):
                 self.assertEqual(errors, [])
                 self.assertTrue((jobs / (job + '.json')).is_file())
                 self.assertTrue((jobs / (job + '.00000000.event')).is_file())
+
+    def test_interrupted_publication_leaves_no_event_and_cleanup_can_remove_orphan(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'data'
+            jobs = data / 'jobs'
+            jobs.mkdir(parents=True)
+            job = '20260101-000001-tabcde'
+            original = linux_queue_fs.create_new_file
+
+            def create(fd, name, content):
+                if name == job + '.00000000.event':
+                    raise OSError('synthetic publication failure')
+                return original(fd, name, content)
+
+            with mock.patch.object(paths, 'DATA_DIR', data), mock.patch.object(paths, 'JOBS', jobs), \
+                 mock.patch.object(core, 'job_process_alive', return_value=False), \
+                 mock.patch.object(linux_queue_fs, '_mount_type'), \
+                 mock.patch.object(linux_queue_control, '_open_bound_queue',
+                                   side_effect=lambda a, b: linux_queue_fs.open_queue(a, b)), \
+                 mock.patch.object(linux_queue_fs, 'create_new_file', side_effect=create):
+                with self.assertRaisesRegex(OSError, 'synthetic publication failure'):
+                    linux_queue_control.enqueue(data, jobs, job, 'worker.py', '/synthetic.wav', [], 'transcribe')
+                self.assertTrue((jobs / (job + '.json')).exists())
+                self.assertFalse((jobs / (job + '.00000000.event')).exists())
+                data_io.cleanup_jobs(0, apply=True)
+                self.assertFalse((jobs / (job + '.json')).exists())
+                self.assertFalse((jobs / (job + '.00000000.event')).exists())

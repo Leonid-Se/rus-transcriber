@@ -116,6 +116,18 @@ class ChunksLikeTranscriptionTests(unittest.TestCase):
                 self.assertEqual(Recorder.init_calls[0]['cpu_threads'], ct2)
                 budget.assert_called_with(2, 50)
 
+    def test_bench_passes_thread_budget_to_whisper_onnx_factory(self):
+        config = {'ort_threads': 3, 'cpu_budget_percent': 50, 'max_heavy_jobs': 2}
+        for backend in ('onnx-cpu', 'dml'):
+            with self.subTest(backend=backend), mock.patch('settings.load_config', return_value=config), \
+                 mock.patch('resource_limits.threads_per_job', return_value=2), \
+                 mock.patch.object(backends, 'make_asr', return_value=(Recorder(), [])) as factory:
+                variant = {'id': 'whisper-test', 'family': 'whisper', 'asr_backend': backend}
+                run(variant, noise(2))
+                sent = factory.call_args.args[0]
+                self.assertEqual((sent['ort_threads'], sent['cpu_budget_percent'], sent['max_heavy_jobs']),
+                                 (3, 50, 2))
+
     def test_primary_and_second_cut_by_make_chunks(self):
         audio = noise(45)
         expected = spans(W.make_chunks(audio, [(0.0, 45.0)]))

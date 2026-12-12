@@ -139,8 +139,9 @@ def cancel(data, jobs, job_id):
             journal.transition(job_id, {'kind': 'finish', 'token': token, 'result': 'cancelled'})
         except ValueError:
             current = journal.status(job_id)
-            if not current or current.get('state') != 'cancelled':
+            if not current or current.get('state') not in ('done', 'error', 'cancelled', 'interrupted'):
                 raise
+            return {'state': current['state'], 'process_killed': killed}
         return {'state': 'cancelled', 'process_killed': killed}
     finally:
         os.close(fd)

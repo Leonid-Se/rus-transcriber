@@ -80,6 +80,22 @@ class QueueControlTests(unittest.TestCase):
         terminate.assert_not_called()
         journal._append.assert_not_called()
 
+    def test_cancel_race_returns_terminal_result(self):
+        for terminal in ('done', 'error', 'cancelled', 'interrupted'):
+            with self.subTest(terminal=terminal):
+                journal = mock.Mock()
+                journal._lock = mock.Mock(return_value=contextlib.nullcontext())
+                journal._read_events.return_value = ({'state': 'running', 'pid': 12, 'started': 34, 'token': 'a'}, 2)
+                journal.transition.side_effect = ValueError('already finished')
+                journal.status.return_value = {'state': terminal}
+                with mock.patch.object(control, '_open_bound_queue', return_value=42), \
+                     mock.patch.object(control.linux_queue_journal, 'EventJournal', return_value=journal), \
+                     mock.patch.object(control.os, 'close'), \
+                     mock.patch.object(linux_queue_dispatcher, 'read_status', return_value='running'), \
+                     mock.patch.object(linux_queue_cancel, 'terminate_group', return_value=False):
+                    self.assertEqual(control.cancel('/data', '/data/jobs', 'job'),
+                                     {'state': terminal, 'process_killed': False})
+
     def test_unverified_process_is_not_marked_cancelled(self):
         journal = mock.Mock()
         journal._lock = mock.Mock(return_value=contextlib.nullcontext())

@@ -79,7 +79,8 @@ def _start_runner(journal, job_id, token, data, jobs):
         cmd = [sys.executable, '-B', str(HERE / 'linux_queue_runner.py'), '--data-dir', str(data),
                '--jobs-dir', str(jobs), '--job-id', job_id, '--token', token]
         return subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log_fd, stderr=log_fd,
-                                cwd=str(HERE), start_new_session=True, close_fds=True)
+                                cwd=str(HERE), start_new_session=True, close_fds=True,
+                                env={**os.environ, 'RUS_TRANSCRIBER_QUEUE_TOKEN': token})
     finally:
         os.close(log_fd)
 

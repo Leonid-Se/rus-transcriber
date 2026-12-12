@@ -65,6 +65,15 @@ class DispatcherTests(unittest.TestCase):
         self.assertIsNone(dispatcher.dispatch_once(journal, 1, '/data', '/data/jobs', spawn))
         spawn.assert_not_called()
 
+    def test_runner_receives_claim_token_at_process_creation(self):
+        journal = mock.Mock(fd=42)
+        with mock.patch.object(dispatcher.linux_queue_fs, 'create_new_file'), \
+             mock.patch.object(dispatcher.linux_queue_fs, 'open_existing_file', return_value=43), \
+             mock.patch.object(dispatcher.os, 'close'), \
+             mock.patch.object(dispatcher.subprocess, 'Popen') as spawn:
+            dispatcher._start_runner(journal, 'job', 'secret-test-token', '/data', '/data/jobs')
+        self.assertEqual(spawn.call_args.kwargs['env']['RUS_TRANSCRIBER_QUEUE_TOKEN'], 'secret-test-token')
+
     def test_claim_starts_one_process_and_spawn_failure_is_interrupted(self):
         journal = mock.Mock()
         journal.claim_next.return_value = ('job', {'state': 'starting'})

@@ -67,8 +67,10 @@ def reconcile(journal):
             result = 'cancelled' if state['state'] == 'cancelling' else 'error'
         try:
             journal.transition(job_id, {'kind': 'finish', 'token': state['token'], 'result': result})
-        except (OSError, ValueError):
-            pass  # another participant completed the claim or its journal became unreadable
+        except ValueError:
+            pass  # another participant completed the same claim or the journal changed
+        except OSError:
+            print(f'Очередь: не удалось проверить задачу {job_id}', file=sys.stderr, flush=True)
 
 
 def recover_unstarted(journal):

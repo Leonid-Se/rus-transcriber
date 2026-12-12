@@ -106,6 +106,8 @@ class ChunksLikeTranscriptionTests(unittest.TestCase):
                    ({'ort_threads': 0, 'ct2_threads': 0, 'torch_threads': 5,
                      'cpu_budget_percent': 50, 'max_heavy_jobs': 2}, 2, 5),
                    ({'ort_threads': 0, 'ct2_threads': 0, 'torch_threads': 0,
+                     'cpu_budget_percent': 50, 'max_heavy_jobs': 2}, 2, 2),
+                   ({'ort_threads': 0, 'ct2_threads': 0, 'torch_threads': -5,
                      'cpu_budget_percent': 50, 'max_heavy_jobs': 2}, 2, 2))
         for config, ort, ct2 in configs:
             with self.subTest(config=config), mock.patch('settings.load_config', return_value=config), \

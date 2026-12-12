@@ -78,6 +78,19 @@ class Ct2ThreadsTests(unittest.TestCase):
                                  {"ct2_threads": 0, "torch_threads": 7}, None)
         self.assertEqual(ct2.call_args.kwargs["cpu_threads"], 7)
 
+    def test_negative_legacy_torch_limit_uses_automatic_ct2_budget(self):
+        with mock.patch('resource_limits.threads_per_job', return_value=2), \
+             mock.patch.object(backends, 'WhisperCT2') as ct2:
+            worker._load_whisper('whisper-ct2', 'CPU', 'int8', 'whisper',
+                                 {'ct2_threads': 0, 'torch_threads': -5}, None)
+        self.assertEqual(ct2.call_args.kwargs['cpu_threads'], 2)
+
+    def test_explicit_ct2_limit_takes_precedence_over_negative_legacy_torch(self):
+        with mock.patch.object(backends, 'WhisperCT2') as ct2:
+            worker._load_whisper('whisper-ct2', 'CPU', 'int8', 'whisper',
+                                 {'ct2_threads': 3, 'torch_threads': -5}, None)
+        self.assertEqual(ct2.call_args.kwargs['cpu_threads'], 3)
+
     def test_linux_worker_divides_automatic_ct2_budget(self):
         with mock.patch.object(worker.sys, "platform", "linux"), \
              mock.patch("resource_limits.cpu_budget", return_value={"effective": 7}), \

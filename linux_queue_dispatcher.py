@@ -55,7 +55,11 @@ def reconcile(journal):
         active = _group_active(state['pid'], state['started'])
         if active is not False:
             continue
-        result = read_status(journal.fd, job_id)
+        try:
+            result = read_status(journal.fd, job_id)
+        except (OSError, ValueError, TypeError):
+            print(f'Очередь: статус задачи {job_id} недоступен или повреждён', file=sys.stderr, flush=True)
+            result = None
         if result not in _FINISHED:
             result = 'cancelled' if state['state'] == 'cancelling' else 'error'
         try:

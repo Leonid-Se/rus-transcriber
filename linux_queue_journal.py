@@ -90,7 +90,7 @@ class EventJournal:
         with _scan(self.fd) as entries:
             for entry in entries:
                 parsed = _entry(entry.name)
-                if not parsed or parsed[1] != 0 or not parsed[0].startswith(prefix):
+                if not parsed or not parsed[0].startswith(prefix):
                     continue
                 job = parsed[0]
                 if len(job) == len(prefix):
@@ -118,10 +118,19 @@ class EventJournal:
                 parsed = _entry(entry.name)
                 if parsed and parsed[0] in names:
                     found = names[parsed[0]]
-                    found.append((parsed[1], entry.name))
-                    if len(found) > _MAX_EVENTS:
-                        raise ValueError('too many queue events')
-        return [(job, *self._read_events(job, names[job])) for job in ids]
+                    if len(found) <= _MAX_EVENTS:
+                        found.append((parsed[1], entry.name))
+        result = []
+        for job in ids:
+            try:
+                state, count = self._read_events(job, names[job])
+                if state is None:
+                    raise ValueError('queue events disappeared')
+            except (OSError, ValueError, TypeError, KeyError):
+                # Never claim an unreadable job; conservatively reserve one slot.
+                state, count = {'state': 'unknown'}, 0
+            result.append((job, state, count))
+        return result
 
     def _states_locked(self):
         for ids in self._job_batches():
@@ -167,7 +176,7 @@ class EventJournal:
             candidate = None
             active = 0
             for job_id, state, number in self._states_locked():
-                if state and state['state'] in ('starting', 'running', 'cancelling'):
+                if state and state['state'] in ('starting', 'running', 'cancelling', 'unknown'):
                     active += 1
                 if state and state['state'] == 'queued' and (candidate is None or job_id < candidate[0]):
                     candidate = (job_id, state, number)
@@ -205,7 +214,7 @@ class EventJournal:
     def has_work_locked(self):
         """Check pending or active jobs while the caller holds the journal lock."""
         for _, state, _ in self._states_locked():
-            if state and state['state'] in ('queued', 'starting', 'running', 'cancelling'):
+            if state and state['state'] in ('queued', 'starting', 'running', 'cancelling', 'unknown'):
                 return True
         return False
 

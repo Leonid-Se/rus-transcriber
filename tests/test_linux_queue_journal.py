@@ -69,31 +69,32 @@ class QueueJournalTests(unittest.TestCase):
                     self.assertEqual(len(list(journal.states())), 300)
                     self.assertEqual(journal.claim_next('token', 2)[0], 'sharedprefix-0000')
                     (jobs / 'sharedprefix-0001.00000002.event').write_text('{}', encoding='utf-8')
-                    with self.assertRaisesRegex(ValueError, 'missing or duplicated'):
-                        list(journal.states())
+                    states = dict(journal.states())
+                    self.assertEqual(states['sharedprefix-0001']['state'], 'unknown')
                 finally:
                     os.close(fd)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux descriptor operations')
     def test_bad_status_does_not_block_independent_job_after_group_exits(self):
-        with tempfile.TemporaryDirectory() as d:
-            data = Path(d) / 'data'; jobs = data / 'jobs'; jobs.mkdir(parents=True)
-            with mock.patch.object(linux_queue_fs, '_mount_type'):
-                fd = linux_queue_fs.open_queue(data, jobs)
-                try:
-                    journal = linux_queue_journal.EventJournal(fd)
-                    journal.enqueue('bad', {'script': 'synthetic'})
-                    journal.transition('bad', {'kind': 'claim', 'token': 'a'})
-                    journal.transition('bad', {'kind': 'start', 'token': 'a', 'pid': 123, 'started': 10})
-                    (jobs / 'bad.json').write_bytes(b'{broken')
-                    journal.enqueue('next', {'script': 'synthetic'})
-                    with mock.patch.object(linux_queue_dispatcher, '_group_active', return_value=False):
-                        linux_queue_dispatcher.reconcile(journal)
-                    self.assertEqual(journal.status('bad')['state'], 'error')
-                    self.assertEqual((jobs / 'bad.json').read_bytes(), b'{broken')
-                    self.assertEqual(journal.claim_next('b', 1)[0], 'next')
-                finally:
-                    os.close(fd)
+        for raw in (b'{broken', b'\xff', b'x' * (1024 * 1024 + 1)):
+            with self.subTest(size=len(raw)), tempfile.TemporaryDirectory() as d:
+                data = Path(d) / 'data'; jobs = data / 'jobs'; jobs.mkdir(parents=True)
+                with mock.patch.object(linux_queue_fs, '_mount_type'):
+                    fd = linux_queue_fs.open_queue(data, jobs)
+                    try:
+                        journal = linux_queue_journal.EventJournal(fd)
+                        journal.enqueue('bad', {'script': 'synthetic'})
+                        journal.transition('bad', {'kind': 'claim', 'token': 'a'})
+                        journal.transition('bad', {'kind': 'start', 'token': 'a', 'pid': 123, 'started': 10})
+                        (jobs / 'bad.json').write_bytes(raw)
+                        journal.enqueue('next', {'script': 'synthetic'})
+                        with mock.patch.object(linux_queue_dispatcher, '_group_active', return_value=False):
+                            linux_queue_dispatcher.reconcile(journal)
+                        self.assertEqual(journal.status('bad')['state'], 'error')
+                        self.assertEqual((jobs / 'bad.json').read_bytes(), raw)
+                        self.assertEqual(journal.claim_next('b', 1)[0], 'next')
+                    finally:
+                        os.close(fd)
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux descriptor operations')
     def test_bad_event_reserves_slot_and_is_never_claimed(self):
@@ -111,6 +112,46 @@ class QueueJournalTests(unittest.TestCase):
                     self.assertTrue(journal.has_work_locked())
                 finally:
                     os.close(fd)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux descriptor operations')
+    def test_bad_status_does_not_release_unconfirmed_running_process(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'data'; jobs = data / 'jobs'; jobs.mkdir(parents=True)
+            with mock.patch.object(linux_queue_fs, '_mount_type'):
+                fd = linux_queue_fs.open_queue(data, jobs)
+                try:
+                    journal = linux_queue_journal.EventJournal(fd)
+                    journal.enqueue('bad', {})
+                    journal.transition('bad', {'kind': 'claim', 'token': 'a'})
+                    journal.transition('bad', {'kind': 'start', 'token': 'a', 'pid': 123, 'started': 10})
+                    (jobs / 'bad.json').write_bytes(b'{broken')
+                    journal.enqueue('next', {})
+                    with mock.patch.object(linux_queue_dispatcher, '_group_active', return_value=None):
+                        linux_queue_dispatcher.reconcile(journal)
+                    self.assertEqual(journal.status('bad')['state'], 'running')
+                    self.assertIsNone(journal.claim_next('b', 1))
+                finally:
+                    os.close(fd)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux descriptor operations')
+    def test_missing_first_event_and_symlink_are_unverified_jobs(self):
+        for kind in ('missing-first', 'symlink'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                data = Path(d) / 'data'; jobs = data / 'jobs'; jobs.mkdir(parents=True)
+                with mock.patch.object(linux_queue_fs, '_mount_type'):
+                    fd = linux_queue_fs.open_queue(data, jobs)
+                    try:
+                        journal = linux_queue_journal.EventJournal(fd)
+                        if kind == 'missing-first':
+                            (jobs / 'bad.00000001.event').write_bytes(b'{}')
+                        else:
+                            (jobs / 'synthetic-target').write_bytes(b'{}')
+                            (jobs / 'bad.00000000.event').symlink_to('synthetic-target')
+                        journal.enqueue('next', {})
+                        self.assertIsNone(journal.claim_next('a', 1))
+                        self.assertEqual(journal.claim_next('b', 2)[0], 'next')
+                    finally:
+                        os.close(fd)
 
     @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open'), 'Linux pidfd required')
     def test_many_requests_and_lowered_limit_with_real_synthetic_processes(self):

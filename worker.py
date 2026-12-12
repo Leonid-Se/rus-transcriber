@@ -710,7 +710,9 @@ def _load_whisper(backend, device, quant, third, cfg, make_asr):
                          batch=int(cfg.get("asr_third_batch", 4))), None
     if backend == "whisper-ct2":
         from backends import WhisperCT2
-        threads = int(cfg.get("ct2_threads") or cfg.get("torch_threads") or 0)
+        threads = int(cfg.get("ct2_threads") or 0)
+        if threads == 0:
+            threads = max(0, int(cfg.get("torch_threads") or 0))
         if threads == 0:
             from resource_limits import threads_per_job
             threads = threads_per_job(cfg.get("max_heavy_jobs", 2), cfg.get("cpu_budget_percent", 85))

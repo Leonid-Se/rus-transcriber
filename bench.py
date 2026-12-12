@@ -594,7 +594,9 @@ def run_one(variant, npy, model, chunk_max, max_repeat=3):
     cfg = load_config()
     automatic_threads = threads_per_job(cfg.get("max_heavy_jobs", 2), cfg.get("cpu_budget_percent", 85))
     ort_threads = int(cfg.get("ort_threads") or 0) or automatic_threads
-    ct2_threads = int(cfg.get("ct2_threads") or cfg.get("torch_threads") or 0) or automatic_threads
+    ct2_threads = int(cfg.get("ct2_threads") or 0)
+    if ct2_threads == 0:
+        ct2_threads = max(0, int(cfg.get("torch_threads") or 0)) or automatic_threads
     limits = {"ort_threads": ort_threads, "max_heavy_jobs": cfg.get("max_heavy_jobs", 2),
               "cpu_budget_percent": cfg.get("cpu_budget_percent", 85)}
     audio = np.load(npy)

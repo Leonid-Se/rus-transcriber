@@ -108,6 +108,10 @@ class QueueJournalTests(unittest.TestCase):
                     journal.enqueue('next', {'script': 'synthetic'})
                     self.assertIsNone(journal.claim_next('a', 1))
                     self.assertEqual(journal.claim_next('b', 2)[0], 'next')
+                    journal.transition('next', {'kind': 'start', 'token': 'b', 'pid': 456, 'started': 20})
+                    journal.transition('next', {'kind': 'finish', 'token': 'b', 'result': 'done'})
+                    self.assertEqual(journal.status('next')['state'], 'done')
+                    self.assertIsNone(journal.claim_next('c', 2))
                     self.assertEqual((jobs / 'bad.00000000.event').read_bytes(), b'{broken')
                     self.assertTrue(journal.has_work_locked())
                 finally:

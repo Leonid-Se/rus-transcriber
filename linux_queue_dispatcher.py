@@ -50,7 +50,10 @@ def reconcile(journal):
             continue
         if 'pid' not in state:
             if state['state'] == 'cancelling':
-                journal.abandon_unstarted(job_id, state['token'])
+                try:
+                    journal.abandon_unstarted(job_id, state['token'])
+                except (OSError, ValueError):
+                    print(f'Очередь: не удалось проверить задачу {job_id}', file=sys.stderr, flush=True)
             continue
         active = _group_active(state['pid'], state['started'])
         if active is not False:
@@ -64,15 +67,18 @@ def reconcile(journal):
             result = 'cancelled' if state['state'] == 'cancelling' else 'error'
         try:
             journal.transition(job_id, {'kind': 'finish', 'token': state['token'], 'result': result})
-        except ValueError:
-            pass  # another participant completed the same claim
+        except (OSError, ValueError):
+            pass  # another participant completed the claim or its journal became unreadable
 
 
 def recover_unstarted(journal):
     """A new dispatcher invalidates incomplete claims before a runner can execute them."""
     for job_id, state in journal.states():
         if state and state['state'] in ('starting', 'cancelling') and 'pid' not in state:
-            journal.abandon_unstarted(job_id, state['token'])
+            try:
+                journal.abandon_unstarted(job_id, state['token'])
+            except (OSError, ValueError):
+                print(f'Очередь: не удалось проверить задачу {job_id}', file=sys.stderr, flush=True)
 
 
 def _start_runner(journal, job_id, token, data, jobs):
@@ -115,7 +121,10 @@ def collect_children(journal, children):
         if child.poll() is None:
             running.append((job_id, token, child))
         else:
-            journal.abandon_unstarted(job_id, token)
+            try:
+                journal.abandon_unstarted(job_id, token)
+            except (OSError, ValueError):
+                print(f'Очередь: не удалось проверить задачу {job_id}', file=sys.stderr, flush=True)
     return running
 
 

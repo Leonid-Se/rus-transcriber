@@ -47,6 +47,13 @@ class DispatcherTests(unittest.TestCase):
                          [('a', 'one', alive)])
         journal.abandon_unstarted.assert_called_once_with('b', 'two')
 
+    def test_unreadable_finished_child_does_not_stop_dispatcher(self):
+        journal = mock.Mock()
+        journal.abandon_unstarted.side_effect = ValueError('synthetic corruption')
+        child = mock.Mock()
+        child.poll.return_value = 1
+        self.assertEqual(dispatcher.collect_children(journal, [('bad', 'token', child)]), [])
+
     def test_idle_release_checks_work_under_journal_lock(self):
         journal = mock.Mock()
         journal._lock = mock.Mock(return_value=contextlib.nullcontext())
@@ -102,6 +109,14 @@ class DispatcherTests(unittest.TestCase):
         with mock.patch.object(dispatcher, '_group_active', return_value=None):
             dispatcher.reconcile(journal)
         journal.transition.assert_not_called()
+
+    def test_recovery_continues_if_one_journal_changes_after_snapshot(self):
+        journal = mock.Mock()
+        journal.states.return_value = iter([('bad', {'state': 'starting', 'token': 'a'}),
+                                            ('next', {'state': 'starting', 'token': 'b'})])
+        journal.abandon_unstarted.side_effect = [ValueError('synthetic corruption'), None]
+        dispatcher.recover_unstarted(journal)
+        self.assertEqual([call.args[0] for call in journal.abandon_unstarted.call_args_list], ['bad', 'next'])
 
     def test_restart_invalidates_only_unstarted_claims(self):
         journal = mock.Mock()

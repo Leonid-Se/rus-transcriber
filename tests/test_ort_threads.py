@@ -91,6 +91,12 @@ class Ct2ThreadsTests(unittest.TestCase):
                                  {'ct2_threads': 3, 'torch_threads': -5}, None)
         self.assertEqual(ct2.call_args.kwargs['cpu_threads'], 3)
 
+    def test_explicit_negative_ct2_limit_still_fails(self):
+        with mock.patch.dict(sys.modules, {'faster_whisper': mock.MagicMock()}), \
+             self.assertRaisesRegex(ValueError, 'ct2_threads'):
+            worker._load_whisper('whisper-ct2', 'CPU', 'int8', 'whisper',
+                                 {'ct2_threads': -1, 'torch_threads': 5}, None)
+
     def test_linux_worker_divides_automatic_ct2_budget(self):
         with mock.patch.object(worker.sys, "platform", "linux"), \
              mock.patch("resource_limits.cpu_budget", return_value={"effective": 7}), \

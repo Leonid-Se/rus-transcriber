@@ -139,6 +139,42 @@ class RealSyntheticGroupTests(unittest.TestCase):
                 child.wait(timeout=10)
             os.close(fd)
 
+    def test_real_child_exit_during_identity_and_stop_is_safe(self):
+        for stage in ('stat', 'environ', 'stop'):
+            with self.subTest(stage=stage):
+                child = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(60)'],
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, start_new_session=True,
+                                         env=dict(os.environ, RUS_TRANSCRIBER_QUEUE_TOKEN='a'))
+                real_open, real_token, real_signal = os.pidfd_open, cancel._process_token, cancel._signal
+                try:
+                    identity = cancel.linux_processes.read_stat(child.pid)
+                    def finish_child():
+                        child.terminate()
+                        child.wait(timeout=10)
+                    def open_race(pid, flags):
+                        fd = real_open(pid, flags)
+                        if stage == 'stat' and pid == child.pid:
+                            finish_child()
+                        return fd
+                    def token_race(pid):
+                        if stage == 'environ' and pid == child.pid:
+                            finish_child()
+                        return real_token(pid)
+                    def signal_race(fd, sig):
+                        if stage == 'stop' and sig == signal.SIGSTOP:
+                            finish_child()
+                        return real_signal(fd, sig)
+                    with mock.patch.object(os, 'pidfd_open', side_effect=open_race), \
+                         mock.patch.object(cancel, '_process_token', side_effect=token_race), \
+                         mock.patch.object(cancel, '_signal', side_effect=signal_race):
+                        self.assertFalse(cancel.terminate_group(child.pid, identity['started'], 'a'))
+                    self.assertIsNotNone(child.poll())
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait(timeout=10)
+
     def test_cancellation_after_synthetic_leader_exits(self):
         with tempfile.TemporaryDirectory() as d:
             marker = Path(d) / 'child.pid'

@@ -104,6 +104,28 @@ class CancellationTests(unittest.TestCase):
             self.assertFalse(cancel.terminate_group(12, 34, 'a'))
             self.assertEqual(send.call_args_list, [mock.call(100, signal.SIGSTOP)])
 
+    def test_exited_child_does_not_leave_verified_leader_stopped(self):
+        stopped_leader = {**self.leader, 'state': 'T'}
+        with mock.patch.object(cancel.linux_processes, 'group_snapshot',
+                               side_effect=[[self.leader, self.child], [stopped_leader], []]), \
+             mock.patch.object(cancel.linux_processes, 'read_stat', side_effect=[self.leader, self.child]), \
+             mock.patch.object(cancel, '_process_token', return_value='a'), \
+             mock.patch.object(cancel.time, 'sleep'), \
+             mock.patch.object(cancel, '_signal', side_effect=[None, ProcessLookupError(), None]) as send:
+            self.assertTrue(cancel.terminate_group(12, 34, 'a'))
+        self.assertEqual(send.call_args_list, [mock.call(100, signal.SIGSTOP), mock.call(101, signal.SIGSTOP),
+                                               mock.call(100, signal.SIGKILL)])
+
+    def test_missing_environ_for_live_pidfd_still_refuses(self):
+        with mock.patch.object(cancel.linux_processes, 'group_snapshot', return_value=[self.leader]), \
+             mock.patch.object(cancel.linux_processes, 'read_stat', return_value=self.leader), \
+             mock.patch.object(cancel, '_process_token', side_effect=FileNotFoundError()), \
+             mock.patch.object(cancel, '_pidfd_exited', return_value=False), \
+             mock.patch.object(cancel, '_signal') as send:
+            with self.assertRaises(FileNotFoundError):
+                cancel.terminate_group(12, 34, 'a')
+            send.assert_not_called()
+
     def test_inaccessible_snapshot_never_signals(self):
         with mock.patch.object(cancel.linux_processes, 'group_snapshot', side_effect=PermissionError('synthetic')), \
              mock.patch.object(cancel, '_signal') as send:

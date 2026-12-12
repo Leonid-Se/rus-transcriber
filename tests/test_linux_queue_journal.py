@@ -12,6 +12,7 @@ import linux_queue_fs
 import linux_queue_journal
 import linux_processes
 import linux_queue_cancel
+import linux_queue_dispatcher
 
 
 class QueueJournalTests(unittest.TestCase):
@@ -70,6 +71,44 @@ class QueueJournalTests(unittest.TestCase):
                     (jobs / 'sharedprefix-0001.00000002.event').write_text('{}', encoding='utf-8')
                     with self.assertRaisesRegex(ValueError, 'missing or duplicated'):
                         list(journal.states())
+                finally:
+                    os.close(fd)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux descriptor operations')
+    def test_bad_status_does_not_block_independent_job_after_group_exits(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'data'; jobs = data / 'jobs'; jobs.mkdir(parents=True)
+            with mock.patch.object(linux_queue_fs, '_mount_type'):
+                fd = linux_queue_fs.open_queue(data, jobs)
+                try:
+                    journal = linux_queue_journal.EventJournal(fd)
+                    journal.enqueue('bad', {'script': 'synthetic'})
+                    journal.transition('bad', {'kind': 'claim', 'token': 'a'})
+                    journal.transition('bad', {'kind': 'start', 'token': 'a', 'pid': 123, 'started': 10})
+                    (jobs / 'bad.json').write_bytes(b'{broken')
+                    journal.enqueue('next', {'script': 'synthetic'})
+                    with mock.patch.object(linux_queue_dispatcher, '_group_active', return_value=False):
+                        linux_queue_dispatcher.reconcile(journal)
+                    self.assertEqual(journal.status('bad')['state'], 'error')
+                    self.assertEqual((jobs / 'bad.json').read_bytes(), b'{broken')
+                    self.assertEqual(journal.claim_next('b', 1)[0], 'next')
+                finally:
+                    os.close(fd)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux descriptor operations')
+    def test_bad_event_reserves_slot_and_is_never_claimed(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = Path(d) / 'data'; jobs = data / 'jobs'; jobs.mkdir(parents=True)
+            with mock.patch.object(linux_queue_fs, '_mount_type'):
+                fd = linux_queue_fs.open_queue(data, jobs)
+                try:
+                    journal = linux_queue_journal.EventJournal(fd)
+                    (jobs / 'bad.00000000.event').write_bytes(b'{broken')
+                    journal.enqueue('next', {'script': 'synthetic'})
+                    self.assertIsNone(journal.claim_next('a', 1))
+                    self.assertEqual(journal.claim_next('b', 2)[0], 'next')
+                    self.assertEqual((jobs / 'bad.00000000.event').read_bytes(), b'{broken')
+                    self.assertTrue(journal.has_work_locked())
                 finally:
                     os.close(fd)
 

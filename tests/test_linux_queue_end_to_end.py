@@ -78,6 +78,66 @@ print('synthetic offline queue check passed')
             else:
                 print('Failed queue sandbox retained:', root, file=sys.stderr)
 
+    def test_corrupt_event_keeps_slot_but_independent_worker_completes(self):
+        root = Path(tempfile.mkdtemp(prefix='rt-corrupt-e2e-'))
+        data, temp, cache = root / 'data', root / 'temp', root / 'cache'
+        jobs = data / 'jobs'
+        jobs.mkdir(parents=True)
+        temp.mkdir()
+        cache.mkdir()
+        try:
+            fd = linux_queue_fs.open_queue(data, jobs)
+        except ValueError as exc:
+            shutil.rmtree(root)
+            self.skipTest('a confirmed local temporary filesystem is required: ' + str(exc))
+        else:
+            os.close(fd)
+        (root / 'synthetic.wav').write_bytes(b'not real audio')
+        env = dict(os.environ, RUS_TRANSCRIBER_DATA=str(data), TEMP=str(temp), TMP=str(temp), TMPDIR=str(temp),
+                   HF_HOME=str(cache / 'hf'), TORCH_HOME=str(cache / 'torch'), HF_TOKEN='',
+                   HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1', PYTHONDONTWRITEBYTECODE='1',
+                   PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+        script = r"""
+import os, sys, time
+from pathlib import Path
+import core, linux_queue_control, settings
+root = Path(sys.argv[1])
+data, jobs = root / 'data', root / 'data' / 'jobs'
+settings.update(max_heavy_jobs=2)
+bad = jobs / '20260101-000001-tabcde.00000000.event'
+bad.write_bytes(b'{synthetic invalid event')
+job = core.launch('worker.py', [], root / 'synthetic.wav', 'transcribe')
+deadline = time.monotonic() + 40
+while time.monotonic() < deadline:
+    state = linux_queue_control.status(data, jobs, job)
+    if state and state['state'] in ('done', 'error', 'cancelled', 'interrupted'):
+        break
+    time.sleep(0.1)
+else:
+    raise RuntimeError('independent worker did not finish')
+status = core.job_status(job)
+if state['state'] != 'error' or not status or 'HF_TOKEN' not in status.get('error', ''):
+    raise RuntimeError('unexpected worker result: ' + repr((state, status)))
+if not (jobs / (job + '.pid')).is_file():
+    raise RuntimeError('independent worker process was not recorded')
+if bad.read_bytes() != b'{synthetic invalid event':
+    raise RuntimeError('corrupted event changed')
+if sorted(jobs.glob('20260101-000001-tabcde.*.event')) != [bad]:
+    raise RuntimeError('unverified task was claimed')
+print('independent worker completed with corrupt event preserved')
+"""
+        success = False
+        try:
+            result = subprocess.run([sys.executable, '-B', '-c', script, str(root)], env=env,
+                                    capture_output=True, text=True, timeout=70)
+            self.assertEqual(result.returncode, 0, result.stdout + '\n' + result.stderr + '\nSandbox: ' + str(root))
+            self.assertIn('independent worker completed with corrupt event preserved', result.stdout)
+            success = True
+        finally:
+            if success:
+                shutil.rmtree(root)
+            else:
+                print('Failed queue sandbox retained:', root, file=sys.stderr)
 
 if __name__ == '__main__':
     unittest.main()

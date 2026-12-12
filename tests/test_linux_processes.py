@@ -1,4 +1,6 @@
 """Synthetic Linux process identity parsing tests; no process is signalled."""
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -46,6 +48,22 @@ class LinuxProcessTests(unittest.TestCase):
                 folder.mkdir()
                 (folder / 'stat').write_text(value, encoding='ascii')
             self.assertEqual([x['pid'] for x in linux_processes.group_snapshot(123, 123, root)], [123])
+    @unittest.skipUnless(sys.platform == 'linux' and os.geteuid() != 0, 'unprivileged Linux required')
+    def test_inaccessible_foreign_like_stat_rejects_snapshot(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for pid in (123, 124):
+                folder = root / str(pid)
+                folder.mkdir()
+                (folder / 'stat').write_text(stat(pid=pid), encoding='ascii')
+            unreadable = root / '124' / 'stat'
+            unreadable.chmod(0)
+            try:
+                with self.assertRaises(PermissionError):
+                    linux_processes.group_snapshot(123, 123, root)
+            finally:
+                unreadable.chmod(0o600)
+
     def test_rejects_pid_mismatch(self):
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d) / '99'

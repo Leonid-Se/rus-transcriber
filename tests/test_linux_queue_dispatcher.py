@@ -103,6 +103,11 @@ class DispatcherTests(unittest.TestCase):
             dispatcher.reconcile(journal)
         journal.transition.assert_called_once_with('job', {'kind': 'finish', 'token': 'a', 'result': 'done'})
 
+    def test_inaccessible_process_snapshot_is_unknown(self):
+        with mock.patch.object(dispatcher.linux_processes, 'read_stat', side_effect=FileNotFoundError()), \
+             mock.patch.object(dispatcher.linux_processes, 'group_snapshot', side_effect=PermissionError('synthetic')):
+            self.assertIsNone(dispatcher._group_active(12, 34))
+
     def test_unknown_group_never_finishes(self):
         journal = mock.Mock()
         journal.states.return_value = iter([('job', {'state': 'running', 'pid': 12, 'started': 34, 'token': 'a'})])

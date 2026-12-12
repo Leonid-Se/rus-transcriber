@@ -74,6 +74,43 @@ class CancellationTests(unittest.TestCase):
                 cancel.terminate_group(12, 34, 'a')
         send.assert_not_called()
 
+    def test_exited_process_during_identity_check_is_rescanned(self):
+        for missing in ('stat', 'environ'):
+            with self.subTest(missing=missing), \
+                 mock.patch.object(cancel.linux_processes, 'group_snapshot', side_effect=[[self.leader], []]), \
+                 mock.patch.object(cancel.linux_processes, 'read_stat',
+                                   side_effect=[FileNotFoundError(), FileNotFoundError()] if missing == 'stat' else [self.leader, FileNotFoundError()]), \
+                 mock.patch.object(cancel, '_process_token', side_effect=FileNotFoundError() if missing == 'environ' else None), \
+                 mock.patch.object(cancel, '_pidfd_exited', return_value=True, create=True), \
+                 mock.patch.object(cancel, '_signal') as send:
+                self.assertFalse(cancel.terminate_group(12, 34, 'a'))
+                send.assert_not_called()
+            os.pidfd_open.side_effect = [100, 101]
+
+    def test_missing_proc_for_live_pidfd_still_refuses(self):
+        with mock.patch.object(cancel.linux_processes, 'group_snapshot', return_value=[self.leader]), \
+             mock.patch.object(cancel.linux_processes, 'read_stat', side_effect=FileNotFoundError()), \
+             mock.patch.object(cancel, '_pidfd_exited', return_value=False, create=True), \
+             mock.patch.object(cancel, '_signal') as send:
+            with self.assertRaises(FileNotFoundError):
+                cancel.terminate_group(12, 34, 'a')
+            send.assert_not_called()
+
+    def test_process_disappears_before_stop_is_rescanned(self):
+        with mock.patch.object(cancel.linux_processes, 'group_snapshot', side_effect=[[self.leader], []]), \
+             mock.patch.object(cancel.linux_processes, 'read_stat', side_effect=[self.leader, FileNotFoundError()]), \
+             mock.patch.object(cancel, '_process_token', return_value='a'), \
+             mock.patch.object(cancel, '_signal', side_effect=ProcessLookupError()) as send:
+            self.assertFalse(cancel.terminate_group(12, 34, 'a'))
+            self.assertEqual(send.call_args_list, [mock.call(100, signal.SIGSTOP)])
+
+    def test_inaccessible_snapshot_never_signals(self):
+        with mock.patch.object(cancel.linux_processes, 'group_snapshot', side_effect=PermissionError('synthetic')), \
+             mock.patch.object(cancel, '_signal') as send:
+            with self.assertRaises(PermissionError):
+                cancel.terminate_group(12, 34, 'a')
+        send.assert_not_called()
+
     def test_wrong_token_never_signals(self):
         with mock.patch.object(cancel.linux_processes, 'read_stat', return_value=self.child), \
              mock.patch.object(cancel.linux_processes, 'group_snapshot', return_value=[self.child]), \

@@ -1,6 +1,7 @@
 """Linux cancellation primitives; never signal an unverified process identity."""
 import os
 from pathlib import Path
+import select
 import signal
 import time
 
@@ -14,6 +15,12 @@ class CancellationError(RuntimeError):
 def _signal(fd, signum):
     signal.pidfd_send_signal(fd, signum)
 
+
+def _pidfd_exited(fd):
+    """Only a readable pidfd proves its pinned process has exited."""
+    watcher = select.poll()
+    watcher.register(fd, select.POLLIN)
+    return any(events & (select.POLLIN | select.POLLHUP) for _, events in watcher.poll(0))
 
 def _process_token(pid):
     with (Path('/proc') / str(pid) / 'environ').open('rb') as stream:
@@ -77,14 +84,27 @@ def terminate_group(pid, started, token, timeout=5.0):
                             or (member_pid == pid and checked['started'] != started)):
                         raise CancellationError('group member identity is not confirmed')
                     handles[member_pid] = (fd, checked['started'])
-                    new_handles.append(fd)
+                    new_handles.append((member_pid, fd))
+                except (FileNotFoundError, ProcessLookupError):
+                    try:
+                        exited = _pidfd_exited(fd)
+                    finally:
+                        os.close(fd)
+                    if exited:
+                        continue
+                    raise
                 except BaseException:
                     os.close(fd)
                     raise
                 if len(handles) > 4096:
                     raise CancellationError('process group is too large to cancel safely')
-            for fd in new_handles:
-                _signal(fd, signal.SIGSTOP)
+            for member_pid, fd in new_handles:
+                try:
+                    _signal(fd, signal.SIGSTOP)
+                except ProcessLookupError:
+                    del handles[member_pid]
+                    os.close(fd)
+                    continue
                 stopped.add(fd)
             if all(member['pid'] in handles and member['state'] in ('T', 't') for member in members):
                 break

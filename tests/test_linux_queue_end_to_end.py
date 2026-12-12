@@ -118,8 +118,8 @@ else:
 status = core.job_status(job)
 if state['state'] != 'error' or not status or 'HF_TOKEN' not in status.get('error', ''):
     raise RuntimeError('unexpected worker result: ' + repr((state, status)))
-if not (jobs / (job + '.pid')).is_file():
-    raise RuntimeError('independent worker process was not recorded')
+if type(state.get('pid')) is not int or state['pid'] <= 0:
+    raise RuntimeError('independent worker process was not recorded in journal')
 if bad.read_bytes() != b'{synthetic invalid event':
     raise RuntimeError('corrupted event changed')
 if sorted(jobs.glob('20260101-000001-tabcde.*.event')) != [bad]:

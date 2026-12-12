@@ -124,6 +124,21 @@ class CancellationTests(unittest.TestCase):
 @unittest.skipUnless(sys.platform == 'linux' and hasattr(os, 'pidfd_open') and
                      hasattr(signal, 'pidfd_send_signal'), 'Linux pidfd required')
 class RealSyntheticGroupTests(unittest.TestCase):
+    def test_pidfd_readiness_distinguishes_live_and_exited_child(self):
+        child = subprocess.Popen([sys.executable, '-B', '-c', 'import time; time.sleep(60)'],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        fd = os.pidfd_open(child.pid, 0)
+        try:
+            self.assertFalse(cancel._pidfd_exited(fd))
+            child.terminate()
+            child.wait(timeout=10)
+            self.assertTrue(cancel._pidfd_exited(fd))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+            os.close(fd)
+
     def test_cancellation_after_synthetic_leader_exits(self):
         with tempfile.TemporaryDirectory() as d:
             marker = Path(d) / 'child.pid'

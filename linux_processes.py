@@ -1,5 +1,27 @@
 """Read-only Linux process identity parsing; signalling is deliberately separate."""
+import os
 from pathlib import Path
+
+
+def _require_visible_proc(fd):
+    """Check options on the opened procfs mount, including overmounts."""
+    fdinfo = Path(f'/proc/self/fdinfo/{fd}').read_text(encoding='ascii')
+    mount_id = next((line.split()[1] for line in fdinfo.splitlines()
+                     if line.startswith('mnt_id:') and len(line.split()) == 2), None)
+    if mount_id is None:
+        raise ValueError('procfs mount ID unavailable')
+    for line in Path('/proc/self/mountinfo').read_text(encoding='utf-8').splitlines():
+        fields, separator, tail = line.partition(' - ')
+        if fields.split(maxsplit=1)[:1] != [mount_id]:
+            continue
+        options = tail.split()
+        if not separator or len(options) != 3 or options[0] != 'proc':
+            break
+        if any(option.startswith('hidepid=') and option not in ('hidepid=off', 'hidepid=0')
+               for option in options[2].split(',')):
+            raise PermissionError('procfs hides process information')
+        return
+    raise ValueError('procfs mount options unavailable')
 
 
 def parse_stat(text):
@@ -36,6 +58,19 @@ def group_snapshot(group, session, proc=Path('/proc')):
     """List visible members of a session/group; a snapshot alone cannot prove completeness."""
     if type(group) is not int or group <= 0 or type(session) is not int or session <= 0:
         raise ValueError('invalid process group or session')
+    if proc == Path('/proc'):
+        fd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            _require_visible_proc(fd)
+            found = _scan_group(group, session, Path(f'/proc/self/fd/{fd}'))
+            _require_visible_proc(fd)
+            return found
+        finally:
+            os.close(fd)
+    return _scan_group(group, session, proc)
+
+
+def _scan_group(group, session, proc):
     found = []
     for entry in proc.iterdir():
         if not entry.name.isascii() or not entry.name.isdecimal():

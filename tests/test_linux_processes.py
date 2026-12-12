@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import linux_processes
@@ -13,6 +14,17 @@ def stat(pid=123, name='test ) name', state='S'):
 
 
 class LinuxProcessTests(unittest.TestCase):
+    def test_proc_visibility_uses_opened_mount_not_first_proc_entry(self):
+        mounts = (
+            '10 1 0:10 / /proc rw - proc proc rw\n'
+            '20 10 0:20 / /proc rw - proc proc rw,hidepid=invisible\n'
+        )
+        with mock.patch.object(Path, 'read_text', side_effect=['mnt_id:\t20\n', mounts]):
+            with self.assertRaises(PermissionError):
+                linux_processes._require_visible_proc(7)
+        with mock.patch.object(Path, 'read_text', side_effect=['mnt_id:\t10\n', mounts]):
+            linux_processes._require_visible_proc(7)
+
     def test_extracts_process_group_session_and_start_with_parentheses(self):
         record = linux_processes.parse_stat(stat())
         self.assertEqual(record, {'pid': 123, 'state': 'S', 'parent': 1, 'group': 123,

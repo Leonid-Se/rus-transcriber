@@ -1,5 +1,6 @@
 """Проверки переноса данных на выдуманной группе (Анна, Борис, Вера, Глеб). Запуск: python -m unittest discover -s tests"""
 import atexit
+import contextlib
 import shutil
 import json
 import os
@@ -311,6 +312,19 @@ class T(unittest.TestCase):
         self.assertTrue(new.exists())
         put_group("demo", {"Анна": 1})
         self.assertTrue(data_io.audit()["files_with_absolute_paths"])
+
+    def test_cleanup_keeps_linux_queue_files_together(self):
+        job = '20260101-000001-tabcde'
+        files = [paths.JOBS / (job + suffix) for suffix in ('.json', '.pid', '.log', '.00000000.event')]
+        for path in files:
+            path.write_text('{"state":"starting"}', encoding='utf-8')
+            timestamp = time.time() - 40 * 86400
+            os.utime(path, (timestamp, timestamp))
+        with patch.object(data_io.sys, 'platform', 'linux'), \
+             patch.object(data_io, '_cleanup_queue_lock', return_value=contextlib.nullcontext()):
+            data_io.cleanup_jobs(30, apply=True)
+        for path in files:
+            self.assertTrue(path.exists())
 
     def test_import_apply_takes_group_lock_and_leaves_no_temp_files(self):
         put_group("demo", {"Анна": 100})

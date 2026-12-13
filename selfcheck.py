@@ -87,6 +87,10 @@ def _jobs_setting():
     raw = os.environ.get(JOBS_ENV, "").strip()
     if raw.isdigit():
         return None if int(raw) <= 1 else int(raw)
+    if sys.platform == "linux":
+        from resource_limits import cpu_budget
+        count = cpu_budget()["effective"]
+        return None if count < 2 else min(4, count)
     return None if (os.cpu_count() or 1) < 2 else 0
 
 

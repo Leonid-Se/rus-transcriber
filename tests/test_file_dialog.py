@@ -50,6 +50,24 @@ class FileDialogTests(unittest.TestCase):
         self.assertEqual(command[0], sys.executable)
         self.assertEqual(Path(command[1]), ROOT / "file_dialog.py")
 
+    def test_pick_audio_path_uses_platform_creationflags(self):
+        for platform, expected in (("win32", 0x08000000), ("linux", 0)):
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform):
+                with mock.patch("subprocess.run", return_value=mock.Mock(stdout="")) as run:
+                    self.assertIsNone(workflow_page.pick_audio_path())
+                self.assertEqual(run.call_args.kwargs["creationflags"], expected)
+
+    def test_pick_response_explains_manual_server_path_on_linux(self):
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(workflow_page, "pick_audio_path") as pick:
+            response = workflow_page.pick_audio_response()
+        pick.assert_not_called()
+        self.assertIsNone(response["path"])
+        self.assertIn("путь", response["reason"])
+        with mock.patch.object(sys, "platform", "win32"), \
+             mock.patch.object(workflow_page, "pick_audio_path", return_value="synthetic.wav"):
+            self.assertEqual(workflow_page.pick_audio_response(), {"path": "synthetic.wav"})
+
     def test_pick_audio_path_cancel_and_failure_give_none(self):
         with mock.patch("subprocess.run", return_value=mock.Mock(stdout="\n")):
             self.assertIsNone(workflow_page.pick_audio_path())

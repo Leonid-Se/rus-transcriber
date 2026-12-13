@@ -58,7 +58,7 @@ class InstallerLayoutTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows PowerShell removal")
     def test_powershell_removes_only_approved_files_and_owned_environment(self):
-        for path in (self.target / "runtime/base.bin", buildinfo.windows_venv_python(self.target).with_name("launcher.bin"),
+        for path in (self.target / "runtime/base.bin", buildinfo.venv_python(self.target).with_name("launcher.bin"),
                      self.target / "cache/runtime-dl/download.bin"):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"synthetic environment")
@@ -411,7 +411,7 @@ class ClaudeConnectionTests(unittest.TestCase):
 
     def test_existing_connection_backup_contains_only_reconstructable_fields(self):
         old_target = self.root / "old"
-        command = str(buildinfo.windows_venv_python(old_target))
+        command = str(buildinfo.venv_python(old_target))
         args = [str(old_target / "app" / "server.py")]
         original = {"theme": {"width": 10000000000000001}, "mcpServers": {
             "other": {"command": "other", "env": {"TOKEN": "synthetic-other"}},
@@ -428,7 +428,11 @@ class ClaudeConnectionTests(unittest.TestCase):
         updated = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual(updated["theme"], original["theme"])
         self.assertEqual(updated["mcpServers"]["other"], original["mcpServers"]["other"])
-        self.assertEqual(updated["mcpServers"]["rus-transcriber"]["env"]["HF_TOKEN"], install_client.TOKEN_PLACEHOLDER)
+        env = updated["mcpServers"]["rus-transcriber"]["env"]
+        if os.name == "nt":
+            self.assertEqual(env["HF_TOKEN"], install_client.TOKEN_PLACEHOLDER)
+        else:
+            self.assertNotIn("HF_TOKEN", env)
         backup, = (self.data / "backups/install").iterdir()
         saved = json.loads(backup.read_text(encoding="utf-8"))
         self.assertEqual(saved["rus-transcriber"], {"command": command, "args": args})
@@ -440,7 +444,7 @@ class ClaudeConnectionTests(unittest.TestCase):
         self.assertTrue(install_client.change_connection(self.path, self.target, self.data, remove=True))
 
     def test_same_installation_keeps_the_saved_token(self):
-        command = str(buildinfo.windows_venv_python(self.target))
+        command = str(buildinfo.venv_python(self.target))
         server = str(self.target / "app/server.py")
         self.path.write_text(json.dumps({"mcpServers": {"rus-transcriber": {
             "command": command, "args": [server], "env": {"HF_TOKEN": "synthetic-token"},

@@ -28,7 +28,7 @@ def setUpModule():
         del os.environ[name]
 
 
-@unittest.skipUnless(_shell(), "PowerShell не найден")
+@unittest.skipUnless(os.name == "nt" and _shell(), "тест установщика рассчитан на Windows и PowerShell")
 class InstallUpdateTests(unittest.TestCase):
     def test_update_helpers_and_preflight_guards(self):
         result = subprocess.run(

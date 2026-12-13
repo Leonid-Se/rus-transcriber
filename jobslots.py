@@ -5,6 +5,7 @@
 завершается или его отменяют (cancel_job), даже аварийно. Задача без места ждёт в состоянии queued.
 """
 import os
+import re
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -42,27 +43,61 @@ def file_lock(path, poll=0.05, timeout=60):
 
 
 def acquire(jobs_dir, limit, status=None, job_id=None, poll=2.0):
-    """Ждёт свободное место и держит его до конца процесса. -> открытый файл места (не закрывать)."""
+    """Ждёт место; limit может быть функцией для чтения актуального ограничения."""
     d = Path(jobs_dir) / "slots"
     d.mkdir(parents=True, exist_ok=True)
-    limit = max(1, int(limit or 1))
     shown = None
     while True:
-        for n in range(limit):
-            p = d / f"slot{n}.lock"
-            f = open(p, "a+")
-            if _try_lock(f):
-                (d / f"slot{n}.owner").write_text(f"{job_id or os.getpid()}", encoding="utf-8")
-                return f
-            f.close()
+        held = []
+        chosen = None
+        owners = []
+        try:
+            # Все новые участники проверяют занятость и занимают место под одной блокировкой.
+            with file_lock(d / "allocation.lock"):
+                current_limit = max(1, int((limit() if callable(limit) else limit) or 1))
+                numbers = set()
+                for path in d.glob("slot*.lock"):
+                    match = re.fullmatch(r"slot([0-9]+)\.lock", path.name)
+                    if match:
+                        numbers.add(int(match.group(1)))
+                busy = 0
+                for n in sorted(numbers):
+                    f = open(d / f"slot{n}.lock", "a+")
+                    if _try_lock(f):
+                        held.append((n, f))
+                    else:
+                        f.close()
+                        busy += 1
+                        try:
+                            owners.append((d / f"slot{n}.owner").read_text(encoding="utf-8").strip())
+                        except OSError:
+                            pass
+                if busy < current_limit:
+                    if held:
+                        n, chosen = held.pop(0)
+                    else:
+                        # Нет свободного существующего файла: создаём первый отсутствующий.
+                        n = 0
+                        while n in numbers:
+                            n += 1
+                        chosen = open(d / f"slot{n}.lock", "a+")
+                        if not _try_lock(chosen):
+                            chosen.close()
+                            chosen = None
+                            raise RuntimeError("слот неожиданно занят при распределении")
+                    try:
+                        (d / f"slot{n}.owner").write_text(f"{job_id or os.getpid()}", encoding="utf-8")
+                    except BaseException:
+                        chosen.close()
+                        chosen = None
+                        raise
+        finally:
+            for _, f in held:
+                f.close()
+        if chosen is not None:
+            return chosen
         if status is not None:
-            owners = []
-            for n in range(limit):
-                try:
-                    owners.append((d / f"slot{n}.owner").read_text(encoding="utf-8").strip())
-                except OSError:
-                    pass
-            msg = f"в очереди: заняты {limit} из {limit} мест ({', '.join(owners)})"
+            msg = f"в очереди: заняты {busy} из {current_limit} мест ({', '.join(owners)})"
             if msg != shown:
                 status.set(state="queued", stage=msg, progress=0)
                 shown = msg

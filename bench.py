@@ -589,6 +589,16 @@ def run_one(variant, npy, model, chunk_max, max_repeat=3):
     from backends import OnnxASR, TorchASR, WhisperCT2, WhisperOV, make_asr
     import transcript
     import worker
+    from settings import load_config
+    from resource_limits import threads_per_job
+    cfg = load_config()
+    automatic_threads = threads_per_job(cfg.get("max_heavy_jobs", 2), cfg.get("cpu_budget_percent", 85))
+    ort_threads = int(cfg.get("ort_threads") or 0) or automatic_threads
+    ct2_threads = int(cfg.get("ct2_threads") or 0)
+    if ct2_threads == 0:
+        ct2_threads = max(0, int(cfg.get("torch_threads") or 0)) or automatic_threads
+    limits = {"ort_threads": ort_threads, "max_heavy_jobs": cfg.get("max_heavy_jobs", 2),
+              "cpu_budget_percent": cfg.get("cpu_budget_percent", 85)}
     audio = np.load(npy)
     dur = len(audio) / SR
     family = variant.get("family", RNNT)
@@ -624,14 +634,14 @@ def run_one(variant, npy, model, chunk_max, max_repeat=3):
                             language="ru", batch=4)
         elif variant["asr_backend"] == "dml":
             # Whisper через общий OnnxASR с провайдером DirectML (для машин без OpenVINO GPU)
-            asr, fallbacks = make_asr({"asr_model": third, "asr_backend": "dml", "asr_device": "GPU",
+            asr, fallbacks = make_asr({**limits, "asr_model": third, "asr_backend": "dml", "asr_device": "GPU",
                                        "asr_quant": variant.get("asr_quant", "int8"),
                                        "asr_quant_cpu": variant.get("asr_quant", "int8"),
                                        "asr_language": "ru", "asr_batch": 4})
         elif variant["asr_backend"] == "whisper-ct2":
-            asr = WhisperCT2()
+            asr = WhisperCT2(cpu_threads=ct2_threads)
         else:
-            asr, fallbacks = make_asr({"asr_model": third, "asr_backend": "onnx-cpu", "asr_device": "CPU",
+            asr, fallbacks = make_asr({**limits, "asr_model": third, "asr_backend": "onnx-cpu", "asr_device": "CPU",
                                        "asr_quant_cpu": variant.get("asr_third_quant_cpu", "int8"),
                                        "asr_language": "ru", "asr_batch": 4})
     else:
@@ -639,7 +649,7 @@ def run_one(variant, npy, model, chunk_max, max_repeat=3):
         asr = OnnxASR(model, device=variant.get("asr_device", "CPU"), provider=prov,
                       pad_to=variant.get("pad_to_seconds", 0), batch=variant.get("asr_batch", 1),
                       quant=variant.get("quant") or None,
-                      allow_npu=bool(variant.get("allow_npu", False)))
+                      allow_npu=bool(variant.get("allow_npu", False)), ort_threads=ort_threads)
     # прогрев тем же вызовом на первом куске: первая компиляция/загрузка не должна попадать в замер скорости
     t_first = time.time()
     if third_family:

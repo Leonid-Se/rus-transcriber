@@ -97,7 +97,7 @@ rus-transcriber: расшифровка речи на этом компьюте�
    голосовые отпечатки (биометрию): не читайте его и не передавайте в разговор.
 """
 
-VERSION = "2026.12.09.4"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
+VERSION = "2026.12.13.1"   # версия программы; видна клиентам в ответе initialize (serverInfo.version)
 
 
 def _data_dir_notice():
@@ -478,8 +478,10 @@ async def backup_state(destination: str) -> str:
 @mcp.tool()
 def cancel_job(job_id: str) -> str:
     """Отменяет задачу (расшифровку, тест скорости, пересчёт профилей), идущую или ждущую в очереди:
-    процесс завершается вместе с дочерними, место в очереди освобождается. Готовые прежние результаты
-    (расшифровки, профили) не трогаются: файлы задачи пишутся только в её конце."""
+    ожидающая задача снимается с очереди. Для запущенной задачи программа останавливает рабочий
+    процесс и его дочерние процессы. На Linux проверяются процессы в рабочей группе. Если
+    безопасную остановку или завершение группы подтвердить нельзя, место может остаться занятым,
+    а отмена сообщит об ошибке. Готовые расшифровки и профили сохраняются."""
     try:
         return json.dumps(core.cancel_job(job_id), ensure_ascii=False)
     except core.CoreError as ex:
@@ -1238,6 +1240,13 @@ def _local_voice_tool():
     return mcp.tool() if on else (lambda f: f)
 
 
+def _voice_unavailable():
+    import voice_io
+    if not voice_io.available():
+        return "Локальная озвучка, воспроизведение и запись с микрофона недоступны на этой платформе."
+    return None
+
+
 # ---------- пакет разбора: локальный и облачный режимы ----------
 @mcp.tool()
 def build_review_pack(job_id: str, items: list[dict] | None = None, rebuild: bool = False,
@@ -1338,6 +1347,8 @@ def start_voice_review(job_id: str, seconds: float = 5.0, ids: str = "", partici
     выбирают; чтобы принять её, назовите номер). ids — только эти места (через запятую), иначе все без
     ответа. participant — имя участника, который отвечает голосом (как в «Кто отвечает?» на странице карточек);
     без него ответы — от пользователя установки. Возвращает job_id; ход — transcription_status."""
+    if reason := _voice_unavailable():
+        return reason
     import review_pack
     import storage
     jp, _ = _job_json(job_id)
@@ -1614,6 +1625,8 @@ def apply_answers(job_id: str, drop_audio: bool = False, seen: dict | None = Non
 
 def _speak(text):
     """Озвучивает текст голосом Windows (Irina или другой русский) на этом компьютере."""
+    if reason := _voice_unavailable():
+        return reason
     import voice_io
     voice_io.speak(text)
     return json.dumps({"spoken": len(text), "voice": voice_io.voice()[1]}, ensure_ascii=False)
@@ -1621,6 +1634,8 @@ def _speak(text):
 
 def _play_clip(job_id, item_id):
     """Проигрывает на этом компьютере клип места из пакета разбора."""
+    if reason := _voice_unavailable():
+        return reason
     import review_pack as P
     import voice_io
     jp, _ = _job_json(job_id)
@@ -1637,6 +1652,8 @@ def _play_clip(job_id, item_id):
 def _listen_reply(seconds, job_id, item_id):
     """Сигнал, запись ответа с микрофона (seconds), распознавание GigaAM. С job_id и item_id — ещё и
     сопоставление с вариантами места и запись ответа в пакет (source=local)."""
+    if reason := _voice_unavailable():
+        return reason
     import review_pack as P
     import voice_io
     jp, _ = _job_json(job_id) if job_id else (None, None)

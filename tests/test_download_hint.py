@@ -1,8 +1,11 @@
+import hashlib
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -57,14 +60,24 @@ class DownloadHintTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             self.assertEqual(os.fspath(root / download_hint.DOC), download_hint.doc_path(root))   # клон
-            self.assertEqual(f'в PowerShell: `python "{root / "download_hint.py"}"`',
-                             download_hint.hint_command(root))
+            if os.name == "nt":
+                self.assertEqual(f'в PowerShell: `python "{root / "download_hint.py"}"`',
+                                 download_hint.hint_command(root))
+            else:
+                import shlex
+                command = download_hint.hint_command(root).split("`")[1]
+                self.assertEqual(shlex.split(command), [sys.executable, str(root / "download_hint.py")])
             _installed_layout(root)
             self.assertEqual(os.fspath(root / "app" / download_hint.DOC), download_hint.doc_path(root))
             py = root / ".venv" / "Scripts" / "python.exe"
             # T359-5: `&` работает только в PowerShell — подсказка называет терминал
-            self.assertEqual(f'в PowerShell: `& "{py}" "{root / "app" / "download_hint.py"}"`',
-                             download_hint.hint_command(root))
+            if os.name == "nt":
+                self.assertEqual(f'в PowerShell: `& "{py}" "{root / "app" / "download_hint.py"}"`',
+                                 download_hint.hint_command(root))
+            else:
+                command = download_hint.hint_command(root).split("`")[1]
+                self.assertEqual(shlex.split(command), [str(root / ".venv/bin/python"),
+                                                        str(root / "app/download_hint.py")])
 
     def test_certificate_checks_in_document_need_no_program_code(self):
         # T359-1: при сбое pip на первой установке app ещё нет; проверка сертификата не должна её требовать
@@ -112,9 +125,33 @@ class DownloadHintTests(unittest.TestCase):
         self.assertIn("rnnt OK", r.stdout, r.stdout + r.stderr)
         self.assertIn("hint OK", r.stdout, r.stdout + r.stderr)
 
+    def test_offline_checks_run_with_spaces_and_refuse_missing_file(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "папка с пробелами"
+            model = root / "cache/gigaam/synthetic.ckpt"
+            model.parent.mkdir(parents=True)
+            model.write_bytes(b"synthetic")
+            digest = hashlib.md5(b"synthetic").hexdigest()
+            hashes = {"synthetic.ckpt": digest}
+            if os.name == "posix":
+                with mock.patch.object(download_hint, "expected_hashes", return_value=hashes):
+                    command = shlex.split(download_hint.check_script(root))
+            else:
+                command = shlex.split(download_hint._offline_check_script(root, sys.executable, hashes))
+            ok = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            model.unlink()
+            missing = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn(str(model), missing.stderr)
+
     def test_reads_model_hashes_from_installed_gigaam_source(self):
         with TemporaryDirectory() as tmp:
-            source = Path(tmp) / ".venv" / "Lib" / "site-packages" / "gigaam" / "__init__.py"
+            if os.name == "nt":
+                packages = Path(tmp) / ".venv" / "Lib" / "site-packages"
+            else:
+                packages = Path(tmp) / ".venv" / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+            source = packages / "gigaam" / "__init__.py"
             source.parent.mkdir(parents=True)
             source.write_text(
                 '_MODEL_HASHES = {"emo": "' + "a" * 32

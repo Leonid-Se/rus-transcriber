@@ -98,7 +98,8 @@ def wait_slot(st, cfg, status_path):
     import jobslots
     job_id = Path(status_path).stem if status_path else None
     t = time.time()
-    st._slot = jobslots.acquire(paths.JOBS, cfg.get("max_heavy_jobs", 2), status=st, job_id=job_id)
+    st._slot = jobslots.acquire(paths.JOBS, lambda: settings.load_config().get("max_heavy_jobs", 2),
+                                status=st, job_id=job_id)
     now = round(time.time(), 1)
     st.set(state="running", stage="старт", progress=0, started_ts=now,
            queued_sec=round(time.time() - t, 1) if time.time() - t > 3 else None)
@@ -307,9 +308,11 @@ def hms(t):
 
 def load_audio(src):
     """Любой формат → mono 16 кГц float32 через ffmpeg."""
-    import soundfile as sf
     if not shutil.which("ffmpeg"):
-        raise RuntimeError("ffmpeg не найден в PATH. Установите: winget install Gyan.FFmpeg")
+        hint = ("Установите: winget install Gyan.FFmpeg" if os.name == "nt" else
+                "Установите FFmpeg или добавьте его исполняемый файл в PATH.")
+        raise RuntimeError(f"ffmpeg не найден в PATH. {hint}")
+    import soundfile as sf
     with tempfile.TemporaryDirectory() as tmp:
         wav = Path(tmp) / "full.wav"
         subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src),
@@ -373,6 +376,9 @@ def diarize(audio, num_speakers, token, cfg, status, max_speakers=0, min_speaker
     from pyannote.audio import Pipeline
 
     threads = int(cfg.get("torch_threads", 0) or 0)
+    if threads == 0:
+        from resource_limits import threads_per_job
+        threads = threads_per_job(cfg.get("max_heavy_jobs", 2), cfg.get("cpu_budget_percent", 85))
     if threads > 0:
         torch.set_num_threads(threads)
     name = "pyannote/speaker-diarization-community-1"
@@ -704,7 +710,13 @@ def _load_whisper(backend, device, quant, third, cfg, make_asr):
                          batch=int(cfg.get("asr_third_batch", 4))), None
     if backend == "whisper-ct2":
         from backends import WhisperCT2
-        return WhisperCT2(cpu_threads=int(cfg.get("torch_threads") or 0)), None
+        threads = int(cfg.get("ct2_threads") or 0)
+        if threads == 0:
+            threads = max(0, int(cfg.get("torch_threads") or 0))
+        if threads == 0:
+            from resource_limits import threads_per_job
+            threads = threads_per_job(cfg.get("max_heavy_jobs", 2), cfg.get("cpu_budget_percent", 85))
+        return WhisperCT2(cpu_threads=threads), None
     return make_asr({**cfg, "asr_model": third, "asr_backend": backend, "asr_device": device,
                      "asr_quant": quant, "asr_quant_cpu": quant, "asr_language": "ru",
                      "asr_batch": int(cfg.get("asr_third_batch", 4))})
@@ -1755,6 +1767,12 @@ def main():
     src = Path(a.audio).expanduser().resolve()
     st.data["file"] = str(src)
     cfg = load_config()
+    if cfg.get("worker_background", False):
+        import worker_priority
+        try:
+            worker_priority.apply_background_priority(True)
+        except OSError as exc:
+            print(f"Не удалось включить фоновый приоритет worker: {exc}", file=sys.stderr, flush=True)
     wait_slot(st, cfg, a.status)
     tmpfiles.sweep_stale()          # остатки прежних принудительно завершённых задач (слот у нас — чужих тяжёлых задач нет)
     t0 = time.time()

@@ -10,6 +10,7 @@
 import copy
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import types
@@ -406,6 +407,7 @@ class ManualSqlitePath(SyntheticStore):
                              "changed")
         self.assertEqual(voices.source_fingerprint_status(fingerprint, dict(fingerprint), 0.0), "unchanged")
 
+    @unittest.skipUnless(os.name == 'nt', 'сравнение регистра Windows')
     def test_audio_key_in_other_letter_case_does_not_add_second_part(self):
         profile = json.loads(self.profile_path.read_text(encoding="utf-8"))
         variant = self.audio_key.swapcase()
@@ -657,7 +659,7 @@ class AutoLearnSqlite(SyntheticStore):
 
     def test_existing_contribution_of_audio_is_not_replaced(self):
         profile = self.other_profile()
-        profile["speakers"]["Анна"]["parts"][str(self.audio.resolve()).swapcase()] = {
+        profile["speakers"]["Анна"]["parts"][str(self.audio.resolve())] = {
             "vec": np.array([0.0, 1.0]), "sec": 4.0, "human_sec": 0.0, "auto_sec": 4.0, "from": "variant",
             "confirmed": True, "selection_version": voices.SELECTION_VERSION}
         before = self.save(profile)

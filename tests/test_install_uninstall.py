@@ -47,7 +47,7 @@ def _pinned_runtime():
     return base if result.returncode == 0 else None
 
 
-@unittest.skipUnless(_shell(), "PowerShell не найден")
+@unittest.skipUnless(os.name == "nt" and _shell(), "тест установщика рассчитан на Windows и PowerShell")
 class InstallUninstallTests(unittest.TestCase):
     def test_uninstall_scenarios_and_git_guards(self):
         result = subprocess.run(

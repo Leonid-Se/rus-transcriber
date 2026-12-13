@@ -49,11 +49,12 @@ def result(*pairs):
 class Recorder:
     """Подменная модель: записывает длины кусков и способ вызова."""
     calls = []
+    init_calls = []
     name = "cpu"
     model_name = "fake"
 
     def __init__(self, *a, **kw):
-        pass
+        Recorder.init_calls.append(kw)
 
     def transcribe(self, piece):
         raise AssertionError("тест скорости должен вызывать модель как расшифровка")
@@ -79,6 +80,7 @@ def run(variant, audio, chunk_max=20.0, max_repeat=3):
     npy = tmp / "audio.npy"
     np.save(npy, audio)
     Recorder.calls = []
+    Recorder.init_calls = []
     out = io.StringIO()
     with mock.patch.object(backends, "OnnxASR", Recorder), mock.patch.object(backends, "WhisperCT2", Recorder), \
             contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
@@ -98,6 +100,35 @@ def spans(chunks):
 
 
 class ChunksLikeTranscriptionTests(unittest.TestCase):
+
+    def test_bench_applies_explicit_and_automatic_thread_budgets(self):
+        configs = (({'ort_threads': 3, 'ct2_threads': 4, 'cpu_budget_percent': 50, 'max_heavy_jobs': 2}, 3, 4),
+                   ({'ort_threads': 0, 'ct2_threads': 0, 'torch_threads': 5,
+                     'cpu_budget_percent': 50, 'max_heavy_jobs': 2}, 2, 5),
+                   ({'ort_threads': 0, 'ct2_threads': 0, 'torch_threads': 0,
+                     'cpu_budget_percent': 50, 'max_heavy_jobs': 2}, 2, 2),
+                   ({'ort_threads': 0, 'ct2_threads': 0, 'torch_threads': -5,
+                     'cpu_budget_percent': 50, 'max_heavy_jobs': 2}, 2, 2))
+        for config, ort, ct2 in configs:
+            with self.subTest(config=config), mock.patch('settings.load_config', return_value=config), \
+                 mock.patch('resource_limits.threads_per_job', return_value=2) as budget:
+                run(RNNT, noise(2))
+                self.assertEqual(Recorder.init_calls[0]['ort_threads'], ort)
+                run(WHISPER, noise(2))
+                self.assertEqual(Recorder.init_calls[0]['cpu_threads'], ct2)
+                budget.assert_called_with(2, 50)
+
+    def test_bench_passes_thread_budget_to_whisper_onnx_factory(self):
+        config = {'ort_threads': 3, 'cpu_budget_percent': 50, 'max_heavy_jobs': 2}
+        for backend in ('onnx-cpu', 'dml'):
+            with self.subTest(backend=backend), mock.patch('settings.load_config', return_value=config), \
+                 mock.patch('resource_limits.threads_per_job', return_value=2), \
+                 mock.patch.object(backends, 'make_asr', return_value=(Recorder(), [])) as factory:
+                variant = {'id': 'whisper-test', 'family': 'whisper', 'asr_backend': backend}
+                run(variant, noise(2))
+                sent = factory.call_args.args[0]
+                self.assertEqual((sent['ort_threads'], sent['cpu_budget_percent'], sent['max_heavy_jobs']),
+                                 (3, 50, 2))
 
     def test_primary_and_second_cut_by_make_chunks(self):
         audio = noise(45)

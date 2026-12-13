@@ -7,6 +7,7 @@
 (+ jobs/*.json). Абсолютные пути заменяются именем файла. Архив содержит голосовые отпечатки — это биометрия:
 хранить и пересылать как личные данные. Карантин профиля (голоса «тёзок», ждущие решения) не переносится.
 """
+from contextlib import contextmanager, nullcontext
 import hashlib
 import io
 import json
@@ -379,6 +380,18 @@ def cleanup_hypotheses(unit_id=None, older_than_days=None, apply=False, recordin
                             recording_id=recording_id or None)
 
 
+@contextmanager
+def _cleanup_queue_lock():
+    """Keep Linux queue publication and existing cleanup mutually exclusive."""
+    import linux_queue_fs
+    import linux_queue_journal
+    fd = linux_queue_fs.open_queue(paths.DATA_DIR, paths.JOBS)
+    try:
+        with linux_queue_journal.EventJournal(fd).locked():
+            yield
+    finally:
+        os.close(fd)
+
 def cleanup_jobs(days=30, apply=False):
     cutoff = time.time() - max(0, float(days)) * 86400
     n = size = 0
@@ -399,21 +412,26 @@ def cleanup_jobs(days=30, apply=False):
         except (OSError, ValueError, TypeError):
             return False
 
-    for p in paths.JOBS.iterdir():
-        if not p.is_file() or p.suffix not in (".json", ".log", ".pid"):
-            continue
-        try:
-            st = p.stat()
-            if st.st_mtime >= cutoff:
+    with _cleanup_queue_lock() if sys.platform == "linux" else nullcontext():
+        for p in paths.JOBS.iterdir():
+            if not p.is_file() or p.suffix not in (".json", ".log", ".pid"):
                 continue
-            if active_job(p):
+            try:
+                st = p.stat()
+                if st.st_mtime >= cutoff:
+                    continue
+                # Queue events and their status must remain together until queue-aware cleanup exists.
+                job_id = p.name[:-len(".voices_debug.json")] if p.name.endswith(".voices_debug.json") else p.stem
+                if sys.platform == "linux" and os.path.lexists(paths.JOBS / f"{job_id}.00000000.event"):
+                    continue
+                if active_job(p):
+                    continue
+                n += 1
+                size += st.st_size
+                if apply:
+                    p.unlink()
+            except (OSError, ValueError):
                 continue
-            n += 1
-            size += st.st_size
-            if apply:
-                p.unlink()
-        except (OSError, ValueError):
-            continue
     return {"older_than_days": days, "files": n, "bytes": size, "applied": bool(apply)}
 
 

@@ -34,8 +34,8 @@ def file_hash(path):
 
 
 def same_path(a, b):
-    """Пути равны без учёта регистра (в базе `location` хранится через normcase, в профиле — как дал resolve)."""
-    return os.path.normcase(str(a)).lower() == os.path.normcase(str(b)).lower()
+    """Compare paths according to the host platform."""
+    return os.path.normcase(str(a)) == os.path.normcase(str(b))
 
 
 def matching_keys(mapping, key):

@@ -274,9 +274,15 @@ class P5ServiceTests(unittest.TestCase):
         # повторная замена сохраняет прежнюю базу рядом
         second = self.base / "docs-b"
         second.mkdir()
-        report = core.restore_from_backup(backup, destination, {root_id: second}, user_id)
-        self.assertTrue(report["previous_saved_as"])
-        self.assertTrue(Path(report["previous_saved_as"]).is_file())
+        if os.name == "nt":
+            report = core.restore_from_backup(backup, destination, {root_id: second}, user_id)
+            self.assertTrue(report["previous_saved_as"])
+            self.assertTrue(Path(report["previous_saved_as"]).is_file())
+        else:
+            before = destination.read_bytes()
+            with self.assertRaisesRegex(core.CoreError, "только в Windows"):
+                core.restore_from_backup(backup, destination, {root_id: second}, user_id)
+            self.assertEqual(destination.read_bytes(), before)
         # восстановление поверх самого резерва запрещено
         with self.assertRaises(core.CoreError):
             core.restore_from_backup(backup, backup, {root_id: second}, user_id)
@@ -441,9 +447,10 @@ class ScreenRecordingListTests(unittest.TestCase):
         with self.store._transaction():
             self.store.db.execute("UPDATE transcript_revisions SET list_summary='{' WHERE recording_id=?", (broken,))
         rows = self.by_name()
-        self.assertIn("сломана.wav", rows)    # имя — из пути в базе, он хранится в нижнем регистре
-        self.assertTrue(rows["сломана.wav"]["error"].startswith("Запись не читается"))
-        self.assertNotIn("places", rows["сломана.wav"])
+        broken_name = os.path.normcase("Сломана.wav")
+        self.assertIn(broken_name, rows)
+        self.assertTrue(rows[broken_name]["error"].startswith("Запись не читается"))
+        self.assertNotIn("places", rows[broken_name])
         self.assertIsNone(rows["Целая.wav"]["error"])
         with self.assertRaises((core.CoreError, storage.StorageError)):
             core_screen.recording_view(broken)

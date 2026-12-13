@@ -38,13 +38,13 @@ def _assert_plain(path):
 
 
 def _command(target):
-    return str(buildinfo.windows_venv_python(target)), [str(target / "app" / "server.py")]
+    return str(buildinfo.venv_python(target)), [str(target / "app" / "server.py")]
 
 
 def _backup_entry(entry, data, config_path):
     command, args, env = entry.get("command"), entry.get("args"), entry.get("env")
     if not (isinstance(command, str) and Path(command).is_absolute()
-            and Path(command).name.casefold() == "python.exe"
+            and Path(command).name.casefold() in ({"python.exe"} if os.name == "nt" else {"python", "python3"})
             and isinstance(args, list) and len(args) == 1 and isinstance(args[0], str)
             and Path(args[0]).is_absolute() and Path(args[0]).name.casefold() == "server.py"):
         raise ValueError("Формат прежней записи rus-transcriber не позволяет создать резерв без секретов.")
@@ -96,7 +96,7 @@ def change_connection(path, target, data, *, remove=False, token=None, replace_o
         env.update(RUS_TRANSCRIBER_DATA=str(data))
         if token:
             env["HF_TOKEN"] = token
-        else:
+        elif os.name == "nt":
             env.setdefault("HF_TOKEN", TOKEN_PLACEHOLDER)
         new.update(command=command, args=args, env=env)
         if new == old:

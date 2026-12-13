@@ -2061,6 +2061,19 @@ class ConflictListReuseTests(ScreenCase):
 
 
 class RealCaseTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX path spelling")
+    def test_posix_names_are_not_guessed_by_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "A.wav").write_bytes(b"upper")
+            (root / "a.wav").write_bytes(b"lower")
+            if (root / "A.wav").samefile(root / "a.wav"):
+                self.skipTest("filesystem is case-insensitive")
+            self.assertEqual(core._real_case(root / "A.wav", {}), root / "A.wav")
+            self.assertEqual(core._real_case(root / "a.wav", {}), root / "a.wav")
+            self.assertEqual(core._real_case(root / "A.WAV", {}), root / "A.WAV")
+
+    @unittest.skipUnless(os.name == "nt", "Windows path spelling")
     def test_case_lookup_matches_previous_rules(self):
         listing = {Path("C:\\"): ["Data", "DATA", "Другое"], Path("C:\\Data"): ["Запись.md"]}
         with mock.patch("os.listdir", side_effect=lambda path: listing[Path(path)]):
@@ -2071,6 +2084,7 @@ class RealCaseTests(unittest.TestCase):
             self.assertEqual(core._real_case("c:\\нет\\файл.md", cache), Path("C:\\нет\\файл.md"))
         self.assertEqual(core._real_case("relative\\path", {}), Path("relative\\path"))
 
+    @unittest.skipUnless(os.name == "nt", "Windows path spelling")
     def test_unreadable_folder_keeps_the_rest_as_is(self):
         with mock.patch("os.listdir", side_effect=OSError("synthetic")):
             self.assertEqual(core._real_case("c:\\data\\x.md", {}), Path("C:\\data\\x.md"))

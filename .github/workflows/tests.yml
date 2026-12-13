@@ -344,3 +344,39 @@ jobs:
           $code = $LASTEXITCODE
           Remove-Item $list -Force
           exit $code
+
+  linux-tests:
+    name: linux-tests (Ubuntu CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - name: Install CI system tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends git ca-certificates ffmpeg
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13.17'
+      - name: Prepare isolated test directories
+        run: |
+          mkdir -p "$RUNNER_TEMP/rt-data" "$RUNNER_TEMP/rt-temp"
+          printf 'RUS_TRANSCRIBER_DATA=%s\nTEMP=%s\nTMP=%s\nTMPDIR=%s\n' \
+            "$RUNNER_TEMP/rt-data" "$RUNNER_TEMP/rt-temp" "$RUNNER_TEMP/rt-temp" "$RUNNER_TEMP/rt-temp" >> "$GITHUB_ENV"
+      - name: Install CPU test dependencies
+        run: |
+          python -m pip install numpy==2.3.5 mcp==2.3.0 pymorphy3==2.0.6 pymorphy3-dicts-ru==2.4.417150.4580142 onnx-asr==0.12.0 onnxruntime==1.32.0
+          python -m pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip check
+      - name: Record runtime versions
+        run: |
+          python -c 'import platform, sqlite3; print("Python:", platform.python_version(), "SQLite:", sqlite3.sqlite_version)'
+          python -c 'import sqlite3, selfcheck; print("SQLite WAL-reset fix:", selfcheck.wal_reset_fixed(sqlite3.sqlite_version))'
+          ffmpeg -version | head -n 1
+          python -m pip freeze
+      - name: Run unit tests
+        run: python -B -m unittest discover -s tests -v

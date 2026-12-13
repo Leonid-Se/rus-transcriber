@@ -94,10 +94,12 @@ def explain_error(ex):
 
 
 def _real_case(path, cache):
-    """Путь в том регистре, в каком он лежит на диске (база хранит его приведённым к нижнему); только для показа.
+    """Путь для показа: на Windows восстанавливает регистр, на POSIX сохраняет записанный путь.
 
     Что не нашлось на диске, остаётся как есть."""
     path = Path(path)
+    if os.name != "nt":
+        return path
     parts = path.parts
     if not path.is_absolute() or len(parts) < 2:
         return path

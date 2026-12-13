@@ -79,6 +79,23 @@ def cloud_question(audio_path):
 
 
 # ---------- процессы и статусы задач ----------
+def _posix_alive(pid):
+    try:
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+        state = stat[stat.rindex(")") + 2:].split()[0]
+    except (OSError, ValueError, IndexError):
+        return True
+    return state != "Z"
+
 def alive(pid):
     """Жив ли процесс (без psutil; os.kill на Windows процесс бы завершил)."""
     if os.name == "nt":
@@ -91,11 +108,7 @@ def alive(pid):
         ok = k.GetExitCodeProcess(h, ctypes.byref(code))
         k.CloseHandle(h)
         return bool(ok) and code.value == 259           # STILL_ACTIVE
-    try:
-        os.kill(int(pid), 0)
-        return True
-    except OSError:
-        return False
+    return _posix_alive(pid)
 
 
 def process_start_time(pid):
@@ -181,12 +194,49 @@ def _job_path(job_id, suffix):
     return path
 
 
+def _linux_queue_marker(job_id):
+    if sys.platform != "linux" or not _valid_job_id(job_id):
+        return False
+    marker = JOBS / f"{job_id}.00000000.event"
+    if marker.is_symlink():
+        raise CoreError("Файл очереди является ссылкой; состояние задачи не проверено")
+    return marker.exists()
+
+
+def _linux_queue_status(job_id):
+    import linux_queue_control as queue
+    try:
+        state = queue.status(paths.DATA_DIR, JOBS, job_id)
+        if state is None:
+            raise ValueError("запись очереди отсутствует")
+        result = queue.read_status(paths.DATA_DIR, JOBS, job_id)
+        current = state['state']
+        if current in ('queued', 'starting', 'running', 'cancelling'):
+            try:
+                queue.ensure_dispatcher(paths.DATA_DIR, JOBS)
+            except (OSError, ValueError, RuntimeError) as exc:
+                result['queue_warning'] = f"Диспетчер очереди недоступен: {exc}"
+        if current in ('queued', 'starting'):
+            result.update(state='queued', stage='в очереди')
+        elif current == 'cancelling':
+            result.update(state='running', stage='отмена процесса')
+        elif current == 'interrupted':
+            result.update(state='error', stage='запуск прерван', error='Задача не была запущена; начните её снова.')
+        elif current in ('cancelled', 'error'):
+            result.update(state=current, stage='отменено' if current == 'cancelled' else 'ошибка очереди')
+        elif current == 'running' and result.get('state') in ('error', 'cancelled'):
+            result.update(state='running', stage='проверка завершения процесса')
+        return result
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        raise CoreError(f"Не удалось проверить очередь задачи: {exc}") from exc
+
+
 def job_status(job_id):
     """Статус задачи (dict) или None, если такой задачи нет. Если процесс пропал без итога — state=error.
 
     Готовая расшифровка старого формата при работе с базой ведёт к перенесённой записи (М-2, `_legacy_redirect`).
     """
-    s = _read_job_status(job_id)
+    s = _linux_queue_status(job_id) if _linux_queue_marker(job_id) else _read_job_status(job_id)
     if s and s.get("state") == "done" and s.get("json") and "report" not in s:
         return _legacy_redirect(job_id, s)
     return s
@@ -271,6 +321,19 @@ def _need(job_id):
 def launch(script, args, src, kind, *, initial_state=None, job_id=None):
     """Запускает фоновый процесс-задачу (worker.py и др.), возвращает job_id."""
     job_id = job_id or time.strftime("%Y%m%d-%H%M%S-") + kind[0] + uuid.uuid4().hex[:5]
+    if sys.platform == "linux" and script in ("worker.py", "bench.py"):
+        if not _valid_job_id(job_id):
+            raise CoreError("Недопустимый идентификатор задачи")
+        import linux_queue_control as queue
+        try:
+            queue.enqueue(paths.DATA_DIR, JOBS, job_id, script, src, args, kind, initial_state)
+            try:
+                queue.ensure_dispatcher(paths.DATA_DIR, JOBS)
+            except (OSError, ValueError, RuntimeError) as exc:
+                print(f"Задача {job_id} в очереди; диспетчер пока недоступен: {exc}", file=sys.stderr, flush=True)
+            return job_id
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            raise CoreError(f"Не удалось поставить задачу {job_id} в очередь: {exc}") from exc
     status = _job_path(job_id, ".json")
     with status.open("x", encoding="utf-8") as stream:
         json.dump({**(initial_state or {}), "state": "queued", "kind": kind, "file": str(src)},
@@ -310,6 +373,19 @@ def launch(script, args, src, kind, *, initial_state=None, job_id=None):
 
 def cancel_job(job_id):
     """Останавливает идущую или ждущую задачу вместе с дочерними процессами; готовые результаты не трогает."""
+    if _linux_queue_marker(job_id):
+        import linux_queue_control as queue
+        try:
+            result = queue.cancel(paths.DATA_DIR, JOBS, job_id)
+            if result is None:
+                raise ValueError("запись очереди отсутствует")
+            if result['state'] == 'cancelling':
+                queue.ensure_dispatcher(paths.DATA_DIR, JOBS)
+            elif result['state'] == 'interrupted':
+                result = {**result, 'state': 'error', 'note': 'Запуск задачи был прерван.'}
+            return {'job_id': job_id, **result}
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            raise CoreError(f"Не удалось безопасно отменить задачу: {exc}") from exc
     s = _need(job_id)
     if s.get("state") in FINISHED:
         return {"job_id": job_id, "state": s.get("state"), "note": "задача уже не идёт"}

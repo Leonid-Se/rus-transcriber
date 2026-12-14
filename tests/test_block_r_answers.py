@@ -644,6 +644,59 @@ class RestoreAndLaptopAnswerTests(Base):
             self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied")
             self.assertNotIn("тот", self.texts(jp))
 
+    def test_restore_chain_then_skip_keeps_in_force_answer(self):
+        """Шаг B, замечание приёмки PR №385: после цепочки R0 -> R1 -> R0 -> R1 пропуск того же автора поверх снова
+        действующего внесённого ответа его не меняет и не теряет: пропуск не записывается строкой, место остаётся
+        «готово» с ответом решения в силе, документ прежний."""
+        with files() as (jp, md, version):
+            source0, review0 = self.revisions(jp)
+            self.local(jp, version, "r4", option=TOT)
+            core_apply.apply_answers(jp, md)
+            source1, review1 = self.revisions(jp)
+            first = next(r["answer_id"] for r in self.rows(jp)[0]
+                         if r["place_key"] == "r4" and r["state"] == "submitted")
+            self.restore(jp, source0, review0)
+            self.assertIn(first, self._withdraw_ids(self.rows(jp)[0]))
+            self.restore(jp, source1, review1)
+            place = self.places(jp)["r4"]
+            self.assertEqual((place["state"], place["effective"]["answer_id"]), ("ready", first))
+            decisions_before = [d["decision_id"] for d in self.rows(jp)[1] if d["place_key"] == "r4"]
+            got = self.local(jp, version, "r4", kind="skip", text="пропущено")
+            self.assertFalse(got["accepted"][0].get("stored", True), got)
+            self.assertIn("пропуск не меняет применённый ответ", got["accepted"][0].get("note", ""), got)
+            place = self.places(jp)["r4"]
+            self.assertEqual((place["state"], place["effective"]["answer_id"]), ("ready", first))
+            state = review_pack.answers_state(jp)
+            self.assertEqual(state["answers"]["r4"]["answer_id"], first)
+            self.assertEqual(state["applied_answers"]["r4"], ["option", TOT, None])
+            core_apply.apply_answers(jp, md)
+            self.assertIn("тот", self.texts(jp))
+            self.assertEqual([d["decision_id"] for d in self.rows(jp)[1] if d["place_key"] == "r4"],
+                             decisions_before)
+
+    def test_derive_shows_in_force_skip_withdrawn_by_intermediate_restore(self):
+        """Шаг B, замечание приёмки PR №385 (ветка derive-пропусков): единственный ответ места — пропуск автора;
+        решение в силе ссылается на него, а промежуточный возврат уже записал его в withdraw (цепочка
+        R1 -> R0 -> R1 для этого ответа). derive показывает карточку отвеченной пропуском, а не теряет её."""
+        rows = [
+            {"answer_id": "s1", "place_key": "r4", "place_uid": "u4", "pack_version": "v", "card_rev": 1,
+             "seq": 1, "state": "submitted", "source": "local", "author_kind": "human", "author_user_id": "u1",
+             "payload": {"kind": "skip", "text": "пропущено", "ts": "2026-01-01T00:00:00+00:00"}},
+            {"answer_id": "w1", "place_key": "r4", "place_uid": "u4", "pack_version": "v", "card_rev": 1,
+             "seq": 2, "state": "submitted", "source": "restore", "author_kind": "human", "author_user_id": "u1",
+             "payload": {"kind": storage.WITHDRAW_KIND, "answer_ids": ["s1"]}},
+        ]
+        decisions = [{"decision_id": "d1", "place_key": "r4", "place_uid": "u4", "kind": "applied",
+                      "answer_ids": ["s1"], "outcome": {"outcome": "applied", "answer_id": "s1"}}]
+        state = {"manifest": {"version": "v", "items": [{"id": "r4", "place_uid": "u4"}]},
+                 "_answer_rows": rows, "_decision_rows": decisions,
+                 "in_force": {"r4": "d1"}, "decisions": ["d1"]}
+        result = review_answers.derive(state)
+        self.assertEqual(result["places"]["r4"]["state"], "none")
+        self.assertEqual((result["answers"]["r4"]["kind"], result["answers"]["r4"]["answer_id"]),
+                         ("skip", "s1"))
+        self.assertEqual(result["applied_answers"]["r4"], ["skip", None, None])
+
     def test_restore_repeat_same_operation_and_in_force_not_withdrawn(self):
         """Шаг B: ответ решения в силе возвращаемой ревизии не снимается; повтор того же operation_id
         возврата ничего не добавляет; FK и validate_copy копии целы."""

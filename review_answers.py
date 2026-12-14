@@ -728,8 +728,8 @@ def answer_rows(answers, man, rows, decisions, in_force, source, context, operat
         if note:
             row["note"] = note
         key = author_key or ("page:" + ans["page_id"] if ans.get("page_id") else "op:" + operation_id)
-        previous = [r for r in _place_rows(rows, it, man.get("version")) if r["state"] == "submitted" and
-                    not r.get("confirms_answer_id") and answer_author(r) == key]
+        previous = [r for r in _place_rows(rows, it, man.get("version"), _in_force_keep_ids(in_force_row))
+                    if r["state"] == "submitted" and not r.get("confirms_answer_id") and answer_author(r) == key]
         if previous:
             row["supersedes_answer_id"] = previous[-1]["answer_id"]
         # O373-2: ответ человека на месте с чужим ответом (расходятся или ждёт подтверждения) — выбор; совпавший с
@@ -1551,12 +1551,25 @@ def _cmp_sig(answer, applied=None):
     return (kind,)
 
 
-def _place_rows(rows, item, version):
+def _in_force_keep_ids(decision):
+    """Ответы решения в силе текущего снимка (answer_ids и outcome.answer_id): снятыми возвратом версии они не
+    считаются, даже если промежуточный возврат их уже снимал (цепочка R1 -> R0 -> R1)."""
+    if not decision:
+        return set()
+    keep = set(decision.get("answer_ids") or ())
+    outcome_id = (decision.get("outcome") or {}).get("answer_id")
+    if outcome_id:
+        keep.add(outcome_id)
+    return keep
+
+
+def _place_rows(rows, item, version, keep_ids=None):
     """Строки места (код места, редакция, версия пакета) без снятых возвратом версии и без самих строк снятия
-    (O373-1): они в исходе места не участвуют; метку места (place_seq) строка снятия меняет."""
+    (O373-1): они в исходе места не участвуют; метку места (place_seq) строка снятия меняет. Ответы keep_ids —
+    решения, действующего в текущем снимке, — снятыми не считаются."""
     uid, rev = (item or {}).get("place_uid"), card_rev(item)
     withdraw = [r for r in rows if (r.get("payload") or {}).get("kind") == storage.WITHDRAW_KIND]
-    gone = {ident for r in withdraw for ident in r["payload"]["answer_ids"]}
+    gone = {ident for r in withdraw for ident in r["payload"]["answer_ids"]} - set(keep_ids or ())
     return [r for r in rows if r["place_key"] == item.get("id") and r["place_uid"] == uid and
             r["card_rev"] == rev and (version is None or r["pack_version"] == version) and
             r["answer_id"] not in gone and (r.get("payload") or {}).get("kind") != storage.WITHDRAW_KIND]
@@ -1577,7 +1590,7 @@ def place_answers(rows, item, in_force=None, *, version=None, by_id=None):
     "answer_ids", "confirmed_by", "unconfirmed"}: state — none / ready / diverged / waiting; effective — строка,
     которая применяется (только в «готово»)."""
     by_id = by_id if by_id is not None else {r["answer_id"]: r for r in rows}
-    mine = [r for r in _place_rows(rows, item, version) if r["state"] == "submitted"]
+    mine = [r for r in _place_rows(rows, item, version, _in_force_keep_ids(in_force)) if r["state"] == "submitted"]
     confirmations = {}
     for r in mine:
         if r.get("confirms_answer_id"):
@@ -1735,8 +1748,10 @@ def derive(state):
         else:
             # «Пропустить» в сравнении ответов не участвует (SR-8), но без других ответов остаётся ответом места:
             # карточка показывает «пропущено», порция считает её отвеченной
-            skips = [r for r in _place_rows(rows, it, man.get("version")) if r["state"] == "submitted" and
-                     not r.get("confirms_answer_id") and (r.get("payload") or {}).get("kind") == "skip"]
+            skips = [r for r in _place_rows(rows, it, man.get("version"),
+                                           _in_force_keep_ids(drows.get(in_force.get(aid))))
+                     if r["state"] == "submitted" and not r.get("confirms_answer_id") and
+                     (r.get("payload") or {}).get("kind") == "skip"]
             if skips:
                 answers[aid] = row_answer(skips[-1])
     rejected, keeps = [], {}

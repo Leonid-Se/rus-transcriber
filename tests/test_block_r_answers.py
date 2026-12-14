@@ -466,6 +466,22 @@ class RestoreAndLaptopAnswerTests(Base):
         snapshot = core.prepare_restore_snapshot(binding["recording_id"], source, review)
         return core.restore_recording_revision(snapshot)
 
+    @staticmethod
+    def _backdate_answer(jp, answer_id):
+        """created_at ответа — раньше операции возвращаемой ревизии (часы другой машины)."""
+        store, binding = recordings.open_for_document(jp)
+        try:
+            store.db.execute("UPDATE review_answers SET created_at='2000-01-01T00:00:00+00:00' WHERE answer_id=?",
+                             (answer_id,))
+            store.db.commit()
+        finally:
+            store.close()
+
+    @staticmethod
+    def _withdraw_ids(rows):
+        return {ident for r in rows if r["payload"].get("kind") == storage.WITHDRAW_KIND
+                for ident in r["payload"]["answer_ids"]}
+
     def test_restore_is_not_undone_by_next_apply(self):
         """O373-1: «как есть» применено, затем «тот» заменил его; возврат версии до замены снимает «тот» строкой
         снятия; «Применить» другой карточки №4 не меняет; ответ после возврата учитывается как обычно."""
@@ -535,6 +551,135 @@ class RestoreAndLaptopAnswerTests(Base):
             self.local(jp, version, "r2", option=0)
             core_apply.apply_answers(jp, md)
             self.assertIn("тот", self.texts(jp))
+
+    def test_restore_withdraws_late_answer_with_earlier_clock(self):
+        """Шаг B: ответ записан после возвращаемой ревизии, но created_at у него меньше (обратные часы), решения
+        на него нет; возврат снимает его по порядку операций, и следующее «Применить» его не вносит."""
+        with files() as (jp, md, version):
+            self.local(jp, version, "r2", option=0)
+            core_apply.apply_answers(jp, md)
+            source, review = self.revisions(jp)
+            self.local(jp, version, "r4", option=TOT)
+            late = next(r["answer_id"] for r in self.rows(jp)[0]
+                        if r["place_key"] == "r4" and r["state"] == "submitted")
+            self._backdate_answer(jp, late)
+            self.assertEqual(self.places(jp)["r4"]["state"], "ready")
+            self.restore(jp, source, review)
+            self.assertIn(late, self._withdraw_ids(self.rows(jp)[0]))
+            self.assertEqual(self.places(jp)["r4"]["state"], "none")
+            core_apply.apply_answers(jp, md)
+            self.assertNotIn("тот", self.texts(jp))
+
+    def test_restore_withdraw_after_backup_restore_keeps_operation_order(self):
+        """Шаг B: тот же сценарий после backup -> restore_from_backup в новый destination: порядок
+        operations.rowid в копии прежний, возврат на восстановленной базе снимает поздний ответ."""
+        import core_conflicts
+        with files() as (jp, md, version):
+            self.local(jp, version, "r2", option=0)
+            core_apply.apply_answers(jp, md)
+            source, review = self.revisions(jp)
+            self.local(jp, version, "r4", option=TOT)
+            late = next(r["answer_id"] for r in self.rows(jp)[0]
+                        if r["place_key"] == "r4" and r["state"] == "submitted")
+            self._backdate_answer(jp, late)
+            store, binding = recordings.open_for_document(jp)
+            rid = binding["recording_id"]
+            user_id = store.current_identity()["user_id"]
+            before = {op: rowid for rowid, op in store.db.execute("SELECT rowid, operation_id FROM operations")}
+            backup_path = jp.parent / "backup.sqlite3"
+            store.backup(backup_path)
+            store.close()
+            mapping = {}
+            for number, root in enumerate(core_conflicts.inspect_backup(backup_path)["roots"]):
+                if root["kind"] == "audio":
+                    mapping[root["root_id"]] = root["path"]          # место аудио — та же папка, где оно лежит
+                    continue
+                target = jp.parent.parent / f"restored-root-{number}"
+                target.mkdir()
+                mapping[root["root_id"]] = target
+            restored_db = jp.parent / "restored.sqlite3"
+            core_conflicts.restore_from_backup(backup_path, restored_db, mapping, user_id, replace=False)
+            restored = storage.open_store(restored_db)
+            try:
+                after = {op: rowid for rowid, op in restored.db.execute(
+                    "SELECT rowid, operation_id FROM operations")}
+                self.assertEqual(before, after)
+                root_id = restored.db.execute(
+                    "SELECT root_id FROM document_outbox WHERE recording_id=? "
+                    "ORDER BY document_revision DESC LIMIT 1", (rid,)).fetchone()[0]
+                expected = dict(restored.db.execute(
+                    "SELECT source_revision, review_revision FROM recordings WHERE recording_id=?",
+                    (rid,)).fetchone())
+                restored.restore_with_document(rid, source, review, expected, str(uuid.uuid4()),
+                                               recordings.operation_context(restored, "human"),
+                                               root_id=root_id, generated_at="restore-after-backup")
+                self.assertIn(late, self._withdraw_ids(restored.review_answer_rows(rid)))
+            finally:
+                restored.close()
+            self.assertEqual(storage.validate_copy(restored_db)["integrity"], "ok")
+
+    def test_restore_chain_back_to_applied_revision_makes_place_ready(self):
+        """Шаг B: цепочка возвратов R0 -> R1 -> R0 -> R1: место снова «готово» с прежним внесённым ответом
+        (снятый промежуточным возвратом ответ решения в силе не считается снятым), новый ответ его заменяет
+        со ссылкой supersedes на него."""
+        with files() as (jp, md, version):
+            source0, review0 = self.revisions(jp)
+            self.local(jp, version, "r4", option=TOT)
+            core_apply.apply_answers(jp, md)
+            source1, review1 = self.revisions(jp)
+            first = next(r["answer_id"] for r in self.rows(jp)[0]
+                         if r["place_key"] == "r4" and r["state"] == "submitted")
+            self.restore(jp, source0, review0)
+            self.assertNotIn("тот", self.texts(jp))
+            self.assertIn(first, self._withdraw_ids(self.rows(jp)[0]))
+            self.restore(jp, source1, review1)
+            self.assertIn("тот", self.texts(jp))
+            place = self.places(jp)["r4"]
+            self.assertEqual((place["state"], place["effective"]["answer_id"]), ("ready", first))
+            self.local(jp, version, "r4", option=KEEP)
+            new = max((r for r in self.rows(jp)[0] if r["place_key"] == "r4" and r["state"] == "submitted"
+                       and r["payload"].get("option") == KEEP), key=lambda r: r["seq"])
+            self.assertEqual(new["supersedes_answer_id"], first)
+            rep = core_apply.apply_answers(jp, md)
+            self.assertEqual(self.outcomes(rep)["r4"]["outcome"], "applied")
+            self.assertNotIn("тот", self.texts(jp))
+
+    def test_restore_repeat_same_operation_and_in_force_not_withdrawn(self):
+        """Шаг B: ответ решения в силе возвращаемой ревизии не снимается; повтор того же operation_id
+        возврата ничего не добавляет; FK и validate_copy копии целы."""
+        with files() as (jp, md, version):
+            self.local(jp, version, "r4", option=TOT)
+            core_apply.apply_answers(jp, md)
+            source, review = self.revisions(jp)
+            first = next(r["answer_id"] for r in self.rows(jp)[0]
+                         if r["place_key"] == "r4" and r["state"] == "submitted")
+            self.local(jp, version, "r4", option=KEEP)
+            core_apply.apply_answers(jp, md)
+            self.assertNotIn("тот", self.texts(jp))
+            store, binding = recordings.open_for_document(jp)
+            rid = binding["recording_id"]
+            expected = dict(store.db.execute(
+                "SELECT source_revision, review_revision FROM recordings WHERE recording_id=?",
+                (rid,)).fetchone())
+            args = (rid, source, review, expected, str(uuid.uuid4()),
+                    recordings.operation_context(store, "human"))
+            first_result = store.restore_with_document(*args, root_id=binding["root_id"],
+                                                       generated_at="restore-repeat")
+            second_result = store.restore_with_document(*args, root_id=binding["root_id"],
+                                                        generated_at="restore-repeat")
+            self.assertEqual(first_result, second_result)
+            recordings.materialize_recording(store, rid)
+            self.assertEqual(store.db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            copy_path = jp.parent / "copy.sqlite3"
+            store.backup(copy_path)
+            store.close()
+            self.assertIn("тот", self.texts(jp))
+            rows = self.rows(jp)[0]
+            self.assertNotIn(first, self._withdraw_ids(rows))
+            self.assertEqual(len([r for r in rows if r["payload"].get("kind") == storage.WITHDRAW_KIND]), 1)
+            place = self.places(jp)["r4"]
+            self.assertEqual((place["state"], place["effective"]["answer_id"]), ("ready", first))
+            self.assertEqual(storage.validate_copy(copy_path)["integrity"], "ok")
 
     def test_laptop_answer_same_as_waiting_cloud_confirms_it(self):
         """O373-2 (а): облако «тот» ждёт подтверждения; человек на ноутбуке отвечает так же (страница ставит метку) —

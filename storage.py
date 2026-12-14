@@ -2590,13 +2590,18 @@ class Store:
 
     def _withdraw_after_restore(self, recording_id, restored_review_revision, restored_review, operation_id, context):
         """Возврат версии (O373-1, O373-6): снимается всё, что дано или внесено после возвращаемой ревизии разбора, —
-        ответы, записанные позже её операции, и ответы, на которые ссылаются решения более поздних ревизий
-        (result_review_revision больше неё), кроме ответов решений, которые в ней в силе (restored_review — её снимок):
-        они остаются внесёнными. Строки снятия пишутся в той же транзакции, по одной на место (код места и place_uid;
-        payload kind «withdraw», answer_ids, причина «возврат версии»); ответы после возврата учитываются как обычно."""
-        since = self.db.execute(
-            "SELECT o.created_at FROM review_revisions r JOIN operations o ON o.operation_id=r.operation_id "
+        ответы, записанные позже её операции (граница — порядок rowid таблицы operations: операция ответа позже
+        операции, создавшей ревизию; операция вставляется первой в submit_review_answers, created_at — только
+        отображение, системные часы на выбор не влияют), и ответы, на которые ссылаются решения более поздних
+        ревизий (result_review_revision больше неё), кроме ответов решений, которые в ней в силе (restored_review —
+        её снимок): они остаются внесёнными. Строки снятия пишутся в той же транзакции, по одной на место (код места
+        и place_uid; payload kind «withdraw», answer_ids, причина «возврат версии»); ответы после возврата
+        учитываются как обычно."""
+        boundary = self.db.execute(
+            "SELECT o.rowid FROM review_revisions r JOIN operations o ON o.operation_id=r.operation_id "
             "WHERE r.recording_id=? AND r.revision=?", (recording_id, restored_review_revision)).fetchone()[0]
+        operation_rowids = {row["operation_id"]: row["rowid"] for row in self.db.execute(
+            "SELECT rowid, operation_id FROM operations")}
         in_force = set((((restored_review.get("undo") or {}).get("review_pack") or {}).get("in_force") or {}).values())
         later, kept = set(), set()
         for d in self.review_decision_rows(recording_id):
@@ -2611,7 +2616,8 @@ class Store:
         for r in rows:
             if (r["state"] == "submitted" and r["answer_id"] not in gone | kept
                     and r["payload"].get("kind") != WITHDRAW_KIND
-                    and (r["created_at"] > since or r["answer_id"] in later)):
+                    and ((operation_rowids.get(r["operation_id"]) or 0) > boundary
+                         or r["answer_id"] in later)):
                 places.setdefault((r["place_key"], r["place_uid"]), []).append(r)
         seq = self._next_review_seq(recording_id)
         for (key, uid), items in sorted(places.items()):

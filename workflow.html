@@ -396,6 +396,103 @@ async function repairQuotes(c, host, opener) {
   host.appendChild(box);
 }
 
+function fmtClipTime(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n.toFixed(2) : String(value ?? "");
+}
+
+function conspectAudioPartLabel(place, part) {
+  if (part && part.kind === "also") return "См. также";
+  return place && place.kind === "quote" ? "Часть цитаты" : "Основной отрезок";
+}
+
+async function playConspectAudio(place, host, button) {
+  if (button) button.disabled = true;
+  const note = document.createElement("p");
+  note.className = "muted";
+  note.textContent = "Готовим звук…";
+  host.innerHTML = "";
+  host.appendChild(note);
+  const body = {conspect_id: place.conspect_id, conspect_revision: place.conspect_revision};
+  if (place.kind === "quote") body.quote_id = place.quote_id; else body.section_index = place.section_index;
+  try {
+    const prepared = await post("api/conspect-audio/prepare", body);
+    host.innerHTML = "";
+    for (const part of prepared.parts || []) {
+      const line = document.createElement("p");
+      line.textContent = `${conspectAudioPartLabel(place, part)}: ${part.text || ""}` +
+        ` — ${fmtClipTime(part.clip_t1)}–${fmtClipTime(part.clip_t2)} с (клип округлён до 0,01 с)`;
+      const player = document.createElement("audio");
+      player.controls = true;
+      player.src = `api/conspect-audio/clip?token=${encodeURIComponent(prepared.token)}&part=${part.index}`;
+      host.append(line, player);
+    }
+    if (!(prepared.parts || []).length) host.appendChild(note);
+  } catch (ex) {
+    const line = document.createElement("p");
+    line.className = "bad";
+    line.textContent = "Не удалось приготовить звук: " + ex.message;
+    host.appendChild(line);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function renderConspectAudio(host, c) {
+  if (c.audio_places_error) {
+    const line = document.createElement("p");
+    line.className = "bad";
+    line.textContent = "Места для прослушивания недоступны: " +
+      (c.audio_places_error.message || c.audio_places_error.code || "не удалось прочитать свёртку");
+    host.appendChild(line);
+  }
+  const places = c.audio_places || [];
+  if (!places.length) return;
+  const intro = document.createElement("p");
+  intro.className = "muted";
+  intro.textContent = "Прослушивание мест свёртки: привязка — к ревизии свёртки и словам её исходной " +
+    "ревизии стенограммы, а не к абзацам выше; границы клипа округляются до 0,01 с.";
+  host.appendChild(intro);
+  for (const place of places) {
+    const box = document.createElement("div");
+    box.className = "conspect-audio-place";
+    const head = document.createElement("p");
+    head.textContent = (place.kind === "quote" ? "Цитата" : `Раздел ${(place.section_index ?? 0) + 1}`) +
+      (place.title ? `: ${place.title}` : "") +
+      ` · по стенограмме ревизии ${place.source_revision} · ревизия свёртки ${place.conspect_revision}`;
+    box.appendChild(head);
+    for (const part of place.parts || []) {
+      const line = document.createElement("p");
+      line.textContent = `${conspectAudioPartLabel(place, part)}: ${part.text || ""}` +
+        ` — слова ${fmtClipTime(part.t1)}–${fmtClipTime(part.t2)} с, клип ${fmtClipTime(part.clip_t1)}–${fmtClipTime(part.clip_t2)} с (округление до 0,01 с)`;
+      box.appendChild(line);
+    }
+    for (const warn of place.warnings || []) {
+      const line = document.createElement("p");
+      line.className = "warn";
+      const between = (warn.intervening_words || []).map(item => item.w).filter(Boolean);
+      line.textContent = "Слова не идут подряд в исходной ревизии: звук будет отдельными клипами по частям" +
+        (between.length ? `; между частями — «${between.join(" ")}»` : "") + " (охватывающий отрезок не строится).";
+      box.appendChild(line);
+    }
+    const audioHost = document.createElement("div");
+    if (place.completeness === "complete") {
+      const button = document.createElement("button");
+      button.textContent = "Прослушать";
+      button.onclick = () => playConspectAudio(place, audioHost, button);
+      box.appendChild(button);
+    } else {
+      const line = document.createElement("p");
+      line.className = "muted";
+      line.textContent = "Прослушивание недоступно: " +
+        ((place.error && place.error.message) || place.completeness || "место неполно") + ".";
+      box.appendChild(line);
+    }
+    box.appendChild(audioHost);
+    host.appendChild(box);
+  }
+}
+
 async function loadConspects() {
   const root = $("conspects");
   try {
@@ -440,6 +537,7 @@ async function loadConspects() {
         p.textContent = s.text || "";
         div.appendChild(p);
       }
+      renderConspectAudio(div, c);
       root.appendChild(div);
     }
   } catch (ex) { root.innerHTML = `<p class="bad">${esc(ex.message)}</p>`; }

@@ -318,9 +318,16 @@ def workflow_repair_quotes(request_id, *, via, snapshot=None, allow_cloud_model=
 
 
 def recording_conspects(recording_id):
-    """Конспекты записи для локального экрана: имя, ревизии, разделы и пути файлов."""
+    """Конспекты записи для локального экрана: имя, ревизии, разделы и пути файлов.
+
+    `audio_places` — места свёртки для прослушивания из
+    `conspect_audio.preview_places_for_payload` по явной ревизии свёртки (`conspect_revision`):
+    селекторы привязаны к ней и к
+    `payload.evidence`/`payload.quotes`, а не к экранным абзацам из `sections`."""
+    import conspect_audio
     import core_conflicts
     import recordings
+    import storage
     store = recordings.open_store()
     try:
         store.current_identity()
@@ -343,9 +350,21 @@ def recording_conspects(recording_id):
                                                                 case_cache))
                      for loc in locations} if root else {}
             shown = _conspect_screen_text(item["payload"], data_of)
+            try:
+                audio_places = conspect_audio.preview_places_for_payload(
+                    item["payload"], recording_id, item["source_revision"],
+                    conspect_id=item["conspect_id"],
+                    conspect_revision=int(item["current_revision"]), store=store)["places"]
+                audio_places_error = None
+            except (conspect_audio.ResolveError, KeyError, ValueError, TypeError, OSError,
+                    AttributeError, storage.StorageError) as ex:
+                audio_places, audio_places_error = [], {
+                    "code": getattr(ex, "code", "audio_preview_failed"), "message": str(ex)}
             result.append({"conspect_id": item["conspect_id"], "name": item["name"],
                            "current_revision": item["current_revision"],
+                           "conspect_revision": item["current_revision"],
                            "source_revision": item["source_revision"],
+                           "audio_places": audio_places, "audio_places_error": audio_places_error,
                            "header": shown[0], "sections": shown[1],
                            "quote_repair": (None if quote_repair_view(item["payload"]) is None else
                                             {**quote_repair_view(item["payload"]),

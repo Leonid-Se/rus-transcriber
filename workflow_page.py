@@ -1,7 +1,8 @@
 """Локальный экран обработки записи: запуск, состояние и результат без терминала.
 
 Отдаёт workflow.html на секретном адресе (только 127.0.0.1) и принимает запросы к core.py:
-запуск обработки, состояние и готовность, чтение стенограммы и конспектов, добровольные
+запуск обработки, состояние и готовность, чтение стенограммы и конспектов (места свёртки
+с прослушиванием по исходной ревизии — `api/conspect-audio/prepare` и `.../clip`), добровольные
 уточнения, история ревизий с просмотром старой версии и возвратом как текущей, общий список
 конфликтов файлов, изменённых вне программы (скачивание копии человека, сравнение и явная
 замена файла версией программы после показа; правка в стенограмму не переносится), резерв
@@ -10,6 +11,7 @@
     python workflow_page.py [--port 8766] [--hours 6]
 """
 import argparse
+import contextlib
 import html as html_lib
 import json
 import mimetypes
@@ -42,6 +44,7 @@ MAX_DRAIN_BYTES = 1024 * 1024   # отказанное тело до этого 
 CLOUD_TICKET_TTL = 30 * 60      # секунд: билет вопроса об облачной папке (БД-8б (а))
 CLOUD_TICKETS_MAX = 64
 DRAIN_TIMEOUT = 2               # секунд на всё такое дочитывание вместе (общий срок, а не на одно чтение)
+CONSPECT_CLIP_TOKEN_TTL = 10 * 60   # секунд: непрозрачный токен ссылки на звук свёртки (шаг D2)
 # Тот же приём — в review_page.py (там свои копии констант и _refuse): правя один, смотри и другой.
 
 
@@ -255,6 +258,41 @@ def make_server(port):
         with tickets_lock:
             return cloud_tickets.pop(str(ticket or ""), None)
 
+    clip_tokens = {}            # шаг D2: непрозрачный токен звука свёртки → только селекторы места; путь браузер не задаёт
+    clip_tokens_lock = threading.Lock()
+
+    def _issue_clip_token(selector):
+        now = time.monotonic()
+        token = secrets.token_urlsafe(24)
+        with clip_tokens_lock:
+            for key in [k for k, t in clip_tokens.items() if t["expires"] < now]:
+                clip_tokens.pop(key, None)
+            clip_tokens[token] = {**selector, "expires": now + CONSPECT_CLIP_TOKEN_TTL}
+        return token
+
+    def _clip_token(token):
+        with clip_tokens_lock:
+            entry = clip_tokens.get(str(token or ""))
+            if entry is not None and entry["expires"] < time.monotonic():
+                clip_tokens.pop(str(token), None)
+                return None
+            return dict(entry) if entry is not None else None
+
+    def _conspect_audio_selector(body):
+        """Селекторы из тела запроса; лишнее поле (путь, токен, время) — отказ до чтения базы."""
+        if set(body) - {"conspect_id", "conspect_revision", "section_index", "quote_id"}:
+            raise ValueError("запрос звука свёртки принимает только селекторы места, без путей")
+        conspect_id = body.get("conspect_id")
+        if not isinstance(conspect_id, str) or not conspect_id:
+            raise ValueError("нужен conspect_id свёртки")
+        if type(body.get("conspect_revision")) is not int:
+            raise ValueError("нужна целая conspect_revision")
+        section_index, quote_id = body.get("section_index"), body.get("quote_id")
+        if (section_index is None) == (quote_id is None):
+            raise ValueError("нужен ровно один селектор: section_index или quote_id")
+        return {"conspect_id": conspect_id, "conspect_revision": body["conspect_revision"],
+                "section_index": section_index, "quote_id": quote_id}
+
     class H(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             # URL содержит секрет сессии: не записывать запрос целиком в журнал.
@@ -376,6 +414,29 @@ def make_server(port):
                 if u == "api/conspects":
                     recording_id = q.get("recording_id", "")
                     return self._send(200, {"conspects": core.recording_conspects(recording_id)})
+                if u == "api/conspect-audio/clip":
+                    # D2: токен ведёт только к селекторам в памяти сервера; клип строится свежим
+                    # resolve в каталоге одного запроса и убирается после ответа (clip_request).
+                    import conspect_audio
+                    import recordings
+                    entry = _clip_token(q.get("token", ""))
+                    if entry is None:
+                        return self._send(404, {"error": "ссылка на звук неверна или истекла: нажмите «Прослушать» ещё раз"})
+                    if not q.get("part", "").isdecimal():
+                        return self._send(400, {"error": "неверный номер части звука"})
+                    part = int(q["part"])
+                    try:
+                        with contextlib.closing(recordings.open_store(readonly=True)) as store, \
+                                conspect_audio.clip_request(
+                                    store, entry["conspect_id"], entry["conspect_revision"],
+                                    section_index=entry["section_index"],
+                                    quote_id=entry["quote_id"]) as built:
+                            if part >= len(built["clips"]):
+                                return self._send(404, {"error": "такой части звука нет"})
+                            data = Path(built["clips"][part]["path"]).read_bytes()
+                    except conspect_audio.ResolveError as ex:
+                        return self._send(400, {"error": ex.message, "code": ex.code})
+                    return self._send(200, data, "audio/mpeg")
                 if u == "api/history":
                     kind = q.get("kind", "transcript")
                     return self._send(200, {"revisions": core.recording_revisions(
@@ -524,6 +585,36 @@ def make_server(port):
                         return self._send(400, {"error": "Нет снимка того, что уйдёт в облако: откройте окно заново."})
                     return self._send(200, core.workflow_repair_quotes(
                         str(snapshot.get("request_id", "")), via="screen", snapshot=snapshot, allow_cloud_model=True))
+                if u == "api/conspect-audio/prepare":
+                    # D2: свежий resolve по явной ревизии свёртки; ответ — непрозрачный токен и
+                    # метаданные частей без пути к аудио. Токен хранит только селекторы.
+                    import conspect_audio
+                    import recordings
+                    selector = _conspect_audio_selector(body)
+                    try:
+                        with contextlib.closing(recordings.open_store(readonly=True)) as store:
+                            resolved = conspect_audio.resolve(
+                                store, selector["conspect_id"], selector["conspect_revision"],
+                                section_index=selector["section_index"],
+                                quote_id=selector["quote_id"])
+                    except conspect_audio.ResolveError as ex:
+                        return self._send(400, {"error": ex.message, "code": ex.code,
+                                                "completeness": "incomplete",
+                                                "missing_word_ids": ex.missing_word_ids,
+                                                "duplicate_word_ids": ex.duplicate_word_ids,
+                                                "invalid_word_ids": ex.invalid_word_ids})
+                    return self._send(200, {
+                        "token": _issue_clip_token(selector),
+                        "completeness": resolved["completeness"],
+                        "source_revision": resolved["source_revision"],
+                        "conspect_revision": resolved["conspect_revision"],
+                        "conspect_id": resolved["conspect_id"],
+                        "text": resolved["text"], "warnings": resolved["warnings"],
+                        "parts": [{"index": part["index"], "kind": part["kind"],
+                                   "also_index": part["also_index"], "text": part["text"],
+                                   "word_ids": part["word_ids"], "t1": part["t1"], "t2": part["t2"],
+                                   "clip_t1": part["clip_t1"], "clip_t2": part["clip_t2"]}
+                                  for part in resolved["parts"]]})
                 if u == "api/restore/prepare":
                     return self._send(200, core.prepare_restore_snapshot(
                         str(body.get("recording_id", "")), int(body.get("source_revision", 0)),

@@ -11,14 +11,19 @@
 `review_pack.cut_clip` (он округляет границы до 0,01 с), через временный файл
 с атомарной публикацией; повтор не меняет базу, аудио и документы.
 
-Селекторы: `section_index` — `payload.evidence[index]["evidence"]`,
+Селекторы: `section_index` — `payload.evidence[index]["evidence"]` плюс
+каждая отсылка `also` раздела отдельным списком слов,
 `quote_id` — ключ `payload.quotes`, диапазоны строятся отдельно по каждой
-части цитаты. Для раздела один охватывающий диапазон может включать чужие
-слова — об этом говорит предупреждение `noncontiguous_words`.
+части цитаты. Слова одного списка, идущие в исходной ревизии не подряд,
+режутся отдельными клипами по связным частям — об этом говорит
+предупреждение `noncontiguous_words`; `completeness: "complete"` означает,
+что разрешены все выбранные слова, включая `also`.
 """
+import contextlib
 import hashlib
 import math
 import os
+import shutil
 import sqlite3
 import tempfile
 import uuid
@@ -58,6 +63,11 @@ def _check_arguments(conspect_revision, section_index, quote_id):
         raise ResolveError("invalid_selector", "section_index должен быть индексом от 0")
     if quote_id is not None and (not isinstance(quote_id, str) or not quote_id):
         raise ResolveError("invalid_selector", "quote_id должен быть непустой строкой")
+
+
+def _rounded(seconds):
+    """Время клипа, как его нарезает `cut_clip`: форматирование до 0,01 с."""
+    return float(f"{seconds:.2f}")
 
 
 def _load_conspect(store, conspect_id, conspect_revision):
@@ -125,8 +135,9 @@ def _word_index(payload):
     return index, order, duplicates
 
 
-def _selected_word_lists(payload, section_index, quote_id):
-    """Списки word_id по частям: раздел — одна часть, цитата — по части на элемент."""
+def _selected_source_parts(payload, section_index, quote_id):
+    """Исходные части выбора: раздел — основное evidence и каждая отсылка also,
+    цитата — по части на элемент `parts`. Вид части хранится в её словаре."""
     if section_index is not None:
         evidence = payload.get("evidence")
         if not isinstance(evidence, list):
@@ -139,7 +150,18 @@ def _selected_word_lists(payload, section_index, quote_id):
             raise ResolveError("evidence_missing", f"у раздела {section_index} нет списка слов")
         if not word_ids:
             raise ResolveError("evidence_empty", f"раздел {section_index} не ссылается ни на одно слово")
-        return [list(word_ids)]
+        source_parts = [{"kind": "evidence", "also_index": None, "word_ids": list(word_ids)}]
+        also = section.get("also") if isinstance(section, dict) else None
+        if also is not None:
+            if not isinstance(also, list):
+                raise ResolveError("also_malformed", f"у раздела {section_index} отсылки also не списком")
+            for also_index, also_ids in enumerate(also):
+                if not isinstance(also_ids, list) or not also_ids:
+                    raise ResolveError("also_malformed",
+                                       f"отсылка also №{also_index} раздела {section_index} без списка слов")
+                source_parts.append({"kind": "also", "also_index": also_index,
+                                     "word_ids": list(also_ids)})
+        return source_parts
     quotes = payload.get("quotes")
     if not isinstance(quotes, dict) or quote_id not in quotes:
         unlinked = payload.get("unlinked") or []
@@ -151,14 +173,56 @@ def _selected_word_lists(payload, section_index, quote_id):
     parts = quote.get("parts") if isinstance(quote, dict) else None
     if not isinstance(parts, list) or not parts:
         raise ResolveError("quote_unlinked", f"цитата {quote_id} не привязана к словам")
-    word_lists = []
+    source_parts = []
     for part in parts:
         word_ids = part.get("word_ids") if isinstance(part, dict) else None
         if not isinstance(word_ids, list) or not word_ids:
             raise ResolveError("quote_unlinked",
                                f"часть цитаты {quote_id} не привязана к словам по ID")
-        word_lists.append(list(word_ids))
-    return word_lists
+        source_parts.append({"kind": "quote", "also_index": None, "word_ids": list(word_ids)})
+    return source_parts
+
+
+def _split_runs(word_ids, order):
+    """Связные отрезки списка по порядку слов снимка: разрыв — где следующее слово не идёт сразу за предыдущим."""
+    runs = [[word_ids[0]]]
+    for word_id in word_ids[1:]:
+        if order[word_id] == order[runs[-1][-1]] + 1:
+            runs[-1].append(word_id)
+        else:
+            runs.append([word_id])
+    return runs
+
+
+def _build_parts(source_parts, index, order):
+    """Диапазоны клипов: один на связный отрезок каждой исходной части, с предупреждениями о разрывах."""
+    by_position = {position: word_id for word_id, position in order.items()}
+    parts, warnings = [], []
+    for source_index, source in enumerate(source_parts):
+        runs = _split_runs(source["word_ids"], order)
+        positions = sorted(order[word_id] for word_id in source["word_ids"])
+        selected = set(source["word_ids"])
+        intervening_ids = [by_position[position] for position in range(positions[0], positions[-1] + 1)
+                           if position in by_position and by_position[position] not in selected]
+        if len(runs) > 1 or intervening_ids:
+            warnings.append({"code": "noncontiguous_words", "kind": source["kind"],
+                             "also_index": source["also_index"], "source_index": source_index,
+                             "word_ids": list(source["word_ids"]),
+                             "intervening_word_ids": intervening_ids,
+                             "intervening_words": [{"word_id": word_id, "w": index[word_id]["w"]}
+                                                    for word_id in intervening_ids],
+                             "part_indices": list(range(len(parts), len(parts) + len(runs)))})
+        for run in runs:
+            words = [{"word_id": word_id, "w": index[word_id]["w"],
+                      "s": float(index[word_id]["s"]), "e": float(index[word_id]["e"])} for word_id in run]
+            t1 = min(item["s"] for item in words)
+            t2 = max(item["e"] for item in words)
+            parts.append({"index": len(parts), "kind": source["kind"],
+                          "also_index": source["also_index"], "source_index": source_index,
+                          "word_ids": list(run), "words": words,
+                          "text": " ".join(item["w"] for item in words),
+                          "t1": t1, "t2": t2, "clip_t1": _rounded(t1), "clip_t2": _rounded(t2)})
+    return parts, warnings
 
 
 def _valid_word(word):
@@ -253,8 +317,9 @@ def _current_audio(store, recording_id, source_payload):
 def resolve(store, conspect_id, conspect_revision, *, section_index=None, quote_id=None):
     """Строго разрешить место свёртки в слова исходной ревизии и проверенное аудио.
 
-    Успех — словарь с `word_ids`/`words`/`parts` (диапазон по каждой части),
-    охватывающим `t1`/`t2`, текущими `audio_root_id`/`audio_relative`/`audio_path`,
+    Успех — словарь с `word_ids`/`words`/`parts` (диапазон и округлённое время
+    клипа по каждой связной части, включая `also`), охватывающим `t1`/`t2`,
+    текущими `audio_root_id`/`audio_relative`/`audio_path`,
     `completeness: "complete"` и предупреждениями. Отказ — `ResolveError`.
     """
     _check_arguments(conspect_revision, section_index, quote_id)
@@ -262,33 +327,140 @@ def resolve(store, conspect_id, conspect_revision, *, section_index=None, quote_
         store, conspect_id, conspect_revision)
     source_payload = _load_source(store, recording_id, source_revision)
     index, order, source_duplicates = _word_index(source_payload)
-    word_lists = _selected_word_lists(payload, section_index, quote_id)
-    _resolve_words(word_lists, index, source_duplicates)
+    source_parts = _selected_source_parts(payload, section_index, quote_id)
+    _resolve_words([part["word_ids"] for part in source_parts], index, source_duplicates)
     audio = _current_audio(store, recording_id, source_payload)
 
-    parts, flat_words, warnings = [], [], []
-    for part_index, word_ids in enumerate(word_lists):
-        words = [{"word_id": word_id, "w": index[word_id]["w"],
-                  "s": float(index[word_id]["s"]), "e": float(index[word_id]["e"])}
-                 for word_id in word_ids]
-        flat_words.extend(words)
-        part = {"index": part_index, "word_ids": list(word_ids), "words": words,
-                "t1": min(item["s"] for item in words), "t2": max(item["e"] for item in words)}
-        parts.append(part)
-        positions = sorted(order[word_id] for word_id in word_ids)
-        if positions != list(range(positions[0], positions[-1] + 1)):
-            selected = set(word_ids)
-            intervening = [word_id for word_id, position in sorted(order.items(), key=lambda item: item[1])
-                           if positions[0] <= position <= positions[-1] and word_id not in selected]
-            warnings.append({"code": "noncontiguous_words", "part_index": part_index,
-                             "word_ids": list(word_ids), "intervening_word_ids": intervening})
+    parts, warnings = _build_parts(source_parts, index, order)
+    flat_words = [word for part in parts for word in part["words"]]
     return {"conspect_id": conspect_id, "conspect_revision": conspect_revision,
             "recording_id": recording_id, "source_revision": source_revision,
             "section_index": section_index, "quote_id": quote_id,
             "word_ids": [item["word_id"] for item in flat_words], "words": flat_words,
+            "also_word_ids": [word_id for part in source_parts if part["kind"] == "also"
+                              for word_id in part["word_ids"]],
             "text": " ".join(item["w"] for item in flat_words), "parts": parts,
             "t1": min(part["t1"] for part in parts), "t2": max(part["t2"] for part in parts),
             **audio, "completeness": "complete", "warnings": warnings}
+
+
+def preview_places(store, conspect_id, conspect_revision):
+    """Места свёртки для экрана одной явной ревизии: разделы и цитаты с селекторами.
+
+    Селектор места — (`conspect_id`, `conspect_revision`, `section_index` или
+    `quote_id`); индекс места в `payload.evidence`/ключах `payload.quotes`, а не
+    номер экранного абзаца. Каждое место помечено `complete`, только если все
+    его слова (включая `also`) есть в исходной ревизии и аудио по текущему
+    месту совпало по отпечатку; иначе `incomplete` с причиной отказа — экран
+    такое место показывает без кнопки звука. Пути аудио в предпросмотр не
+    попадают. Не найденная или повреждённая свёртка — `ResolveError` вызывающему.
+    """
+    if type(conspect_revision) is not int or conspect_revision < 1:
+        raise ResolveError("invalid_request", "ревизия свёртки должна быть целым номером от 1")
+    _conspect, payload, recording_id, source_revision = _load_conspect(
+        store, conspect_id, conspect_revision)
+    return _preview_places(payload, recording_id, source_revision, conspect_id,
+                           conspect_revision, store)
+
+
+def preview_places_for_payload(payload, recording_id, source_revision, *, conspect_id,
+                               conspect_revision, store):
+    """Предпросмотр по уже загруженному payload свёртки (список конспектов экрана).
+
+    Свёртка второй раз не читается; расхождение payload с заданными записью и
+    исходной ревизией — тот же отказ метаданных, что в `resolve`.
+    """
+    if type(conspect_revision) is not int or conspect_revision < 1:
+        raise ResolveError("invalid_request", "ревизия свёртки должна быть целым номером от 1")
+    if not isinstance(payload, dict):
+        raise ResolveError("conspect_damaged", "содержимое свёртки повреждено")
+    if payload.get("recording_id") not in (None, recording_id) \
+            or payload.get("source_revision") not in (None, source_revision):
+        raise ResolveError("conspect_metadata_mismatch",
+                           "метаданные свёртки не совпадают с её содержимым")
+    return _preview_places(payload, recording_id, source_revision, conspect_id,
+                           conspect_revision, store)
+
+
+def _preview_places(payload, recording_id, source_revision, conspect_id, conspect_revision, store):
+    if not ((isinstance(payload.get("evidence"), list) and payload["evidence"])
+            or (isinstance(payload.get("quotes"), dict) and payload["quotes"])
+            or (isinstance(payload.get("unlinked"), list) and payload["unlinked"])):
+        return {"conspect_id": conspect_id, "conspect_revision": conspect_revision,
+                "recording_id": recording_id, "source_revision": source_revision, "places": []}
+    index = order = source_duplicates = None
+    blocked = None
+    try:
+        source_payload = _load_source(store, recording_id, source_revision)
+        index, order, source_duplicates = _word_index(source_payload)
+    except ResolveError as exc:
+        blocked = exc
+        source_payload = None
+    if blocked is None:
+        try:
+            _current_audio(store, recording_id, source_payload)
+        except ResolveError as exc:
+            blocked = exc
+
+    def place(kind, title, **selector):
+        result = {"kind": kind, "title": title, "conspect_id": conspect_id,
+                  "conspect_revision": conspect_revision, "source_revision": source_revision,
+                  "section_index": selector.get("section_index"), "quote_id": selector.get("quote_id"),
+                  "completeness": "incomplete", "error": None, "parts": [], "words": [],
+                  "text": "", "warnings": []}
+        if blocked is not None and index is None:
+            result["error"] = blocked.to_dict()
+            return result
+        try:
+            source_parts = _selected_source_parts(payload, section_index=selector.get("section_index"),
+                                                  quote_id=selector.get("quote_id"))
+            _resolve_words([part["word_ids"] for part in source_parts], index, source_duplicates)
+        except ResolveError as exc:
+            result["error"] = exc.to_dict()
+            return result
+        parts, warnings = _build_parts(source_parts, index, order)
+        result["parts"] = parts
+        result["words"] = [word for part in parts for word in part["words"]]
+        result["text"] = " ".join(word["w"] for word in result["words"])
+        result["warnings"] = warnings
+        if blocked is not None:
+            result["error"] = blocked.to_dict()
+        else:
+            result["completeness"] = "complete"
+        return result
+
+    places = []
+    evidence = payload.get("evidence")
+    if isinstance(evidence, list):
+        for section_index, section in enumerate(evidence):
+            title = section.get("text") if isinstance(section, dict) else None
+            places.append(place("section", title if isinstance(title, str) else "",
+                                section_index=section_index))
+    quotes = payload.get("quotes")
+    seen_quotes = set()
+    if isinstance(quotes, dict):
+        for quote_id, quote in quotes.items():
+            seen_quotes.add(str(quote_id))
+            title = ""
+            if isinstance(quote, dict):
+                for key in ("author", "base"):
+                    if isinstance(quote.get(key), str) and quote[key]:
+                        title = quote[key]
+                        break
+            places.append(place("quote", title, quote_id=str(quote_id)))
+    unlinked = payload.get("unlinked")
+    if isinstance(unlinked, list):
+        for item in unlinked:
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue
+            quote_id = str(item["id"])
+            if quote_id in seen_quotes:
+                continue
+            seen_quotes.add(quote_id)
+            title = item.get("quote") if isinstance(item.get("quote"), str) else ""
+            places.append(place("quote", title, quote_id=quote_id))
+    return {"conspect_id": conspect_id, "conspect_revision": conspect_revision,
+            "recording_id": recording_id, "source_revision": source_revision, "places": places}
 
 
 def _remove(paths):
@@ -332,10 +504,29 @@ def build_clip(store, conspect_id, conspect_revision, *, section_index=None, quo
         for part, temporary in zip(resolved["parts"], temporaries):
             published = directory / f"conspect-clip-{uuid.uuid4().hex}.mp3"
             os.replace(temporary, published)
-            clips.append({"part_index": part["index"], "t1": part["t1"], "t2": part["t2"],
+            clips.append({"part_index": part["index"], "kind": part["kind"],
+                          "also_index": part["also_index"], "t1": part["t1"], "t2": part["t2"],
+                          "clip_t1": part["clip_t1"], "clip_t2": part["clip_t2"],
                           "path": str(published)})
     except OSError as exc:
         _remove(temporaries)
         _remove([item["path"] for item in clips])
         raise ResolveError("clip_failed", f"публикация клипа не выполнена: {exc}") from exc
     return {"resolved": resolved, "clips": clips}
+
+
+@contextlib.contextmanager
+def clip_request(store, conspect_id, conspect_revision, *, section_index=None, quote_id=None,
+                 cut_clip=None):
+    """Один запрос звука: свой временный каталог клипов и уборка в конце блока.
+
+    Внутри блока файлы клипов из `build_clip` читаемы; после блока каталог
+    запроса удалён целиком, в том числе при отказе и ошибке чтения. Параллельные
+    запросы получают разные каталоги (`tempfile.mkdtemp`) и не пересекаются.
+    """
+    directory = Path(tempfile.mkdtemp(prefix="conspect-audio-request-"))
+    try:
+        yield build_clip(store, conspect_id, conspect_revision, section_index=section_index,
+                         quote_id=quote_id, out_dir=directory, cut_clip=cut_clip)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)

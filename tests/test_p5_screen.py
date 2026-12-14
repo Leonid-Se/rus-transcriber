@@ -194,6 +194,14 @@ class P5ServiceTests(unittest.TestCase):
                          [{"text": "[00:00:00]\nПервый раздел."}, {"text": "[00:00:01]\nВторой раздел."}])
         self.assertEqual(by_name["old-sections"]["sections"], [{"text": "Старый раздел."}])
         self.assertEqual(by_name["no-sections"]["sections"], [])
+        # D2: места прослушивания привязаны к ревизии свёртки и индексам evidence, не к абзацам выше
+        workflow_conspect = by_name["workflow-" + request]
+        self.assertEqual(workflow_conspect["conspect_revision"], workflow_conspect["current_revision"])
+        audio_sections = [place for place in workflow_conspect["audio_places"] if place["kind"] == "section"]
+        self.assertEqual([place["section_index"] for place in audio_sections], [0, 1])
+        self.assertTrue(all(place["source_revision"] == task["source_revision"]
+                            for place in workflow_conspect["audio_places"]))
+        self.assertNotIn("audio_path", json.dumps(workflow_conspect["audio_places"], ensure_ascii=False))
 
     def test_conflict_preview_shows_preserved_bytes(self):
         ident, root_id, doc_paths = self.make_recording()
@@ -619,6 +627,13 @@ class P5ScreenHTTPTests(unittest.TestCase):
             seconds = time.time() - started
         self.assertGreaterEqual(seconds, workflow_page.DRAIN_TIMEOUT - 0.5)
         self.assertLess(seconds, workflow_page.DRAIN_TIMEOUT + 1.5)
+
+    def test_conspect_audio_route_is_on_page(self):
+        status, html = self.get("")
+        self.assertEqual(status, 200)
+        for needle in ("api/conspect-audio/prepare", "api/conspect-audio/clip", "Прослушать",
+                       'place.completeness === "complete"', "округление до 0,01 с"):
+            self.assertIn(needle, html)
 
     def test_page_and_api_flows(self):
         status, html = self.get("")

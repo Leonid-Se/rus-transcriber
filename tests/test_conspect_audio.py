@@ -276,6 +276,98 @@ class ResolveOnRealStoreTests(ConspectAudioCase):
         self.assertEqual(result["warnings"][0]["code"], "noncontiguous_words")
         self.assertEqual(result["warnings"][0]["intervening_word_ids"], ["w2", "w4"])
 
+    def test_section_also_parts_are_resolved_and_clipped_separately(self):
+        self.create_recording()
+        payload = self.conspect_payload(
+            evidence=[{"text": "x", "evidence": ["w1", "w2"], "also": [["w4", "w5"]]}])
+        conspect_id = self.save_conspect(payload)
+        result = conspect_audio.resolve(self.store, conspect_id, 1, section_index=0)
+        self.assertEqual([(part["kind"], part["also_index"], part["word_ids"]) for part in result["parts"]],
+                         [("evidence", None, ["w1", "w2"]), ("also", 0, ["w4", "w5"])])
+        self.assertEqual(result["also_word_ids"], ["w4", "w5"])
+        self.assertEqual(result["completeness"], "complete")
+        calls = []
+        built = conspect_audio.build_clip(self.store, conspect_id, 1, section_index=0,
+                                          out_dir=self.base / "clips", cut_clip=self.backend(calls))
+        self.assertEqual([(item["kind"], item["also_index"], item["t1"], item["t2"])
+                          for item in built["clips"]],
+                         [("evidence", None, 0.10, 0.80), ("also", 0, 1.30, 2.00)])
+        self.assertEqual(len(calls), 2)
+
+    def test_section_also_missing_word_refuses_whole_place_and_no_clip(self):
+        self.create_recording()
+        payload = self.conspect_payload(
+            evidence=[{"text": "x", "evidence": ["w1", "w2"], "also": [["w4", "nope-also"]]}])
+        conspect_id = self.save_conspect(payload)
+        with self.assertRaises(conspect_audio.ResolveError) as raised:
+            conspect_audio.resolve(self.store, conspect_id, 1, section_index=0)
+        self.assertEqual(raised.exception.code, "word_not_found")
+        self.assertEqual(raised.exception.missing_word_ids, ["nope-also"])
+        calls = []
+        with self.assertRaises(conspect_audio.ResolveError):
+            conspect_audio.build_clip(self.store, conspect_id, 1, section_index=0,
+                                      out_dir=self.base / "clips", cut_clip=self.backend(calls))
+        self.assertEqual(calls, [])
+
+    def test_noncontiguous_section_words_are_separate_clips_with_warning(self):
+        self.create_recording()
+        payload = self.conspect_payload(evidence=[{"text": "x", "evidence": ["w1", "w3", "w5"]}])
+        conspect_id = self.save_conspect(payload)
+        result = conspect_audio.resolve(self.store, conspect_id, 1, section_index=0)
+        self.assertEqual([part["word_ids"] for part in result["parts"]], [["w1"], ["w3"], ["w5"]])
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertEqual(result["warnings"][0]["intervening_word_ids"], ["w2", "w4"])
+        self.assertEqual(result["warnings"][0]["part_indices"], [0, 1, 2])
+        calls = []
+        built = conspect_audio.build_clip(self.store, conspect_id, 1, section_index=0,
+                                          out_dir=self.base / "clips", cut_clip=self.backend(calls))
+        self.assertEqual([(item["t1"], item["t2"]) for item in built["clips"]],
+                         [(0.10, 0.40), (0.90, 1.20), (1.70, 2.00)])
+        self.assertEqual(len(calls), 3)
+
+    def test_clip_times_are_rounded_to_hundredths_in_parts_and_clips(self):
+        words = [word("w1", "один", 0.126, 0.404), word("w2", "два", 0.504, 0.876),
+                 word("w3", "три", 1.90, 2.20)]
+        self.create_recording(words)
+        payload = self.conspect_payload(evidence=[{"text": "x", "evidence": ["w1", "w2"]}])
+        conspect_id = self.save_conspect(payload)
+        built = conspect_audio.build_clip(self.store, conspect_id, 1, section_index=0,
+                                          out_dir=self.base / "clips", cut_clip=self.backend([]))
+        part = built["resolved"]["parts"][0]
+        self.assertEqual((part["t1"], part["t2"]), (0.126, 0.876))
+        self.assertEqual((part["clip_t1"], part["clip_t2"]), (0.13, 0.88))
+        self.assertEqual((built["clips"][0]["clip_t1"], built["clips"][0]["clip_t2"]), (0.13, 0.88))
+
+    def test_clip_request_uses_own_directory_and_cleans_up(self):
+        self.create_recording()
+        conspect_id = self.save_conspect(self.conspect_payload())
+        with conspect_audio.clip_request(self.store, conspect_id, 1, section_index=0,
+                                         cut_clip=self.backend([])) as built:
+            directory = Path(built["clips"][0]["path"]).parent
+            self.assertTrue(directory.name.startswith("conspect-audio-request-"))
+            self.assertTrue(Path(built["clips"][0]["path"]).is_file())
+        self.assertFalse(directory.exists())
+
+    def test_preview_places_marks_complete_and_incomplete_without_audio_path(self):
+        self.create_recording()
+        payload = self.conspect_payload(evidence=[{"text": "хороший", "evidence": ["w1", "w2"]},
+                                                  {"text": "плохой", "evidence": ["w1", "nope"]}])
+        conspect_id = self.save_conspect(payload)
+        preview = conspect_audio.preview_places(self.store, conspect_id, 1)
+        by_key = {(place["kind"], place["section_index"], place["quote_id"]): place
+                  for place in preview["places"]}
+        good = by_key[("section", 0, None)]
+        bad = by_key[("section", 1, None)]
+        quote = by_key[("quote", None, "1")]
+        self.assertEqual(good["completeness"], "complete")
+        self.assertEqual(bad["completeness"], "incomplete")
+        self.assertEqual(bad["error"]["code"], "word_not_found")
+        self.assertEqual(quote["completeness"], "complete")
+        self.assertEqual((good["conspect_revision"], good["source_revision"]), (1, 1))
+        dumped = json.dumps(preview, ensure_ascii=False)
+        self.assertNotIn("audio_path", dumped)
+        self.assertNotIn(str(self.source), dumped)
+
     def test_contiguous_section_words_have_no_warning(self):
         self.create_recording()
         conspect_id = self.save_conspect(self.conspect_payload())

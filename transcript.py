@@ -971,12 +971,26 @@ def rename(json_path, md_path, mapping, *, expected_versions=None):
         raise ValueError("стенограмма изменилась после запроса подтверждения")
     mapping = {str(k).strip(): str(v).strip() for k, v in mapping.items() if str(v).strip()}
     current = data.get("speaker_names") or {}            # исходная метка -> имя
+    labels_all = {s.get("label", s["speaker"]) for s in data["segments"]}
     for label, name in list(current.items()):
         if name in mapping:                              # переименование уже данного имени
             current[label] = mapping.pop(name)
+    naming = data.get("speaker_naming") or {}
+    if isinstance(naming, dict):
+        owners = {}
+        for label, item in naming.items():
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                owners.setdefault(item["name"], []).append(label)
+        for given in list(mapping):
+            if given in labels_all:
+                continue                                 # метка главнее чужого имени
+            labels = owners.get(given, [])
+            if len(labels) == 1:                         # неоднозначное имя не разрешаем молча
+                value = mapping.pop(given)
+                if labels[0] not in mapping:
+                    mapping[labels[0]] = value
     for key, name in mapping.items():
         current[key] = name
-    labels_all = {s.get("label", s["speaker"]) for s in data["segments"]}
     unknown = [k for k in current if k not in labels_all]
     old_names = {}
     for seg in data["segments"]:
@@ -995,8 +1009,8 @@ def rename(json_path, md_path, mapping, *, expected_versions=None):
     naming = data.get("speaker_naming")          # провенанс имён не отстаёт от speaker_names после переименования;
     if isinstance(naming, dict):                 # source/confirmed/revision не трогаем — меняется только текущее имя
         for label, item in naming.items():
-            if label in current and isinstance(item, dict) and "name" in item:
-                item["name"] = current[label]
+            if isinstance(item, dict) and "name" in item:
+                item["name"] = current.get(label, item["name"])
     data["names_confirmed"] = True          # такие расшифровки пополняют голосовые профили
     data["names_source"] = "rename"
     save(data, json_path)

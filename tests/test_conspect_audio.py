@@ -3,7 +3,9 @@
 Синтетика на настоящей sqlite-базе: свёртка сохранена на ревизии стенограммы 1,
 ревизия 2 меняет и удаляет её слова — resolver обязан читать только ревизию 1.
 Backend нарезки в тестах подменяется, кроме одного настоящего ffmpeg-клипа.
+Отдельно: параллельные сборки клипов и сценарии «другая база» / чужая привязка аудио.
 """
+import contextlib
 import copy
 import hashlib
 import json
@@ -12,8 +14,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 if "paths" not in sys.modules and "RUS_TRANSCRIBER_DATA" not in os.environ:
@@ -409,6 +413,103 @@ class ResolveOnRealStoreTests(ConspectAudioCase):
                                       out_dir=out_dir, cut_clip=silent_backend)
         self.assertEqual(raised.exception.code, "clip_failed")
         self.assertEqual(list(out_dir.iterdir()), [])
+
+    def test_parallel_build_clip_calls_do_not_overwrite_each_other(self):
+        self.create_recording()
+        conspect_id = self.save_conspect(self.conspect_payload())
+        out_dir = self.base / "clips"
+        calls = []
+        calls_lock = threading.Lock()
+
+        def backend(src, start, stop, out):
+            content = f"clip:{start:.2f}-{stop:.2f}".encode()
+            Path(out).write_bytes(content)
+            with calls_lock:
+                calls.append((str(src), start, stop, str(out), content))
+            return start
+
+        tasks = ({"section_index": 0}, {"section_index": 1}, {"quote_id": "1"}, {"section_index": 0})
+        expected = [[(0.10, 1.20)], [(1.30, 2.00)], [(0.10, 0.80), (1.30, 2.00)], [(0.10, 1.20)]]
+        barrier = threading.Barrier(len(tasks))
+        db_path = self.base / "state.sqlite3"
+
+        def worker(selector):
+            # Соединение sqlite одно-поточное: у каждого воркера свой store на тот же файл базы.
+            with contextlib.closing(storage.open_store(db_path)) as store:
+                barrier.wait(timeout=60)
+                return conspect_audio.build_clip(store, conspect_id, 1, out_dir=out_dir,
+                                                 cut_clip=backend, **selector)
+
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futures = [pool.submit(worker, selector) for selector in tasks]
+            results = [future.result(timeout=60) for future in futures]
+
+        published = []
+        for built, ranges in zip(results, expected):
+            self.assertEqual([(item["t1"], item["t2"]) for item in built["clips"]], ranges)
+            for item in built["clips"]:
+                expected_content = f"clip:{item['t1']:.2f}-{item['t2']:.2f}".encode()
+                self.assertEqual(Path(item["path"]).read_bytes(), expected_content)
+                self.assertEqual(hashlib.sha256(Path(item["path"]).read_bytes()).hexdigest(),
+                                 hashlib.sha256(expected_content).hexdigest())
+                published.append(item["path"])
+        self.assertEqual(len(published), 5)
+        self.assertEqual(len(set(published)), 5)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(len({call[3] for call in calls}), 5)
+        self.assertEqual({Path(call[0]).name for call in calls}, {self.source.name})
+        for _src, _start, _stop, temporary, _content in calls:
+            self.assertEqual(Path(temporary).parent, out_dir)
+            self.assertTrue(Path(temporary).name.startswith(".tmp-"))
+            self.assertFalse(Path(temporary).exists())
+        self.assertEqual(sorted(item.name for item in out_dir.iterdir()),
+                         sorted(Path(path).name for path in published))
+
+    def test_conspect_from_another_database_is_refused_without_reading_its_revision(self):
+        self.create_recording()
+        conspect_id = self.save_conspect(self.conspect_payload())
+        other_dir = self.base / "other"
+        other_dir.mkdir()
+        other_store = storage.initialize(other_dir / "state.sqlite3", initial_display_name="Другая база")
+        self.addCleanup(other_store.close)
+        spy = SpyStore(other_store)
+        calls = []
+        with self.assertRaises(conspect_audio.ResolveError) as raised:
+            conspect_audio.build_clip(spy, conspect_id, 1, section_index=0,
+                                      out_dir=self.base / "clips", cut_clip=self.backend(calls))
+        self.assertEqual(raised.exception.code, "conspect_not_found")
+        self.assertEqual(spy.conspect_calls, [(conspect_id, 1)])
+        self.assertEqual(spy.revision_calls, [])
+        self.assertEqual(calls, [])
+
+    def test_audio_binding_of_another_recording_is_refused_without_clip(self):
+        self.create_recording()
+        conspect_id = self.save_conspect(self.conspect_payload())
+        other_source = self.audio_dir / "other.wav"
+        other_source.write_bytes(b"other recording audio")
+        layout = recordings.document_layout(other_source)
+        layout["root"].mkdir()
+        other_root_id, other_paths = recordings.prepare_new_layout(
+            self.store, layout["root"], layout["paths"])
+        other_payload = {"file": other_source.name, "duration": 3.0, "speakers": ["Спикер 1"],
+                         "audio_sha256": hashlib.sha256(other_source.read_bytes()).hexdigest(),
+                         "segments": [{"segment_id": "seg1", "speaker": "Спикер 1", "start": 0.0, "end": 1.0,
+                                       "text": "чужое", "words": [word("x1", "чужое", 0.0, 1.0)]}]}
+        other_rid = uid()
+        self.store.create_recording_with_document(
+            other_rid, recordings.normalize_location(other_source), other_payload, {"review": []},
+            uid(), self.ctx, root_id=other_root_id, generated_at="2026-12-15T00:02:00Z",
+            document_paths=other_paths, audio_path=other_source)
+        recordings.materialize_recording(self.store, other_rid)
+        self.store.db.execute("UPDATE recordings SET audio_relative=? WHERE recording_id=?",
+                              (other_source.name, self.rid))
+        self.store.db.commit()
+        calls = []
+        with self.assertRaises(conspect_audio.ResolveError) as raised:
+            conspect_audio.build_clip(self.store, conspect_id, 1, section_index=0,
+                                      out_dir=self.base / "clips", cut_clip=self.backend(calls))
+        self.assertEqual(raised.exception.code, "audio_fingerprint_mismatch")
+        self.assertEqual(calls, [])
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "нужны ffmpeg и ffprobe")
     def test_ffmpeg_clip_uses_cut_clip_rounding_to_hundredths(self):

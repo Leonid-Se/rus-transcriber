@@ -1,11 +1,25 @@
 """Поле стенограммы `speaker_naming` (PR 1 плана «кто на записи»): приём и хранение, без поведения."""
+import atexit
 import copy
+import json
+import os
+import shutil
+import sys
+import tempfile
 import unittest
 import uuid
+from pathlib import Path
+from unittest import mock
+
+if "paths" not in sys.modules:   # папка данных — временная ДО первого импорта программы (test_data_safety)
+    os.environ["RUS_TRANSCRIBER_DATA"] = tempfile.mkdtemp(prefix="rt-naming-data-")
+    atexit.register(shutil.rmtree, os.environ["RUS_TRANSCRIBER_DATA"], ignore_errors=True)
 
 import documents
+import paths
 import recordings
 import storage
+import transcript
 
 NAMING = {"Спикер 1": {"name": "Анна", "source": "form", "confirmed": False, "revision": 3},
           "Спикер 2": {"name": "Неизвестный 1", "source": "human", "confirmed": True,
@@ -55,6 +69,68 @@ class SpeakerNamingFieldTests(unittest.TestCase):
         self.assertEqual(public["speaker_naming"], NAMING)
         with self.assertRaises(ValueError):
             documents._public_transcript({**base, "speaker_naming": {"a": {"name": "x"}}})
+
+
+class SpeakerNamingRenameTests(unittest.TestCase):
+    def test_rename_updates_speaker_naming_name_only(self):
+        """Шаг A плана исправлений: rename обновляет name в speaker_naming по текущему speaker_names —
+        публичный JSON не уносит устаревшее имя рядом с новым. source/confirmed/unknown и записи без
+        переименования не меняются; вставка в MD остаётся отдельной строкой."""
+        with tempfile.TemporaryDirectory(prefix="naming-", dir=os.environ["TEMP"]) as base_text:
+            base = Path(base_text)
+            root = base / "documents"
+            root.mkdir()
+            db = base / "state.sqlite3"
+            store = storage.initialize(db)
+            try:
+                user = store.create_user("ник")
+                installation = str(uuid.uuid4())
+                store.bind_installation(installation, user)
+                ctx = store.capture_context(installation, "human")
+                root_id = store.register_root(root)
+                recording = str(uuid.uuid4())
+                source = {
+                    "speakers": ["Спикер 1", "Спикер 2"],
+                    "speaker_names": {"Спикер 1": "Анна"},
+                    "names_source": "voices", "names_confirmed": False,
+                    "speaker_naming": {
+                        "Спикер 1": {"name": "Анна", "source": "voice", "confirmed": False},
+                        "Спикер 2": {"name": "Неизвестный 1", "source": "human", "confirmed": True,
+                                     "unknown": True}},
+                    "segments": [
+                        {"segment_id": "s1", "speaker": "Спикер 1", "label": "Спикер 1",
+                         "start": 10, "end": 20, "text": "привет",
+                         "words": [{"word_id": "w1", "w": "привет", "s": 10, "e": 11}],
+                         "inserts": [{"t": 12.5, "speaker": "Спикер 2", "label": "Спикер 2",
+                                      "text": "угу"}]},
+                        {"segment_id": "s2", "speaker": "Спикер 2", "label": "Спикер 2",
+                         "start": 21, "end": 22, "text": "да",
+                         "words": [{"word_id": "w2", "w": "да", "s": 21, "e": 21.5}]}]}
+                store.create_recording_with_document(
+                    recording, "tag", source, {"review": []}, str(uuid.uuid4()), ctx,
+                    root_id=root_id, generated_at="now")
+                documents.materialize_pending(store, root_id, root)
+                current_paths = documents.current_paths(recording)
+                json_path, md_path = root / current_paths["json"], root / current_paths["md"]
+                with mock.patch.object(paths, "STATE_DB", db):
+                    renamed, unknown = transcript.rename(json_path, md_path, {"Анна": "Вера"})
+                self.assertEqual(unknown, [])
+                self.assertEqual(renamed["speaker_names"], {"Спикер 1": "Вера"})
+                self.assertEqual(renamed["speaker_naming"], {
+                    "Спикер 1": {"name": "Вера", "source": "voice", "confirmed": False},
+                    "Спикер 2": {"name": "Неизвестный 1", "source": "human", "confirmed": True,
+                                 "unknown": True}})
+                payload = store.get_current(recording)["transcript"]["payload"]
+                self.assertEqual(payload["speaker_naming"]["Спикер 1"],
+                                 {"name": "Вера", "source": "voice", "confirmed": False})
+                revision = recordings.document_binding(store, recording)["document_revision"]
+                public = json.loads(store.get_document(recording, revision)["json"])["transcript"]
+                self.assertEqual(public["speaker_names"]["Спикер 1"], "Вера")
+                self.assertEqual(public["speaker_naming"]["Спикер 1"]["name"], "Вера")
+                self.assertIn("_[поверх — 00:00:12, Спикер 2: «угу»]_",
+                              md_path.read_text(encoding="utf-8"))
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

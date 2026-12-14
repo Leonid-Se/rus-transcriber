@@ -14,9 +14,10 @@ from pathlib import Path, PureWindowsPath
 import storage
 
 FORMAT_VERSION = 2
-RENDERER_VERSION = 4   # 2 — пометка «[междометия, не расшифровано]» в разделе «Текст» (PR 6б);
+RENDERER_VERSION = 5   # 2 — пометка «[междометия, не расшифровано]» в разделе «Текст» (PR 6б);
 #                        3 — «Сомнения»: текущие слова места, статус по-русски, время ЧЧ:ММ:СС (PR 7);
-#                        4 — строка пропуска речи в «Тексте» только у нерешённого места (Э292-2)
+#                        4 — строка пропуска речи в «Тексте» только у нерешённого места (Э292-2);
+#                        5 — короткие вставки (inserts) отдельной строкой в «Тексте» и полем inserts в JSON
 MAX_CONFLICT_BYTES = 8 * 1024 * 1024
 # Порядок записи трёх файлов одной версии (текущий комплект, архив и восстановление): manifest последним,
 # он описывает md и json. Порядок не берётся из паспорта: ключи путей в сохранённом JSON отсортированы.
@@ -948,6 +949,23 @@ def _public_transcript(transcript):
             if "provenance" in word:
                 entry["provenance"] = _public_provenance(word["provenance"])
             public["words"].append(entry)
+        if "inserts" in segment:
+            # Короткая вставка другого говорящего поверх основной речи: {t, speaker, text} и label,
+            # если он есть (worker.py). Поля word_id у вставки нет — не обещаем и не выдумываем;
+            # лишние поля (диагностика) whitelist отбрасывает, как у слов.
+            if not isinstance(segment["inserts"], list):
+                raise ValueError("invalid inserts")
+            public_inserts = []
+            for inserted in segment["inserts"]:
+                if not isinstance(inserted, dict):
+                    raise ValueError("invalid insert")
+                entry = _select_scalars(inserted, {"t": (int, float), "speaker": (str,),
+                                                   "text": (str,), "label": (str,)})
+                if not {"t", "speaker", "text"} <= set(entry):
+                    raise ValueError("invalid insert")
+                public_inserts.append(entry)
+            if public_inserts:
+                public["inserts"] = public_inserts
         result["segments"].append(public)
     return result
 
@@ -1305,6 +1323,12 @@ def prepare(recording_id, source_revision, review_revision, document_revision,
         anchor = hashlib.sha256(segment["segment_id"].encode("utf-8")).hexdigest()[:24]
         lines.append(f'<a id="segment-{anchor}"></a>')
         lines.append(f"**{prefix}{speaker}:** {_md(text)}")
+        # Вставки — отдельными строками под репликой (образец: transcript._seg_line), слова вставки
+        # в основную реплику не смешиваются. Печатаем публичный список: ровно то, что ушло в JSON.
+        for inserted in public_transcript["segments"][index].get("inserts", ()):
+            ins_speaker = _md(names.get(inserted["speaker"], inserted["speaker"]))
+            lines.append(f"_[поверх — {transcript_rules.hms(inserted['t'])}, {ins_speaker}: "
+                         f"«{_md(inserted['text'])}»]_")
         lines.append("")
     for mark in marks_tail:
         lines += [mark, ""]

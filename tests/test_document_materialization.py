@@ -275,19 +275,96 @@ class DocumentTests(unittest.TestCase):
                 body, doubts = prepared["md"].decode().split("## Сомнения", 1)
                 self.assertEqual("_Возможный пропуск речи: 00:00:01–00:00:03; место r._" in body, in_text)
                 self.assertIn("  Возможный пропуск речи: 00:00:01–00:00:03.", doubts)
-                self.assertEqual(json.loads(prepared["json"])["passport"]["renderer_version"], 4)
+                self.assertEqual(json.loads(prepared["json"])["passport"]["renderer_version"], 5)
 
     def test_document_files_agree_after_renderer_change(self):
         """Э292-2 (T-E292-6): номер отрисовщика входит в паспорт JSON и манифест — после записи хэши манифеста
-        равны байтам файлов, в паспорте 4; документ без решённого пропуска не теряет строк."""
+        равны байтам файлов, в паспорте 5; документ без решённого пропуска не теряет строк."""
         res = self.store.save_document(self.recording, self.versions, "2026-01-01Z", uid(), self.ctx)
         doc = self.store.get_document(self.recording, res["document_revision"])
         manifest = json.loads(doc["manifest"])
-        self.assertEqual(manifest["passport"]["renderer_version"], 4)
-        self.assertEqual(json.loads(doc["json"])["passport"]["renderer_version"], 4)
+        self.assertEqual(manifest["passport"]["renderer_version"], 5)
+        self.assertEqual(json.loads(doc["json"])["passport"]["renderer_version"], 5)
         for field, suffix in (("md", ".md"), ("json", ".json")):
             entry = next(v for k, v in manifest["files"].items() if k.endswith(suffix))
             self.assertEqual(entry["sha256"], hashlib.sha256(doc[field]).hexdigest())
+
+    def test_inserts_visible_separately_in_md_and_public_json(self):
+        """Шаг A плана исправлений: короткая вставка — отдельная строка MD с временем и говорящим,
+        в публичном JSON — {t, speaker, text} (+label); слова вставки в основную реплику не смешаны,
+        лишние поля whitelist отбрасывает, word_id у вставки не обещается."""
+        source = {"speakers": ["s1", "s2"], "speaker_names": {"s1": "Анна", "s2": "Борис"},
+                  "segments": [{"segment_id": "s", "speaker": "s1", "start": 10, "end": 20,
+                                "text": "основная реплика", "overlap": True,
+                                "words": [{"word_id": "w", "w": "основная", "s": 10, "e": 11}],
+                                "inserts": [
+                                    {"t": 12.5, "speaker": "s2", "text": "угу", "label": "s2",
+                                     "word_id": "must-not-export", "secret": "not-for-export"},
+                                    {"t": 15, "speaker": "s2", "text": "ага"}]}]}
+        review = {"review": [{"id": "r", "status": "open", "word_ids": ["w"]}]}
+        prepared = documents.prepare(self.recording, 1, 1, 1, source, review, self.ctx, self.ctx, "now")
+        md = prepared["md"].decode()
+        self.assertIn("**[10] Анна:** основная реплика", md)
+        self.assertIn("_[поверх — 00:00:12, Борис: «угу»]_", md)
+        self.assertIn("_[поверх — 00:00:15, Борис: «ага»]_", md)
+        main_line = next(line for line in md.splitlines() if "основная реплика" in line)
+        self.assertNotIn("угу", main_line)
+        self.assertNotIn("«ага»", main_line)
+        self.assertNotIn("must-not-export", md)
+        payload = json.loads(prepared["json"])
+        segment = payload["transcript"]["segments"][0]
+        self.assertEqual(segment["inserts"], [{"t": 12.5, "speaker": "s2", "text": "угу", "label": "s2"},
+                                              {"t": 15, "speaker": "s2", "text": "ага"}])
+        self.assertTrue(segment["overlap"])
+        self.assertNotIn(b"not-for-export", prepared["json"])
+        # слова вставки не входят в segment.words, поэтому статистика говорящих вставок не отражает (осознанно)
+        self.assertEqual([row["words"] for row in payload["statistics"]["speakers"]], [1, 0])
+        manifest = json.loads(prepared["manifest"])
+        for field in ("md", "json"):
+            entry = manifest["files"][prepared["paths"][field]]
+            self.assertEqual(entry["sha256"], hashlib.sha256(prepared[field]).hexdigest())
+
+    def test_public_transcript_inserts_are_validated(self):
+        def source(inserts):
+            return {"speakers": ["s1"], "speaker_names": {},
+                    "segments": [{"segment_id": "s", "speaker": "s1", "words": [], "inserts": inserts}]}
+
+        self.assertNotIn("inserts", documents._public_transcript(source([]))["segments"][0])
+        for bad in ("угу", [1], [{"speaker": "s2", "text": "угу"}],
+                    [{"t": "1", "speaker": "s2", "text": "угу"}],
+                    [{"t": True, "speaker": "s2", "text": "угу"}],
+                    [{"t": 1, "speaker": None, "text": "угу"}],
+                    [{"t": 1, "speaker": "s2", "text": 2}],
+                    [{"t": 1, "speaker": "s2", "text": "угу", "label": 3}]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                documents._public_transcript(source(bad))
+
+    def test_inserts_survive_save_and_rematerialization(self):
+        """Вставка из ревизии текста доходит до сохранённого документа, повторная материализация её
+        сохраняет, прежняя версия документа байт-в-байт не меняется, манифест сходится с файлами."""
+        source = {"speakers": ["s1", "s2"], "speaker_names": {"s1": "Анна", "s2": "Борис"},
+                  "segments": [{"segment_id": "s", "speaker": "s1", "start": 10, "end": 20,
+                                "text": "основная реплика", "overlap": True,
+                                "words": [{"word_id": "w", "w": "основная", "s": 10, "e": 11}],
+                                "inserts": [{"t": 12, "speaker": "s2", "text": "угу", "label": "s2"}]}]}
+        self.store.commit_change(self.recording, self.versions, uid(), self.ctx,
+                                 transcript=source, review=self.review)
+        versions = {"source_revision": 2, "review_revision": 2}
+        saved = self.store.save_document(self.recording, versions, "now", uid(), self.ctx)
+        first = self.store.get_document(self.recording, saved["document_revision"])
+        self.assertIn("_[поверх — 00:00:12, Борис: «угу»]_", first["md"].decode())
+        self.assertEqual(json.loads(first["json"])["transcript"]["segments"][0]["inserts"],
+                         [{"t": 12, "speaker": "s2", "text": "угу", "label": "s2"}])
+        manifest = json.loads(first["manifest"])
+        for field, suffix in (("md", ".md"), ("json", ".json")):
+            entry = next(v for k, v in manifest["files"].items() if k.endswith(suffix))
+            self.assertEqual(entry["sha256"], hashlib.sha256(first[field]).hexdigest())
+        again = self.store.save_document(self.recording, versions, "now", uid(), self.ctx)
+        self.assertEqual(again["document_revision"], saved["document_revision"] + 1)
+        second = self.store.get_document(self.recording, again["document_revision"])
+        self.assertIn("_[поверх — 00:00:12, Борис: «угу»]_", second["md"].decode())
+        self.assertEqual(self.store.get_document(self.recording, saved["document_revision"])["md"],
+                         first["md"])
 
     def test_full_vote_skip_reason_string_is_accepted(self):
         # words.combine_hypotheses пишет в vote3_skipped причину строкой; старые записи могли хранить True

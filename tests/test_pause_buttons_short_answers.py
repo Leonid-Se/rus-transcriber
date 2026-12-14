@@ -324,7 +324,7 @@ class PauseButtonsApplyTests(Case):
 
     def test_interjections_mark_in_both_renderers(self):
         """Тест 7 (оба): пометка на месте паузы, слов не добавилось."""
-        self.assertEqual(documents.RENDERER_VERSION, 4)     # 4 — Э292-2
+        self.assertEqual(documents.RENDERER_VERSION, 5)     # 5 — вставки (inserts) в MD и JSON; 4 — Э292-2
         data = two_replies()
         with files(data) as (jp, md, version):
             self.press(jp, version, INTERJECTIONS)

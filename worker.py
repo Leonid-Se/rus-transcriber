@@ -1084,6 +1084,47 @@ def _mark_merged_voice_words(segments, spans_by_name):
                 word["merged_voice"] = True
 
 
+def _annotation_tracks(annotation):
+    """Треки неисключающей разметки: [(начало, конец, метка)]; разметки нет или она не читается — []."""
+    if annotation is None:
+        return []
+    try:
+        return [(seg.start, seg.end, label) for seg, _, label in annotation.itertracks(yield_label=True)]
+    except Exception:
+        return []
+
+
+def _overlap_zone_hint(words, overlaps, tracks, place_start, place_end):
+    """Необязательное поле overlap_zone места с причиной overlap: зона наложения, её треки и предвыбор —
+    только подсказка для карточки, не ответ. Зоны у места нет или слов в ней нет — поля нет (None).
+
+    Предвыбор — индексы пересекающихся с зоной слов ПЛОСКОГО списка этой сборки: word_id на этом этапе ещё
+    нет (их ставит сохранение, transcript._ensure_ids), поэтому поле называется честно flat_indexes.
+    Дубль-кандидат — самое раннее слово окна «предвыбор и по одному соседу с каждой стороны», чьё
+    нормализованное слово повторяется позже в окне: дубль на границе зоны может оказаться как перед
+    предвыбором, так и внутри пересечения (слитый поток ASR), а его повтор — у следующего слова.
+    """
+    zone = next(((s, e) for s, e in overlaps if s < place_end and e > place_start), None)
+    if zone is None:
+        return None
+    zs, ze = zone
+    preselected = [i for i, w in enumerate(words) if w["s"] < ze and w["e"] > zs]
+    if not preselected:
+        return None
+    lo, hi = max(0, preselected[0] - 1), min(len(words) - 1, preselected[-1] + 1)
+    norms = [W.norm_word(w.get("w", "")) for w in words]
+    duplicate = next((j for j in range(lo, preselected[-1] + 1)
+                      if norms[j] and norms[j] in norms[j + 1:hi + 1]), None)
+    hint = {"start": round(float(zs), 3), "end": round(float(ze), 3),
+            "tracks": [{"label": label, "start": round(float(s), 3), "end": round(float(e), 3)}
+                       for s, e, label in sorted(tracks, key=lambda t: (t[0], str(t[2])))
+                       if s < ze and e > zs],
+            "flat_indexes": preselected}
+    if duplicate is not None:
+        hint["duplicate_flat_index"] = duplicate
+    return hint
+
+
 def _review_places(words, segments, turns, full_ann, cfg, label_name, evidence, quality, speech_sec=None,
                    merged_voice_spans=None):
     """Метки сомнения и места для разбора -> (места, порог сомнения голоса, наложения голосов).
@@ -1136,6 +1177,20 @@ def _review_places(words, segments, turns, full_ann, cfg, label_name, evidence, 
     for index, item in enumerate(items, 1):
         item["id"] = f"r{index}"
         item.setdefault("place_uid", transcript.new_place_uid())   # код места — один раз, до записи снимка
+    tracks = _annotation_tracks(full_ann)
+    for item in items:
+        if "overlap" not in (item.get("reasons") or []):
+            continue
+        seg_index, w1, w2 = item.get("seg"), item.get("w1"), item.get("w2")
+        if not (isinstance(seg_index, int) and isinstance(w1, int) and isinstance(w2, int)
+                and 0 <= seg_index < len(segments)):
+            continue
+        span = (segments[seg_index].get("words") or [])[w1:w2]
+        if not span:
+            continue
+        hint = _overlap_zone_hint(words, overlaps, tracks, span[0]["s"], span[-1]["e"])
+        if hint is not None:
+            item["overlap_zone"] = hint
     quality["missed_speech"] = [{"t1": s, "t2": e} for s, e, _ in missed]
     quality["missed_speech_diagnostics"] = missed_diagnostics
     for seg in segments:

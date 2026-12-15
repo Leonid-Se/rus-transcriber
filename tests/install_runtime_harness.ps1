@@ -18,7 +18,8 @@ Check "installer parses" (-not $errs)
 $wanted = @("Read-RuntimeSpec", "WriteUtf8NoBom", "Test-FileHash", "Get-WebFile", "Get-VerifiedFile", "Expand-ZipEntries", "Get-RuntimeFacts",
             "Get-RuntimeIdentity", "Read-VerifiedRuntimeIdentity", "Save-RuntimeInstallReport", "Test-RuntimeOk", "Remove-DirNoFollow", "Build-PrivateRuntime", "Get-VenvState", "Assert-NoInstallLinks",
             "Get-InstallEnvironment", "Initialize-PrivateRuntime", "Initialize-PrivateVenv", "Find-EnvironmentDonor", "Copy-EnvironmentPackages",
-            "Get-ReservedRuntimePath", "Save-PreviousRuntimePair", "Restore-PreviousRuntimePair", "Remove-InterruptedEnvironment")
+            "Get-ReservedRuntimePath", "Save-PreviousRuntimePair", "Restore-PreviousRuntimePair", "Remove-InterruptedEnvironment",
+            "Read-PackageLock", "Test-LockComposition")
 $moduleFile = Join-Path (Split-Path $Script -Parent) "install-runtime.psm1"
 $moduleAst = [Management.Automation.Language.Parser]::ParseFile($moduleFile, [ref]$tokens, [ref]$errs)
 Check "runtime module parses" (-not $errs)
@@ -398,6 +399,28 @@ foreach ($case in @("clean-partial", "clean-nopip", "clean-ok", "update-partial"
         (Test-Path -LiteralPath (Join-Path $leftVenv "Scripts\python.exe")) -eq ($case -cnotin @("clean-partial", "clean-nopip")))
     Check "interrupted ${case}: runtime stays" (Test-Path -LiteralPath $leftRuntime)
 }
+
+# ---------- lock пакетов: разбор и сверка состава (без сети и запуска установщика) ----------
+$lockFix = Join-Path $base "lock.txt"
+$hA = "a" * 64; $hB = "b" * 64; $hC = "c" * 64
+WriteUtf8NoBom $lockFix ("# комментарий`npip==26.3 --hash=sha256:$hA`nWheel==0.48.0 --hash=sha256:$hB`n# --- sdist-only: тест`nantlr4-python3-runtime==4.9.3 --hash=sha256:$hC`n")
+$parsed = Read-PackageLock $lockFix
+Check "lock: names normalized, wheel and sdist sections split" ($parsed.Versions["pip"] -eq "26.3" -and $parsed.Versions["wheel"] -eq "0.48.0" -and $parsed.WheelLines.Count -eq 2 -and $parsed.SdistLines.Count -eq 1 -and $parsed.Lines["wheel"] -like "Wheel==0.48.0*")
+Check "lock: duplicate name is refused" (Throws { WriteUtf8NoBom $lockFix "pip==1 --hash=sha256:$hA`npip==2 --hash=sha256:$hB`n"; Read-PackageLock $lockFix })
+Check "lock: line without hash is refused" (Throws { WriteUtf8NoBom $lockFix "pip==1`n"; Read-PackageLock $lockFix })
+Check "lock: short hash is refused" (Throws { WriteUtf8NoBom $lockFix "pip==1 --hash=sha256:abc`n"; Read-PackageLock $lockFix })
+$realLock = Read-PackageLock (Join-Path (Split-Path $Script -Parent) "requirements-lock-windows.txt")
+Check "lock: the shipped lock parses and pins the installer-critical packages" (
+    $realLock.Versions.Count -gt 100 -and $realLock.Versions["pip"] -and $realLock.Versions["wheel"] -and
+    $realLock.Versions["setuptools"] -and $realLock.Versions["torch"] -and $realLock.Versions["faster-whisper"] -and
+    $realLock.Versions["onnxruntime-openvino"] -eq "1.24.1" -and -not $realLock.Versions.ContainsKey("onnxruntime") -and
+    -not $realLock.Versions.ContainsKey("onnxruntime-directml") -and $realLock.SdistLines.Count -eq 1)
+$expected = @{ pip = "26.3"; wheel = "0.48.0" }
+Check "composition: exact match passes" ($null -eq (Test-LockComposition $expected @{ pip = "26.3"; wheel = "0.48.0"; gigaam = "1.0.0" } @("gigaam")))
+Check "composition: wrong version is named" ((Test-LockComposition $expected @{ pip = "26.2"; wheel = "0.48.0" }) -like "*pip*")
+Check "composition: missing package is named" ((Test-LockComposition $expected @{ pip = "26.3" }) -like "*wheel*")
+Check "composition: extra package is named" ((Test-LockComposition $expected @{ pip = "26.3"; wheel = "0.48.0"; onnxruntime = "1.24.1" }) -like "*onnxruntime*")
+Check "composition: empty version counts as absent, not extra" ($null -eq (Test-LockComposition $expected @{ pip = "26.3"; wheel = "0.48.0"; onnxruntime = "" } @()))
 
 $results | Format-Table -AutoSize | Out-String -Width 200
 if ($global:Diag) { $global:Diag }

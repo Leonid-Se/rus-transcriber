@@ -1,0 +1,321 @@
+{
+  "schema": 1,
+  "fixed_on": "2026-12-15",
+  "rus_transcriber_commit": "12e03048b565f4906a20848fa8cef6e0458559fa",
+  "platform": "windows-x86_64",
+  "python": "3.13.17",
+  "package_lock": "requirements-lock-windows.txt",
+  "comment": "Манифест моделей первого запуска: только умолчания settings.py/backends.py/worker.py. Хэши — SHA-256 содержимого файлов. Загрузчики ревизии пока не передают (см. notes) — манифест фиксирует ожидаемый состав для проверки после скачивания, а не меняет загрузку.",
+  "gigaam_package": {
+    "name": "gigaam",
+    "version": "1.0.0",
+    "source_repo": "https://github.com/salute-developers/GigaAM",
+    "commit": "323ca6982c2238f9a7dd728e769dce09e1bcb908",
+    "archive_url": "https://github.com/salute-developers/GigaAM/archive/323ca6982c2238f9a7dd728e769dce09e1bcb908.zip",
+    "archive_file": "gigaam-323ca6982c2238f9a7dd728e769dce09e1bcb908.zip",
+    "archive_sha256": "ebf5be9583bca7f1da466497be1c389f1d0a1b21e20c14ef0fe0ebab06acdea5",
+    "wheel_file": "gigaam-1.0.0-py3-none-any.whl",
+    "wheel_sha256": "c9525eec262415f192ed695a8d5216989b9805169dac082010efbef8c6cfb85d",
+    "wheel_size": 64342,
+    "wheelhouse_path": "%LOCALAPPDATA%\\rus-transcriber-artifacts\\wheelhouse\\gigaam\\323ca6982c2238f9a7dd728e769dce09e1bcb908",
+    "build_dependencies": [
+      {
+        "name": "setuptools",
+        "version": "78.1.0",
+        "file": "setuptools-78.1.0-py3-none-any.whl",
+        "sha256": "3e386e96793c8702ae83d17b853fb93d3e09ef82ec62722e61da5cd22376dcd8"
+      },
+      {
+        "name": "wheel",
+        "version": "0.48.0",
+        "file": "wheel-0.48.0-py3-none-any.whl",
+        "sha256": "3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab"
+      },
+      {
+        "name": "packaging",
+        "version": "26.4",
+        "file": "packaging-26.4-py3-none-any.whl",
+        "sha256": "81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+      }
+    ],
+    "build_note": "Wheel собран в отдельной build-среде: pip wheel --no-build-isolation --no-deps из архива по commit выше, setuptools/wheel — версии из lock (packaging — их транзитивная зависимость). Код gigaam/*.py в wheel побайтно совпал с установленной пробной средой (13 файлов).",
+    "files": [
+      {
+        "path": "gigaam/__init__.py",
+        "sha256": "f36e950ce92a863f83e0bcd38cc00cf2c653d24423ca8d22b395c38e0ddd3ff6"
+      },
+      {
+        "path": "gigaam/decoder.py",
+        "sha256": "b1571b5f4a1776f67bd58fece271cc6742534a9bc5dbf944837f06afbba7e4d5"
+      },
+      {
+        "path": "gigaam/decoding.py",
+        "sha256": "8a5cd05560a9dfb1c701f0ab3adb50dd02cc61e2c130040052a725b8aac223e1"
+      },
+      {
+        "path": "gigaam/encoder.py",
+        "sha256": "6188cf4ef0fe720684464a9ee76f665862fa9081f7d4ed15f5a261a84835cd61"
+      },
+      {
+        "path": "gigaam/language.py",
+        "sha256": "3192e7d9f6979d76da468dc506c3bf5c3a4c09a5b974986cfbd41e35b65c14a9"
+      },
+      {
+        "path": "gigaam/model.py",
+        "sha256": "2aed6feb569792d5e52bf4345faf9c35f2841a13792f95e81c29125bf42f43d8"
+      },
+      {
+        "path": "gigaam/onnx_utils.py",
+        "sha256": "ddf05d7adf2522f222760cafe193cc9107d2dae9dd5080767b7ef7f266063322"
+      },
+      {
+        "path": "gigaam/preprocess.py",
+        "sha256": "c09e5da028ff79d475dc6735ed9410b4f76504bd60fb00067fa4c075ddd4360a"
+      },
+      {
+        "path": "gigaam/streaming.py",
+        "sha256": "71096b8106250ee140176849cefe1da0d6694493350edc068f161806579cb14e"
+      },
+      {
+        "path": "gigaam/timestamps_utils.py",
+        "sha256": "538493d33abc3b5c8eebf7a00bbe177659f871b4722d26f98a2aed9dc64d717d"
+      },
+      {
+        "path": "gigaam/types.py",
+        "sha256": "ea6e9f83993f927fce7f73fd7d97fb78d0735ef6429954f7d1502b7a051af765"
+      },
+      {
+        "path": "gigaam/utils.py",
+        "sha256": "ff5b3facd2f79c62bd7ffede2f062c2948290c934d17c3222246680bffe3b0e0"
+      },
+      {
+        "path": "gigaam/vad_utils.py",
+        "sha256": "7732b6cfe1876f28d5bb3c9ba6486fb26d6d4f113af437bc1eb161d5d9d06052"
+      }
+    ]
+  },
+  "models": [
+    {
+      "id": "gigaam-v3_e2e_rnnt-onnx",
+      "purpose": "Основная модель (settings.asr_model по умолчанию), путь onnx-asr без квантования",
+      "repo": "istupakov/gigaam-v3-onnx",
+      "revision": "43e39974f390df55532fc2a82ff597fc96137c0a",
+      "access": "public",
+      "loader": "onnx_asr.load_model('gigaam-v3-e2e-rnnt') через backends.OnnxASR (make_asr: openvino CPU, затем onnx-cpu)",
+      "files": [
+        {
+          "path": "config.json",
+          "size": 169,
+          "sha256": "a1f7fafb2f1c5ebc540390e9236370bbb2cdf38eb3b680c6981f10fd35bd2899"
+        },
+        {
+          "path": "v3_e2e_rnnt_encoder.onnx",
+          "size": 885084534,
+          "sha256": "cd60b3764a832e8560ae6d3ad0b10adc1a42ffae412b9476f25620aae4f4a508"
+        },
+        {
+          "path": "v3_e2e_rnnt_decoder.onnx",
+          "size": 4599910,
+          "sha256": "7b0a16d67fd2cb37061decc93c69e364a9ab27afee3c57495d55b1c974cf7231"
+        },
+        {
+          "path": "v3_e2e_rnnt_joint.onnx",
+          "size": 2712896,
+          "sha256": "602ff7017a93311aad34df1437c8d7f49911353c13d6eae7a6ee7b041339465c"
+        },
+        {
+          "path": "v3_e2e_rnnt_vocab.txt",
+          "size": 13354,
+          "sha256": "39abae20e692998290c574e606f11a9edef2902a1995463fcff63d1490cf22b7"
+        }
+      ],
+      "notes": "config.json общий для репозитория (тот же файл в записи ctc). .onnx: хэши посчитаны по файлам кэша пробной установки (ревизия 322c3b29492673eb7d0b434bfa9dfb8653e34d02) и совпали с LFS SHA-256 HF API на записанной ревизии; config.json и vocab.txt скачаны с записанной ревизии в задаче фиксации (config.json на HEAD отличается от донорского кэша: 169 против 135 байт)."
+    },
+    {
+      "id": "gigaam-v3_e2e_ctc-onnx",
+      "purpose": "Вторая модель голосования (settings.asr_second_model по умолчанию), путь onnx-asr без квантования",
+      "repo": "istupakov/gigaam-v3-onnx",
+      "revision": "43e39974f390df55532fc2a82ff597fc96137c0a",
+      "access": "public",
+      "loader": "onnx_asr.load_model('gigaam-v3-e2e-ctc') через backends.OnnxASR",
+      "files": [
+        {
+          "path": "config.json",
+          "size": 169,
+          "sha256": "a1f7fafb2f1c5ebc540390e9236370bbb2cdf38eb3b680c6981f10fd35bd2899"
+        },
+        {
+          "path": "v3_e2e_ctc.onnx",
+          "size": 885950079,
+          "sha256": "377701bd33568f4733feec2db5b2dc12544fd09a5a5dfa69ccf55d161f84027a"
+        },
+        {
+          "path": "v3_e2e_ctc_vocab.txt",
+          "size": 2007,
+          "sha256": "142de7570b3de5b3035ce111a89c228e80e6085273731d944093ddf24fa539cd"
+        }
+      ],
+      "notes": "См. notes предыдущей записи: .onnx сверен с LFS API, config.json/vocab.txt скачаны с записанной ревизии."
+    },
+    {
+      "id": "whisper-large-v3-turbo-onnx-int8",
+      "purpose": "Третья модель голосования по умолчанию (settings.asr_third_model), процессорный путь int8",
+      "repo": "onnx-community/whisper-large-v3-turbo",
+      "revision": "360ebcde2559d60bb474678be3c1de9ef347d01a",
+      "access": "public",
+      "loader": "onnx-asr resolver с quantization=int8 (worker: onnx-cpu, asr_third_quant_cpu=int8)",
+      "files": [
+        {
+          "path": "config.json",
+          "size": 1332,
+          "sha256": "35cd83669f75bc2867f3b3a4461850392d5e308cd6ea951c3700539883c28df1"
+        },
+        {
+          "path": "vocab.json",
+          "size": 1036558,
+          "sha256": "e2aa043ef015641d363d8288e7c241c85e36a5c761fb303598e0710233344387"
+        },
+        {
+          "path": "added_tokens.json",
+          "size": 34648,
+          "sha256": "3c51f66c4c21f9e126970078f11ae77a78c74aee8df606ee9daba86e467108e0"
+        },
+        {
+          "path": "onnx/encoder_model_int8.onnx",
+          "size": 644822094,
+          "sha256": "e44c0d5cfcc6ad283011602a738fa28dfa1ad7f7540c9503205479072a9cc1ef"
+        },
+        {
+          "path": "onnx/decoder_model_merged_int8.onnx",
+          "size": 439936716,
+          "sha256": "61481bd3be3a445d5a4b9070e8f8b2c6cc4fbbbbdc9f0e7ed048a132b8b84e0d"
+        }
+      ],
+      "notes": "Хэши посчитаны по кэшу пробной установки; .onnx дополнительно совпали с LFS SHA-256 HF API на той же ревизии. Файлы fp16 энкодера (WhisperOV на GPU по выбору bench) в гарантию не входят."
+    },
+    {
+      "id": "pyannote-speaker-diarization-community-1",
+      "purpose": "Диаризация (worker.diarize)",
+      "repo": "pyannote/speaker-diarization-community-1",
+      "revision": "3533c8cf8e369892e6b79ff1bf80f7b0286a54ee",
+      "access": "gated",
+      "access_note": "Скачивание только с аккаунтом HF, принятыми условиями модели и токеном HF_TOKEN; без токена недоступен и загрузка у пользователя упадёт с понятной ошибкой в worker.py.",
+      "loader": "Pipeline.from_pretrained('pyannote/speaker-diarization-community-1', token=...)",
+      "files": [
+        {
+          "path": "config.yaml",
+          "size": 444,
+          "sha256": "5ce2bfa9a938dc132cec1172592d65173cbb8f444ea1e4133f10f9391de155be"
+        },
+        {
+          "path": "segmentation/pytorch_model.bin",
+          "size": 5906507,
+          "sha256": "7ad24338d844fb95985486eb1a464e32d229f6d7a03c9abe60f978bacf3f816e"
+        },
+        {
+          "path": "embedding/pytorch_model.bin",
+          "size": 26646242,
+          "sha256": "6f10ff60898a1d185fa22e1d11e0bfa8a92efec811f11bca48cb8cafebefd929"
+        },
+        {
+          "path": "plda/plda.npz",
+          "size": 133852,
+          "sha256": "9b77bcd840692710dd3496f62ecfeed8d8e5f002fd991b785079b244eab7d255"
+        },
+        {
+          "path": "plda/xvec_transform.npz",
+          "size": 134376,
+          "sha256": "325f1ce8e48f7e55e9c8aa47e05d2766b7c48c4b25b8de8dd751e7a4cc5fbe8f"
+        }
+      ],
+      "notes": "В задаче фиксации снимок скачан заново с записанной ревизии с токеном (значение токена нигде не записано); все пять файлов совпали с кэшем пробной установки, .bin/.npz — также с LFS SHA-256 HF API. Снимок репозитория содержит ещё README/gif/.gitattributes — программе они не нужны, в манифест не входят."
+    },
+    {
+      "id": "gigaam-v3_e2e_rnnt-torch",
+      "purpose": "Запасной torch-путь основной модели (make_asr: torch после onnx-вариантов; TorchASR)",
+      "repo": null,
+      "revision": null,
+      "access": "cdn",
+      "url_pattern": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/{model}.ckpt",
+      "loader": "gigaam.load_model('v3_e2e_rnnt', download_root=<папка данных>/cache/gigaam)",
+      "files": [
+        {
+          "path": "v3_e2e_rnnt.ckpt",
+          "size": 448929252,
+          "sha256": "f60c62fe45902d967000770a12f260de7c5ac4d4b8e5e852f1df8c548e3958b5"
+        },
+        {
+          "path": "v3_e2e_rnnt_tokenizer.model",
+          "size": 255336,
+          "sha256": "828c12c991019eef952a960661f25a92d6ad279591e2ea466b4aeddf1d20a18a"
+        }
+      ],
+      "notes": "Неизменяемой ревизии у CDN нет: адрес фиксирован именем файла, фиксация — хэшем SHA-256 здесь и MD5-таблицей _MODEL_HASHES в пакете gigaam (для v3_e2e_rnnt MD5 совпал). Файл из кэша пробной установки."
+    },
+    {
+      "id": "gigaam-v3_e2e_ctc-torch",
+      "purpose": "Запасной torch-путь второй модели (TorchASR при отказе onnx-путей)",
+      "repo": null,
+      "revision": null,
+      "access": "cdn",
+      "url_pattern": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/{model}.ckpt",
+      "loader": "gigaam.load_model('v3_e2e_ctc', download_root=<папка данных>/cache/gigaam)",
+      "files": [
+        {
+          "path": "v3_e2e_ctc.ckpt",
+          "size": 442404646,
+          "sha256": "73e27ec8f904e486ab063d5bb7c6ab701838b7e5a967ee79b71ccc5aefde146f"
+        },
+        {
+          "path": "v3_e2e_ctc_tokenizer.model",
+          "size": 240941,
+          "sha256": "0b9a1960898fbfdf5424ab852ea17445eb3da960fba23e977ff100eb0054fbc8"
+        }
+      ],
+      "notes": "Скачан в задаче фиксации по URL загрузчика пакета; MD5 совпал с _MODEL_HASHES пакета."
+    },
+    {
+      "id": "gigaam-emo-torch",
+      "purpose": "Эмоции (settings.emotions по умолчанию включено; worker: gigaam.load_model('emo'))",
+      "repo": null,
+      "revision": null,
+      "access": "cdn",
+      "url_pattern": "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/emo.ckpt",
+      "loader": "gigaam.load_model('emo', download_root=<папка данных>/cache/gigaam)",
+      "files": [
+        {
+          "path": "emo.ckpt",
+          "size": 484350758,
+          "sha256": "ee2da14e307a2af78a8935a5519f29c5b590d1f8a7c77ebc8c3061c440052a26"
+        }
+      ],
+      "notes": "MD5 совпал с _MODEL_HASHES пакета. Файл из кэша пробной установки."
+    }
+  ],
+  "excluded_from_first_launch_guarantee": [
+    {
+      "id": "gigaam-multilingual-ctc-onnx / multilingual-large-ctc-onnx",
+      "reason": "Кандидаты bench и выбор отдельной машины, не умолчания."
+    },
+    {
+      "id": "whisper fp16 (encoder_model_fp16.onnx и др.)",
+      "reason": "WhisperOV на GPU — только если bench выбрал asr_third_device=GPU; умолчание — CPU int8."
+    },
+    {
+      "id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo (CT2)",
+      "reason": "Только если bench записал asr_third_backend=whisper-ct2; умолчание — onnx-cpu."
+    },
+    {
+      "id": "gigaam onnx int8-квантования и не-e2e варианты v3_rnnt/v3_ctc",
+      "reason": "Квантование и модели — выборы bench/установки, не умолчания запуска."
+    },
+    {
+      "id": "ffmpeg и драйверы",
+      "reason": "Вне Python-lock: ffmpeg ищется в PATH или ставится winget без закреплённой версии (Terra §1), драйверы — железо машины."
+    }
+  ],
+  "notes": [
+    "Загрузчики ревизию не принимают: onnx-asr скачает текущий HEAD репозитория, gigaam — файл CDN по имени, pyannote — HEAD репозитория. Манифест фиксирует ожидаемые ревизию и хэши для сверки кэша после первого запуска; смена HEAD репозитория потребует обновления манифеста отдельным PR с проверкой хэшей.",
+    "Полная гарантия чистой установки дополнительно требует одинаковые ОС, Python 3.13.17 и архитектуру x86-64; две чистые установки сравниваются по pip freeze, direct URL gigaam и хэшам моделей из этого файла."
+  ]
+}

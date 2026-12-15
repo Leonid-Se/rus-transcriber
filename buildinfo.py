@@ -21,7 +21,8 @@ INSTALL_OPERATION = "install-operation.json"
 INSTALL_LAYOUT = 1
 APP_STAGE = "app.new"
 APP_PREVIOUS = "app.old"
-INSTALL_ROOT_FILES = ("install.ps1", "install-runtime.psm1", "runtime-versions.json")
+INSTALL_ROOT_FILES = ("install.ps1", "install-runtime.psm1", "runtime-versions.json",
+                      "requirements-lock-windows.txt", "models-lock.json")
 # Top-level program files are taken by suffix, so a new module needs no list entry here
 # or in install.ps1. Service scripts belong in tools/, not in the repository root.
 PROGRAM_SUFFIXES = (".py", ".html", ".tsv")

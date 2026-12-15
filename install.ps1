@@ -29,7 +29,11 @@
       -SkipSelfCheck         не запускать самопроверку в конце
       -EnvironmentFrom <папка>  при создании новой среды взять пакеты у готовой установки в этой папке (полный путь);
                              без флага — у установки в папке по умолчанию %LOCALAPPDATA%\rus-transcriber,
-                             если там тот же Python с SQLite. Пакеты тогда не скачиваются; та установка только читается
+                             если там тот же Python с SQLite. Пакеты тогда не скачиваются; та установка только читается.
+                             Состав донора сверяется с requirements-lock-windows.txt: заданный флагом донор
+                             при несовпадении останавливает установку, а не подменяется скачиванием молча.
+      -Wheelhouse <папка>    где лежит проверенный wheel пакета gigaam (файл и хэш — в models-lock.json);
+                             без флага берётся переменная RUS_TRANSCRIBER_WHEELHOUSE, иначе путь из манифеста
       Код выхода 2 — программа опубликована, но не завершено подключение или самопроверка.
 
   powershell -ExecutionPolicy Bypass -File .\install.ps1 -AcceptanceCopyOnly -Target <sandbox>\program
@@ -61,6 +65,7 @@ param(
     [switch]$SkipSelfCheck,
     [switch]$KeepStaleFiles,
     [string]$EnvironmentFrom = "",
+    [string]$Wheelhouse = "",
     [string]$ExtraFiles = "Show"
 )
 $LaunchParameters = $PSBoundParameters     # для команды повтора: параметры запуска как их задал человек
@@ -571,7 +576,7 @@ function Complete-VerifiedRemoval($record) {
         foreach ($entry in @($record.metadata.PSObject.Properties)) {
             if ($entry.Name -ceq "build-info.json") { continue }
             if ($entry.Name -ceq "environment-files.json") { $expected = $passport.environment_inventory_sha256 }
-            elseif ($entry.Name -cin @("install.ps1", "install-runtime.psm1", "runtime-versions.json")) {
+            elseif ($entry.Name -cin @("install.ps1", "install-runtime.psm1", "runtime-versions.json", "requirements-lock-windows.txt", "models-lock.json")) {
                 $expected = $passport.files.PSObject.Properties[$entry.Name].Value
             } else { throw "Непредусмотренный файл завершения удаления." }
             if ($entry.Value -cnotmatch '^[0-9a-f]{64}$' -or $entry.Value -cne $expected) {
@@ -617,7 +622,7 @@ function Remove-VerifiedInstallation($record) {
             throw "Небезопасный путь в перечне удаления."
         }
         $known = $null
-        if ($parts.Length -eq 1 -and $name -cin @("install.ps1", "install-runtime.psm1", "runtime-versions.json")) {
+        if ($parts.Length -eq 1 -and $name -cin @("install.ps1", "install-runtime.psm1", "runtime-versions.json", "requirements-lock-windows.txt", "models-lock.json")) {
             $known = $passport.files.PSObject.Properties[$name]
         } elseif ($parts.Length -gt 1 -and $parts[0] -ceq "app") {
             $known = $passport.files.PSObject.Properties[$name.Substring(4)]
@@ -1045,11 +1050,82 @@ function Get-PkgVersions([string[]]$names) {
     }
     return $map
 }
+# Закреплённые пакеты ставит только requirements-lock-windows.txt (версии и SHA-256), а gigaam — проверенный
+# wheel из wheelhouse по models-lock.json. Свободных pip install без lock при создании среды больше нет.
+$lockPath = Join-Path $Source "requirements-lock-windows.txt"
+$modelsLockPath = Join-Path $Source "models-lock.json"
+try {
+    $lock = Read-PackageLock $lockPath
+    $modelsLock = Get-Content -LiteralPath $modelsLockPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $gigaamPkg = $modelsLock.gigaam_package
+    if ($modelsLock.schema -ne 1 -or -not $gigaamPkg -or ([string]$gigaamPkg.wheel_file) -notmatch '^gigaam-.+\.whl$' -or
+        ([string]$gigaamPkg.wheel_sha256) -notmatch '^[0-9a-f]{64}$' -or ([string]$gigaamPkg.commit) -notmatch '^[0-9a-f]{40}$') {
+        throw "models-lock.json не по формату (нужен gigaam_package с commit, wheel_file и wheel_sha256)"
+    }
+} catch { Fail "Закреплённый набор пакетов не читается: $($_.Exception.Message)" }
+foreach ($bootName in @("pip", "wheel", "setuptools", "torch", "torchaudio", "faster-whisper")) {
+    if (-not $lock.Lines.ContainsKey($bootName)) { Fail "В lock нет пакета ${bootName}: установка по lock невозможна." }
+}
+# Одна фаза установки: строки lock во временный файл (pip --hash принимает только файл требований) и
+# pip install --require-hashes --no-deps: зависимости все уже перечислены в lock, разрешать заново нечего.
+$lockTempDir = Join-Path ([IO.Path]::GetTempPath()) ("rt-lock-" + [Guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $lockTempDir -Force | Out-Null
+function Install-LockPhase([string]$what, [string[]]$lines, [string[]]$extra) {
+    if (-not $lines.Count) { Fail "Фаза lock «$what» без строк: lock неполон." }
+    $reqFile = Join-Path $lockTempDir (($what -replace '[^\w-]', '-') + ".txt")
+    WriteUtf8NoBom $reqFile (($lines -join "`n") + "`n")
+    & $py -m pip install --disable-pip-version-check --no-deps --require-hashes @extra -r $reqFile
+    $rc = $LASTEXITCODE
+    Remove-Item -LiteralPath $reqFile -Force -ErrorAction SilentlyContinue
+    if ($rc -ne 0) { Fail "Ошибка установки пакета: $what (код $rc)" }
+}
 $donor = $null
 if ($venvState -eq "missing") {
     $donor = Find-EnvironmentDonor $donorCandidates $Target $RuntimeSpec
     if ($EnvironmentFrom -and -not $donor) {
         Fail "В $($donorCandidates[0]) нет готовой среды на Python $($RuntimeSpec.PythonVersion) с SQLite $($RuntimeSpec.SqliteVersion) или там идёт установка. Ничего не изменено в ней; уберите -EnvironmentFrom, чтобы скачать пакеты."
+    }
+}
+$donorVerified = $false
+if ($donor) {
+    # Состав донора сверяется с lock до копирования: версии всех пакетов lock, лишнего нет, а файлы gigaam
+    # совпадают с манифестом. Заданный -EnvironmentFrom при несовпадении останавливает установку: молча
+    # заменить его скачиванием нельзя. Найденный без флага донор при несовпадении просто не используется.
+    $donorPy = Join-Path $donor ".venv\Scripts\python.exe"
+    $actual = @{}
+    $code = "import importlib.metadata as m;d={(x.metadata['Name'] or '').lower().replace('_','-'):x.version for x in m.distributions()};[print(n+'='+v) for n,v in sorted(d.items())]"
+    foreach ($line in @(& $donorPy -I -B -c $code 2>$null)) {
+        $kv = ([string]$line).Split("=", 2)
+        if ($kv.Count -eq 2) { $actual[$kv[0]] = $kv[1].Trim() }
+    }
+    $donorWhy = Test-LockComposition $lock.Versions $actual @("gigaam")
+    if (-not $donorWhy -and $actual["gigaam"] -cne [string]$gigaamPkg.version) {
+        $donorWhy = "gigaam (в манифесте $($gigaamPkg.version), у донора '$($actual['gigaam'])')"
+    }
+    if (-not $donorWhy) {
+        # Код пакета gigaam у донора — по хэшам файлов из манифеста; сам wheel для сверки не нужен.
+        $expected = @{}
+        foreach ($f in @($gigaamPkg.files)) { $expected[[IO.Path]::GetFileName([string]$f.path)] = [string]$f.sha256 }
+        $gcode = "import sysconfig,hashlib,pathlib;p=pathlib.Path(sysconfig.get_paths()['purelib'])/'gigaam';[print(f.name+'='+hashlib.sha256(f.read_bytes()).hexdigest()) for f in sorted(p.glob('*.py'))]"
+        $gotFiles = @{}
+        foreach ($line in @(& $donorPy -I -B -c $gcode 2>$null)) {
+            $kv = ([string]$line).Split("=", 2)
+            if ($kv.Count -eq 2) { $gotFiles[$kv[0]] = $kv[1].Trim() }
+        }
+        foreach ($name in $expected.Keys) {
+            if ($gotFiles[$name] -cne $expected[$name]) { $donorWhy = "файл gigaam/$name не совпал с манифестом"; break }
+        }
+        if (-not $donorWhy -and $gotFiles.Count -ne $expected.Count) { $donorWhy = "у донора не тот набор файлов gigaam" }
+    }
+    if ($donorWhy) {
+        if ($EnvironmentFrom) {
+            Fail "Среда $donor не совпадает с закреплённым lock (requirements-lock-windows.txt): $donorWhy. Установщик её не копирует и не подменяет молча: уберите -EnvironmentFrom для чистой установки по lock или обновите среду донора."
+        }
+        Write-Host "  готовая установка $donor не совпадает с lock ($donorWhy) — пакеты ставятся по lock заново" -ForegroundColor Yellow
+        $donor = $null
+    } else {
+        $donorVerified = $true
+        Write-Host "  состав готовой установки $donor совпадает с lock — пакеты берутся у неё" -ForegroundColor Green
     }
 }
 if ($donor) {
@@ -1071,45 +1147,52 @@ if (-not $donor) {
     try { Initialize-PrivateVenv $venvDir $runtimePy $venvState }
     catch { Fail $_.Exception.Message }
 }
-& $py -m pip install --upgrade pip wheel; Check-Pip "pip"
+# Инструменты из lock первыми: setuptools нужен сборке единственного sdist-пакета lock.
+Install-LockPhase "инструменты из lock (pip/wheel/setuptools)" @($lock.Lines["pip"], $lock.Lines["wheel"], $lock.Lines["setuptools"]) @("--only-binary", ":all:")
 
-Step "6/11" "PyTorch (процессор), pyannote, GigaAM, MCP"
-& $py -m pip install torch torchaudio --index-url https://download.pytorch.org/whl/cpu; Check-Pip "PyTorch"
-$step6 = @("pyannote.audio>=4.0", "pytorch-metric-learning==2.9.0", "soundfile", "truststore", "mcp[cli]")
-# GigaAM ставится из архива ветки main и тянет обычный onnxruntime, который ниже всё равно заменяется:
-# если GigaAM уже стоит, не переустанавливаем (чтобы обновить GigaAM, удалите пакет и запустите установку)
-$gigaamVer = (Get-PkgVersions @("gigaam"))["gigaam"]
-$gigaamMain = "gigaam @ https://github.com/salute-developers/GigaAM/archive/refs/heads/main.zip"
-if ($gigaamVer) { Write-Host "  GigaAM $gigaamVer уже установлен — не переустанавливаю"; & $py -m pip install @step6; Check-Pip "pyannote/GigaAM" }
-else { & $py -m pip install @step6 $gigaamMain; Check-Pip "pyannote/GigaAM" }
-# pytorch-metric-learning 3.x требует numpy>=2.5.3, а OpenVINO 2025.4.1 — numpy<2.4.0: держим совместимую 2.9.0
+Step "6/11" "Пакеты по lock: PyTorch и остальные"
+Install-LockPhase "PyTorch (процессор)" @($lock.Lines["torch"], $lock.Lines["torchaudio"]) @("--only-binary", ":all:", "--index-url", "https://download.pytorch.org/whl/cpu")
+# pytorch-metric-learning держится в lock на 2.9.0: 3.x требует numpy>=2.5.3, а OpenVINO 2025.4.1 — numpy<2.4.0
+$separate = @("pip", "wheel", "setuptools", "torch", "torchaudio", "faster-whisper")
+Install-LockPhase "пакеты по lock" @($lock.WheelLines | Where-Object { $separate -cnotcontains ($_.Split("=")[0].ToLower().Replace("_", "-")) }) @("--only-binary", ":all:")
+if ($lock.SdistLines.Count) {
+    Install-LockPhase "sdist-пакеты lock (--no-build-isolation)" @($lock.SdistLines) @("--no-build-isolation")
+}
 
-Step "7/11" "OpenVINO для видеокарты Arc"
-& $py -m pip install "onnx-asr[hub]" "openvino==2025.4.1"; Check-Pip "onnx-asr/OpenVINO"
-# onnxruntime, onnxruntime-directml и onnxruntime-openvino дают один и тот же модуль:
-# убираем обычные сборки и ставим сборку с OpenVINO последней — только если это нужно
+Step "7/11" "OpenVINO-профиль, исключения метаданных и GigaAM"
+# faster-whisper (CTranslate2) — альтернативный движок Whisper, выбирается тестом скорости (bench).
+# Ставим с --no-deps: он тянет обычный onnxruntime, взаимно исключаемый с onnxruntime-openvino;
+# onnxruntime нужен faster-whisper только для встроенного VAD, который не используется (docs/guide-tests.md).
+Install-LockPhase "faster-whisper (--no-deps)" @($lock.Lines["faster-whisper"]) @("--only-binary", ":all:")
+# Набор onnxruntime по lock — только onnxruntime-openvino: обычных, DirectML и GPU сборок быть не должно.
 $onnx = Get-OnnxPlan (Get-PkgVersions @("onnxruntime", "onnxruntime-directml", "onnxruntime-gpu", "onnxruntime-openvino")) "1.24.1"
-if ($onnx.remove.Count) { & $py -m pip uninstall -y @($onnx.remove) }
-if ($onnx.reinstall) {
-    & $py -m pip install --force-reinstall --no-deps "onnxruntime-openvino==1.24.1"; Check-Pip "onnxruntime-openvino"
-} else { Write-Host "  onnxruntime-openvino 1.24.1 уже установлен, других сборок onnxruntime нет — не переустанавливаю" }
+if ($onnx.remove.Count -or $onnx.reinstall) { Fail "После установки по lock набор onnxruntime не тот (удалять лишние сборки или ставить onnxruntime-openvino заново установщик не будет): установка остановлена до публикации." }
+Write-Host "  onnxruntime-openvino 1.24.1 из lock, других сборок onnxruntime нет"
 # под Windows модуль OpenVINO в onnxruntime берёт библиотеки из пакета openvino — версии должны совпадать
 # (onnxruntime-openvino 1.24.x собран с OpenVINO 2025.4.1; с 2026.x — «ошибка 127» при загрузке)
 # проверяем именно версию: одной проверки «import openvino» мало, потому что любая версия импортируется
 $ov = & $py -c "import openvino; print(openvino.__version__.split('-')[0])" 2>$null
-if ($ov -ne "2025.4.1") {
-    Write-Host "  OpenVINO $ov не подходит — ставлю 2025.4.1"
-    & $py -m pip install "openvino==2025.4.1"; Check-Pip "OpenVINO 2025.4.1"
-} else { Write-Host "  OpenVINO 2025.4.1 — версия подходит" }
-# faster-whisper (CTranslate2) — альтернативный движок Whisper, выбирается тестом скорости (bench).
-# Ставим с --no-deps: он тянет обычный onnxruntime, взаимно исключаемый с onnxruntime-openvino;
-# onnxruntime нужен faster-whisper только для встроенного VAD, который не используется.
-# huggingface_hub уже поставлен с pyannote.audio.
-& $py -m pip install --no-deps "faster-whisper==1.2.1"; Check-Pip "faster-whisper"
-& $py -m pip install "ctranslate2==4.9.0" "tokenizers" "av"; Check-Pip "CT2/tokenizers/av"
-# после смены версии OpenVINO сохранённые модели Whisper пересоберутся при первом запуске (это нормально)
-# словарь русского языка: свободные ответы в карточках — отличать опечатку от настоящего слова
-& $py -m pip install pymorphy3 pymorphy3-dicts-ru; Check-Pip "pymorphy3"
+if ($ov -ne "2025.4.1") { Fail "OpenVINO $ov не совпадает с закреплённой в lock версией 2025.4.1. Установка остановлена до публикации." }
+Write-Host "  OpenVINO 2025.4.1 — версия подходит"
+# GigaAM: именно проверенный wheel по хэшу из models-lock.json. У сверенного донора код уже совпал с манифестом.
+if ($donorVerified) {
+    Write-Host "  GigaAM из сверенного донора (код совпал с манифестом) — не переустанавливаю"
+} else {
+    $wheelhouseDir = $Wheelhouse
+    if (-not $wheelhouseDir) { $wheelhouseDir = $env:RUS_TRANSCRIBER_WHEELHOUSE }
+    if (-not $wheelhouseDir) { $wheelhouseDir = [string]$gigaamPkg.wheelhouse_path }
+    $wheelhouseDir = [Environment]::ExpandEnvironmentVariables([string]$wheelhouseDir)
+    $wheelFile = Join-Path $wheelhouseDir ([string]$gigaamPkg.wheel_file)
+    if (-not (Test-Path -LiteralPath $wheelFile -PathType Leaf)) {
+        Fail "Проверенный wheel GigaAM не найден: $wheelFile. Он хранится вне репозитория: скачайте архив $($gigaamPkg.archive_url) (SHA-256 $($gigaamPkg.archive_sha256)), соберите wheel закреплёнными build-зависимостями из models-lock.json и положите файл в папку wheelhouse или укажите её через -Wheelhouse / RUS_TRANSCRIBER_WHEELHOUSE. По ветке main из GitHub пакет не ставится."
+    }
+    if ((Get-InstallFileHash $wheelFile) -cne ([string]$gigaamPkg.wheel_sha256)) {
+        Fail "Wheel GigaAM $wheelFile не совпал с закреплённым SHA-256 из models-lock.json — не устанавливаю."
+    }
+    & $py -m pip install --disable-pip-version-check --no-deps $wheelFile; Check-Pip "gigaam (проверенный wheel)"
+    Write-Host "  GigaAM установлен проверенным wheel $($gigaamPkg.wheel_file) (хэш сверен)"
+}
+Remove-Item -LiteralPath $lockTempDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 # Окружение должно работать именно на runtime программы: тот же Python и та же SQLite, что закреплены
 $venvFacts = Get-RuntimeFacts $py $RuntimeSpec.SqliteDllPath
@@ -1135,7 +1218,7 @@ if ($nonIntel) {
 }
 
 Step "8/11" "Публикация программы и базы записей"
-& $py -I -B -c "import mcp, openvino, onnxruntime, pymorphy3"
+& $py -I -B -c "import mcp, openvino, onnxruntime, pymorphy3, gigaam"
 if ($LASTEXITCODE -ne 0) { Fail "Не удалось загрузить компоненты программы. Новая копия не опубликована." }
 $buildSummary = & $manifestPython -B $publishTool @publishArgs
 if ($LASTEXITCODE -eq 3) { Fail-ChangedDelivery }

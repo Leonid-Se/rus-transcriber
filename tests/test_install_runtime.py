@@ -188,8 +188,23 @@ class InstallerOrderTests(unittest.TestCase):
         build = self.at('Initialize-PrivateRuntime $runtimeDir $runtimeDownloads $RuntimeSpec', self.at('Step "3/11"'))
         copy = self.at('Step "4/11"', build)
         venv = self.at('Initialize-PrivateVenv $venvDir $runtimePy $venvState', copy)
-        self.assertLess(venv, self.at('-m pip install --upgrade pip wheel', copy))
+        self.assertLess(venv, self.at('Install-LockPhase "инструменты из lock (pip/wheel/setuptools)"', copy))
         self.assertNotIn('pip freeze', self.text)
+
+    def test_lock_path_replaces_free_installs_and_donor_is_checked_first(self):
+        step5 = self.text[self.at('Step "5/11"'):self.at('Step "8/11"')]
+        for gone in ("main.zip", "refs/heads/main", "--upgrade pip wheel"):
+            self.assertNotIn(gone, step5, gone)
+        self.assertIn("--require-hashes --no-deps", step5)
+        self.assertIn('Read-PackageLock $lockPath', step5)
+        # Состав донора сверяется с lock до копирования его пакетов.
+        self.assertLess(step5.index('Test-LockComposition $lock.Versions $actual'),
+                        step5.index('Copy-EnvironmentPackages $donor $venvDir'))
+        # Заданный -EnvironmentFrom при несовпадении — явный отказ, а не молчаливая подмена.
+        self.assertIn('Fail "Среда $donor не совпадает с закреплённым lock', step5)
+        # Wheel GigaAM устанавливается только после сверки SHA-256 из манифеста.
+        self.assertLess(step5.index('Get-InstallFileHash $wheelFile'),
+                        step5.index('pip install --disable-pip-version-check --no-deps $wheelFile'))
 
     def test_the_sqlite_unpack_folder_is_unique_and_only_ours_is_removed(self):
         module = (buildinfo.installation_root(ROOT) / "install-runtime.psm1").read_text(encoding="utf-8-sig")

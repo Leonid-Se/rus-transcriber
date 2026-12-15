@@ -21,7 +21,7 @@ function Source([string]$name) {
     foreach ($file in @("buildinfo.py", "storage.py", "install_database.py", "install_layout.py")) {
         Copy-Item -LiteralPath (Join-Path $fixtureApp $file) -Destination $root
     }
-    foreach ($file in @("install-runtime.psm1", "runtime-versions.json")) {
+    foreach ($file in @("install-runtime.psm1", "runtime-versions.json", "requirements-lock-windows.txt", "models-lock.json")) {
         Copy-Item -LiteralPath (Join-Path $fixtureRoot $file) -Destination $root
     }
     Copy-Item -LiteralPath $Script -Destination (Join-Path $root "install.ps1")

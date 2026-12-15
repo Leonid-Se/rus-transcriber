@@ -98,7 +98,7 @@ $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
 function GitQuiet([string]$repo) { & git -C $repo -c user.name=synthetic -c user.email=synthetic@example.invalid -c core.hooksPath= -c commit.gpgsign=false -c core.autocrlf=false @args 2>&1 | Out-Null }
 function Copy-InstallSource([string]$destination) {
     $sourceRoot = Split-Path $Script -Parent
-    foreach ($name in @("runtime-versions.json", "install-runtime.psm1")) {
+    foreach ($name in @("runtime-versions.json", "install-runtime.psm1", "requirements-lock-windows.txt", "models-lock.json")) {
         Copy-Item -LiteralPath (Join-Path $sourceRoot $name) -Destination $destination
     }
     Copy-Item -LiteralPath $Script -Destination (Join-Path $destination "install.ps1")

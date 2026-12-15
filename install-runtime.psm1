@@ -462,6 +462,50 @@ function Restore-PreviousRuntimePair([string]$Program, [string]$Name) {
     if (-not @(Get-ChildItem -LiteralPath $folder -Force).Count) { [IO.Directory]::Delete($folder, $false) }
 }
 
+# Закреплённый набор пакетов (requirements-lock-windows.txt): «имя==версия --hash=sha256:<64 hex>» на строку,
+# комментарии и пустые строки пропускаются, раздел после «# --- sdist-only» — строки без wheel на индексе.
+# Возвращает Versions (имя -> версия, имя нормализовано: нижний регистр, '_' -> '-'), Lines (имя -> строка lock),
+# WheelLines и SdistLines. Любая строка вне формата, повтор имени или пустой файл — отказ исключением.
+function Read-PackageLock([string]$Path) {
+    Assert-NoInstallLinks $Path
+    $versions = @{}; $lines = @{}; $wheelLines = @(); $sdistLines = @()
+    $section = "wheel"
+    foreach ($raw in @(Get-Content -LiteralPath $Path -Encoding UTF8)) {
+        $line = ([string]$raw).Trim()
+        if (-not $line) { continue }
+        if ($line.StartsWith("# --- sdist-only")) { $section = "sdist"; continue }
+        if ($line.StartsWith("#")) { continue }
+        if ($line -notmatch '^([A-Za-z0-9_.-]+)==(\S+) --hash=sha256:([0-9a-f]{64})$') {
+            throw "Строка lock не по формату 'имя==версия --hash=sha256:<64 hex>': $line"
+        }
+        $name = $Matches[1].ToLower().Replace("_", "-")
+        if ($versions.ContainsKey($name)) { throw "Пакет $name повторяется в lock: $Path" }
+        $versions[$name] = $Matches[2]
+        $lines[$name] = $line
+        if ($section -eq "sdist") { $sdistLines += $line } else { $wheelLines += $line }
+    }
+    if (-not $versions.Count) { throw "Lock пуст: $Path" }
+    return [pscustomobject]@{ Versions = $versions; Lines = $lines; WheelLines = $wheelLines; SdistLines = $sdistLines }
+}
+# Сверка состава среды с lock: $null — совпало; иначе строка причин. Ожидаемое должно стоять ровно, лишнее
+# у среды не допускается, кроме $AllowedExtra (gigaam — проверяется отдельно по манифесту моделей).
+function Test-LockComposition($Expected, $Actual, [string[]]$AllowedExtra = @()) {
+    $problems = @()
+    foreach ($name in $Expected.Keys) {
+        $want = [string]$Expected[$name]
+        $got = if ($Actual.ContainsKey($name)) { [string]$Actual[$name] } else { "" }
+        if ($got -cne $want) { $problems += "$name (в lock $want, в среде '$got')" }
+    }
+    foreach ($name in $Actual.Keys) {
+        $got = [string]$Actual[$name]
+        if ($got -and -not $Expected.ContainsKey($name) -and $AllowedExtra -cnotcontains $name) {
+            $problems += "$name=$got (есть в среде, нет в lock)"
+        }
+    }
+    if ($problems.Count) { return ($problems -join "; ") }
+    return $null
+}
+
 Export-ModuleMember -Function Read-RuntimeSpec, Get-InstallEnvironment, Initialize-PrivateRuntime,
     Initialize-PrivateVenv, Find-EnvironmentDonor, Copy-EnvironmentPackages, Save-RuntimeInstallReport, Get-VenvState, Get-RuntimeFacts, Test-RuntimeOk, Assert-NoInstallLinks,
-    Save-PreviousRuntimePair, Restore-PreviousRuntimePair, Remove-InterruptedEnvironment
+    Save-PreviousRuntimePair, Restore-PreviousRuntimePair, Remove-InterruptedEnvironment, Read-PackageLock, Test-LockComposition

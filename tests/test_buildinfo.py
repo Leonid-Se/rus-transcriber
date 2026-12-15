@@ -455,7 +455,8 @@ class BuildTests(unittest.TestCase):
         # An untracked root file here would be installed too: keep scratch work out of the root.
         self.assertEqual(set(buildinfo.root_files(REPO)), expected)
         self.assertLessEqual({"server.py", "worker.py", "buildinfo.py", "cards.html", "workflow.html",
-                              "answer_phrases.tsv", "README.md", "install.ps1", "install-runtime.psm1", "runtime-versions.json"}, expected)
+                              "answer_phrases.tsv", "README.md", "install.ps1", "install-runtime.psm1", "runtime-versions.json",
+                              "requirements-lock-windows.txt", "models-lock.json"}, expected)
 
     def test_new_root_module_ships_without_list_entry(self):
         for name in ("new_module.py", "new_table.tsv", "new_page.html"):

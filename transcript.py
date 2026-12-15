@@ -2461,8 +2461,11 @@ def apply_word_edits(json_path, md_path, edits, by="human", closed=None, answers
 @recording_locked
 def apply_review(json_path, md_path, decisions, by="claude"):
     """decisions: [{"id": "r5", "speaker"?: имя, "text"?: новый текст места, "status"?: "resolved"|"human",
-    "note"?: str}]. Без speaker и text — место принято как есть. status "human" — оставить человеку.
-    Возвращает (data, отчёт)."""
+    "note"?: str, "overlap"?: {"word_ids": [...], "speaker"?: метка/имя вставки,
+    "drop_word_ids"?: [...]}}]. Без speaker и text — место принято как есть. status "human" — оставить
+    человеку. overlap с пустым word_ids — «один говорящий»: место закрыто без изменений; с непустым —
+    реплика разрезается прогонами разметки (основная/вставка), drop_word_ids удаляются второй правкой
+    журнала. Возвращает (data, отчёт)."""
     data = load(json_path)
     original = copy.deepcopy(data)
     items = {i["id"]: i for i in data.get("review") or []}
@@ -2558,6 +2561,168 @@ def apply_review(json_path, md_path, decisions, by="claude"):
             # В паузе нет слов: подтверждать, подписывать и заменять нечего. Соседнее слово ей не принадлежит.
             report.setdefault("conflicts", []).append({"id": it["id"], "why": _empty_pause_refusal(d, it)})
             report.setdefault("pause_refused", []).append(it["id"])
+            continue
+        if "overlap" in d:
+            # «Наложение» (§3.3): ветка после общих гардов выше (confirm_applied, status human,
+            # место человека, asr_problem/listened) — защиты не обходятся, а повторяются для
+            # слов разметки. Все проверки — до любой мутации: отказ не оставляет частичной правки.
+            # Отметки сверяются с сохранённым окном зоны этого места (F1): без зоны у места
+            # карточки разметки не существует, чужие слова в диапазон не принимаются.
+            def ov_refuse(why, rid=it["id"]):
+                report.setdefault("conflicts", []).append({"id": rid, "why": why})
+
+            ov = d.get("overlap")
+            if not isinstance(ov, dict):
+                ov_refuse("неверный формат решения «Наложение»")
+                continue
+            ov_ids = ov.get("word_ids") or []
+            drop_ids = ov.get("drop_word_ids") or []
+            if not isinstance(ov_ids, list) or not isinstance(drop_ids, list) \
+                    or not all(isinstance(x, str) and x for x in ov_ids + drop_ids) \
+                    or len(ov_ids) != len(set(ov_ids)) or len(drop_ids) != len(set(drop_ids)):
+                ov_refuse("неверный диапазон наложения")
+                continue
+            zone = it.get("overlap_zone") if isinstance(it.get("overlap_zone"), dict) else {}
+            zs, ze = zone.get("start"), zone.get("end")
+            if not (_finite_number(zs) and _finite_number(ze) and zs <= ze):
+                ov_refuse("у места нет сохранённой зоны наложения")
+                continue
+            if not ov_ids:
+                if drop_ids:
+                    ov_refuse("дубль без диапазона вставки")
+                    continue
+                loc0 = _find_span(data, it)      # «один говорящий»: как «принято как есть» ниже
+                if loc0 is None:
+                    report.setdefault("not_found", []).append(it["id"])
+                    continue
+                it["status"] = "resolved"
+                report["kept"] += 1
+                if by == "human":
+                    for w in data["segments"][loc0[0]]["words"][loc0[1]:loc0[2]]:
+                        w["by"] = "human"
+                        _mark_provenance(w, "text", by, it["id"])
+                        _mark_provenance(w, "speaker", by, it["id"])
+                report["successful_ids"].append(it["id"])
+                continue
+            new_spk = ov.get("speaker")
+            if not isinstance(new_spk, str) or not new_spk.strip():
+                ov_refuse("не указан говорящий вставки")
+                continue
+            new_spk = new_spk.strip()
+            if set(drop_ids) & set(ov_ids):
+                ov_refuse("дубль входит в диапазон вставки")
+                continue
+            where = {}
+            for si2, seg2 in enumerate(data["segments"]):
+                for wi2, w2d in enumerate(seg2.get("words") or []):
+                    if w2d.get("word_id"):
+                        where[w2d["word_id"]] = (si2, wi2)
+            missing = [x for x in ov_ids + drop_ids if x not in where]
+            if missing:
+                ov_refuse("слов наложения нет в текущей стенограмме: " + ", ".join(missing))
+                continue
+            if len({where[x][0] for x in ov_ids}) != 1:
+                ov_refuse("диапазон не в одной реплике")
+                continue
+            si = where[ov_ids[0]][0]
+            if any(where[x][0] != si for x in drop_ids):
+                ov_refuse("дубль не в той же реплике")
+                continue
+            # Окно зоны места (F1): слова сегмента места, пересекающие сохранённый интервал
+            # зоны, плюс по одному соседу с каждой стороны внутри сегмента — хвост вставки
+            # после конца зоны и дубль перед вставкой остаются разрешимыми, чужая реплика нет.
+            found_place = place_words(data, it)
+            place_ids = found_place[0] if found_place else []
+            place_segs = {where[x][0] for x in place_ids if x in where}
+            if len(place_segs) != 1:
+                ov_refuse("место не найдено в текущей стенограмме")
+                continue
+            pws = data["segments"][place_segs.pop()].get("words") or []
+            hit = [k for k, w in enumerate(pws)
+                   if _finite_number(w.get("s")) and _finite_number(w.get("e")) and w["s"] < ze and w["e"] > zs]
+            if not hit:
+                ov_refuse("в сохранённой зоне нет слов реплики места")
+                continue
+            allowed = {pws[k].get("word_id") for k in range(max(0, hit[0] - 1), min(len(pws), hit[-1] + 2))}
+            outside = [x for x in ov_ids + drop_ids if x not in allowed]
+            if outside:
+                ov_refuse("слова вне окна зоны места: " + ", ".join(outside))
+                continue
+            seg = data["segments"][si]
+            if new_spk == seg["speaker"]:
+                ov_refuse("говорящий вставки совпадает с говорящим реплики")
+                continue
+            foreign = set()
+            for other in decisions:
+                if other is d or other.get("id") == it["id"]:
+                    continue
+                o_item = items.get(other.get("id")) or {}
+                foreign.update(other.get("word_ids") or o_item.get("word_ids") or [])
+                o_ov = other.get("overlap") if isinstance(other.get("overlap"), dict) else {}
+                foreign.update(o_ov.get("word_ids") or [])
+                foreign.update(o_ov.get("drop_word_ids") or [])
+            if (set(ov_ids) | set(drop_ids)) & foreign:
+                ov_refuse("диапазон пересекается с другой карточкой в этой пачке")
+                continue
+            ws = seg["words"]
+            insert_words = [w for w in ws if w.get("word_id") in set(ov_ids)]
+            drop_words = [w for w in ws if w.get("word_id") in set(drop_ids)]
+            if by != "human" and any(human_touched(w) for w in insert_words + drop_words):
+                report.setdefault("conflicts", []).append({"id": it["id"], "kept_edits": ["human"]})
+                if any(human_touched(w) for w in insert_words):
+                    _propose_from_review(data, it, {"text": " ".join(w["w"] for w in insert_words),
+                                                    "speaker": new_spk, "word_ids": ov_ids}, by, report)
+                continue
+            seen_before = _seen_snapshot([(w, seg["speaker"]) for w in ws
+                                          if w.get("word_id") in set(ov_ids) | set(drop_ids)])
+            before_text = seg.get("text") or " ".join(w["w"] for w in ws)
+            drop_set = set(drop_ids)
+            runs = []
+            for w in ws:
+                if w.get("word_id") in drop_set:
+                    continue
+                is_insert = w.get("word_id") in set(ov_ids)
+                if runs and runs[-1][1] == is_insert:
+                    runs[-1][0].append(w)
+                else:
+                    runs.append(([w], is_insert))
+            for w in insert_words:
+                _mark_provenance(w, "speaker", by, it["id"])
+                if by == "human":
+                    w["by"] = "human"
+            new_segs = []
+            for run_words, is_insert in runs:
+                spk = new_spk if is_insert else seg["speaker"]
+                new_segs.append({**{k: v for k, v in seg.items() if k not in ("words", "inserts", "emotion")},
+                                 "start": run_words[0]["s"], "end": run_words[-1]["e"], "speaker": spk,
+                                 "label": name_to_label.get(spk, spk if spk != seg["speaker"]
+                                                            else seg.get("label", spk)),
+                                 "words": run_words, "text": " ".join(w["w"] for w in run_words)})
+            if seg.get("inserts") and new_segs:
+                new_segs[0]["inserts"] = seg["inserts"]
+            data["segments"][si:si + 1] = new_segs
+            if drop_words:      # ссылки мест на удалённый дубль снимаются, как у обычной замены
+                _relink_places(data, drop_words, [])
+            seen_changed = _seen_settle(seen_before, [(w, new_spk) for w in insert_words]) if seen_before else []
+            if seen_changed and by != "human":
+                report.setdefault("seen_changed", []).extend(seen_changed)
+            edits.append({"id": it["id"], "t": it["t"], "by": by,
+                          "before": {"text": before_text, "speaker": seg["speaker"]},
+                          "after": {"text": " ".join(w["w"] for w in insert_words), "speaker": new_spk},
+                          "note": d.get("note"),
+                          "overlap": {"word_ids": list(ov_ids), "speaker": new_spk,
+                                      "drop_word_ids": list(drop_ids)},
+                          **({"human_note": d["human_note"]} if d.get("human_note") else {}),
+                          **({"seen_changed": seen_changed} if seen_changed and by != "human" else {})})
+            if drop_words:
+                edits.append({"id": it["id"], "t": it["t"], "by": by,
+                              "before": {"text": " ".join(w["w"] for w in drop_words),
+                                         "speaker": seg["speaker"]},
+                              "after": {"text": "", "speaker": seg["speaker"]},
+                              "note": d.get("note"), "overlap_drop": list(drop_ids)})
+            it["status"] = "resolved"
+            report["applied"] += 1
+            report["successful_ids"].append(it["id"])
             continue
         target = {**it, **({"word_ids": d["word_ids"]} if "word_ids" in d else {})}
         loc = _find_span(data, target)

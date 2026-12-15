@@ -1149,7 +1149,17 @@ def preflight_answers(json_path, md_path, decisions_, free):
         gap_card = T.is_gap_place(it)       # пропуск: цель — слова паузы; word_ids пакета не читаются
         own = set(T.place_words(data, it)[0] if T.place_words(data, it) else []) if gap_card \
             else set(it.get("word_ids") or [])
-        target = own | set(planned.get(aid) or [])
+        # «Наложение» (А7): претензия карточки — не только word_ids места, но и отмеченный
+        # диапазон с дублем из её решения, иначе две карточки правят одни слова без конфликта.
+        ov_ids = set()
+        for dec in decisions_:
+            ov = dec.get("overlap") if isinstance(dec, dict) else None
+            if isinstance(ov, dict) and dec.get("id") == aid:
+                for key in ("word_ids", "drop_word_ids"):
+                    vals = ov.get(key)
+                    if isinstance(vals, list):
+                        ov_ids.update(v for v in vals if isinstance(v, str) and v)
+        target = own | set(planned.get(aid) or []) | ov_ids
         t1, t2 = it.get("t1"), it.get("t2")
         if not target and not gap_card and t1 is not None and t2 is not None:
             # Старые карточки адресуются временем: берём все слова в диапазоне,

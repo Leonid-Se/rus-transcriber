@@ -580,13 +580,18 @@ def conspect_for_document(document_path, name):
         store.close()
 
 
-def materialize_conspects(store, recording_id, *, conspect_id=None, retry_revision=None):
+def materialize_conspects(store, recording_id, *, conspect_id=None, retry_revision=None, restore=False,
+                          only_conspect=False):
     """Записать очередь свёрток записи. Повреждённая копия останавливает только свою свёртку.
 
     conspect_id — чья это операция: отказ бросается лишь за неё, без него — за любую свёртку записи.
     retry_revision — явный повтор для одной свёртки, включая проверку уже выгруженных файлов.
+    restore — сформировать только текущую ревизию в новом корне; решение для старого корня к нему не относится.
+    only_conspect — обрабатывать только conspect_id, не меняя обычную обработку его очереди.
     """
     import conspect
+    if (restore or only_conspect) and conspect_id is None:
+        raise ValueError("conspect-specific mode requires a conspect ID")
     binding = document_binding(store, recording_id)
     json_path = binding["root"] / binding["paths"]["json"]
     with conspect.write_lock(json_path):
@@ -606,7 +611,8 @@ def materialize_conspects(store, recording_id, *, conspect_id=None, retry_revisi
                 ):
                     raise storage.Conflict("Папка или ревизия свёртки изменилась. Повторите выгрузку.")
             completed, damaged = _materialize_conspects_locked(
-                store, recording_id, conspect_id if retry_revision is not None else None)
+                store, recording_id,
+                conspect_id if retry_revision is not None or restore or only_conspect else None, restore=restore)
             if (retry_revision is not None and conspect_id not in damaged
                     and conspect_unsynced(store, conspect_id, retry_revision, completed) is None):
                 documents.publish_conspect_copy(root, [
@@ -619,6 +625,22 @@ def materialize_conspects(store, recording_id, *, conspect_id=None, retry_revisi
 
 _JOURNAL_PHRASE = "ручное восстановление"
 _JOURNAL_STOPPED = "повреждён журнал конспекта; требуется " + _JOURNAL_PHRASE
+RESTORE_PENDING_ERROR = "restore_pending"
+
+
+def restore_pending_marker(operation_cutoff):
+    """Маркер переназначенного корня с границей старых решений конфликтов."""
+    return f"{RESTORE_PENDING_ERROR}:{int(operation_cutoff)}"
+
+
+def _restore_pending_cutoff(error_code):
+    prefix = RESTORE_PENDING_ERROR + ":"
+    if not isinstance(error_code, str) or not error_code.startswith(prefix):
+        return None
+    try:
+        return int(error_code[len(prefix):])
+    except ValueError:
+        return None
 
 
 class JournalStop(ValueError):
@@ -722,16 +744,26 @@ def refresh_conspects(store, recording_id, document_path):
     return report
 
 
-def _materialize_conspects_locked(store, recording_id, only_conspect_id=None):
+def _materialize_conspects_locked(store, recording_id, only_conspect_id=None, *, restore=False):
     import conspect
     completed, damaged = [], {}
     rows = store.db.execute(
-        "SELECT o.conspect_id, o.revision, o.root_id, o.expected_previous_hashes, "
-        "r.path AS root_path, c.json_relative, c.md_relative "
+        "SELECT o.conspect_id, o.revision, o.root_id, o.expected_previous_hashes, o.error_code, "
+        "r.path AS root_path, c.json_relative, c.md_relative, c.current_revision, "
+        "(SELECT rp.error_code FROM conspect_outbox rp WHERE rp.conspect_id=o.conspect_id "
+        "AND rp.root_id=o.root_id AND rp.state!='synced' AND rp.error_code LIKE 'restore_pending:%' "
+        "ORDER BY rp.revision DESC LIMIT 1) AS restore_marker "
         "FROM conspect_outbox o JOIN conspects c USING(conspect_id) "
         "JOIN allowed_roots r USING(root_id) WHERE c.recording_id=? AND o.state='pending' AND (? IS NULL OR c.conspect_id=?) "
-        "ORDER BY c.name, o.revision", (recording_id, only_conspect_id, only_conspect_id)).fetchall()
+        "ORDER BY c.name, o.revision",
+        (recording_id, only_conspect_id, only_conspect_id)).fetchall()
     for row in rows:
+        restore_cutoff = _restore_pending_cutoff(row["error_code"])
+        if restore_cutoff is None:
+            restore_cutoff = _restore_pending_cutoff(row["restore_marker"])
+        restore_retry = restore or restore_cutoff is not None
+        if restore_retry and row["revision"] != row["current_revision"]:
+            continue
         if row["conspect_id"] in damaged:
             continue    # следующая ревизия не обгоняет остановленную
         if store.db.execute(
@@ -742,16 +774,26 @@ def _materialize_conspects_locked(store, recording_id, only_conspect_id=None):
         root = Path(row["root_path"])
         targets = {"json": (row["json_relative"], saved["json"], saved["json_hash"]),
                    "md": (row["md_relative"], saved["md"], saved["md_hash"])}
-        expected = storage._loads(row["expected_previous_hashes"])
+        # Предыдущая ревизия подтверждает файл лишь в прежнем корне. После переназначения
+        # даже совпадающие байты в новом корне считаются внешним файлом.
+        expected = {} if restore_retry else storage._loads(row["expected_previous_hashes"])
         conflicts = []
         overrides = []
         for kind, (relative, desired_bytes, desired_hash) in targets.items():
             target, exists = documents._read_only_target(root, relative)
             current_hash = documents._file_hash(target) if exists else None
             resolved = store.db.execute(
-                "SELECT observed_hash, observed_size, observed_bytes FROM conspect_conflicts WHERE conspect_id=? AND revision=? "
-                "AND kind=? AND relative_path=? AND resolution_operation_id IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+                "SELECT cc.observed_hash, cc.observed_size, cc.observed_bytes, op.rowid AS resolution_rowid "
+                "FROM conspect_conflicts cc JOIN operations op ON op.operation_id=cc.resolution_operation_id "
+                "WHERE cc.conspect_id=? AND cc.revision=? AND cc.kind=? AND cc.relative_path=? "
+                "AND cc.resolution_operation_id IS NOT NULL ORDER BY cc.rowid DESC LIMIT 1",
                 (row["conspect_id"], row["revision"], kind, relative)).fetchone()
+            if resolved is not None and restore_cutoff is not None and resolved["resolution_rowid"] <= restore_cutoff:
+                location = store.db.execute(
+                    "SELECT confirmed_revision FROM conspect_file_locations WHERE conspect_id=? AND kind=?",
+                    (row["conspect_id"], kind)).fetchone()
+                if location is not None and location["confirmed_revision"] is None:
+                    resolved = None
             verdict = documents.file_verdict(current_hash, desired_hash, expected.get(kind), resolved)
             if verdict == "gone_after_confirmation":
                 raise storage.Conflict("external conspect file disappeared after confirmation")
@@ -760,9 +802,10 @@ def _materialize_conspects_locked(store, recording_id, only_conspect_id=None):
             overrides.append((resolved, current_hash, desired_hash, relative))
         if conflicts:
             with store._transaction():
-                store.db.execute("UPDATE conspect_outbox SET state='conflict', error_code='external_edit' "
+                store.db.execute("UPDATE conspect_outbox SET state='conflict', error_code=? "
                                  "WHERE conspect_id=? AND revision=?",
-                                 (row["conspect_id"], row["revision"]))
+                                 (row["error_code"] if restore_retry else "external_edit",
+                                  row["conspect_id"], row["revision"]))
                 for conflict in conflicts:
                     relative = targets[conflict.kind][0]
                     store.db.execute(
@@ -794,6 +837,11 @@ def _materialize_conspects_locked(store, recording_id, only_conspect_id=None):
             store.db.execute("UPDATE conspect_outbox SET state='synced', attempts=attempts+1, "
                              "error_code=NULL WHERE conspect_id=? AND revision=?",
                              (row["conspect_id"], row["revision"]))
+            if restore_retry:
+                store.db.execute(
+                    "UPDATE conspect_outbox SET state='synced', error_code=NULL "
+                    "WHERE conspect_id=? AND revision<? AND state='pending'",
+                    (row["conspect_id"], row["revision"]))
         completed.append((row["conspect_id"], row["revision"]))
     return completed, damaged
 

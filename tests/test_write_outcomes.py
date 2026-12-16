@@ -332,6 +332,67 @@ class RestoreFromBackupNamesWhatIsNotWritten(unittest.TestCase):
     make_recording = test_p5_screen.P5ServiceTests.make_recording
     change_text = test_p5_screen.P5ServiceTests.change_text
 
+    def add_conspect(self, ident, root_id, revisions=1, name="Короткий"):
+        conspect_id = str(uuid.uuid4())
+        payload = {"text": "Сохранённое содержание"}
+        self.store.save_conspect(
+            ident, conspect_id, name, 1, None, payload,
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"), "# Сохранённое содержание\n".encode("utf-8"),
+            f"{name}.conspect.json", f"{name}.conspect.md", root_id, str(uuid.uuid4()),
+            recordings.operation_context(self.store, "human"))
+        for revision in range(2, revisions + 1):
+            self.save_conspect_revision(ident, conspect_id, name, root_id, revision)
+        return conspect_id, name
+
+    def save_conspect_revision(self, ident, conspect_id, name, root_id, revision, store=None):
+        store = store or self.store
+        payload = {"text": f"Сохранённое содержание {revision}"}
+        store.save_conspect(
+            ident, conspect_id, name, 1, revision - 1, payload,
+            json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            f"# Сохранённое содержание {revision}\n".encode("utf-8"),
+            f"{name}.conspect.json", f"{name}.conspect.md", root_id, str(uuid.uuid4()),
+            recordings.operation_context(store, "human"))
+
+    def restore_conspect(self, *, conflict=False, fail_write=False, revisions=1, resolved_conflict=False,
+                         resolved_conflict_kind="json", new_root_json=None):
+        ident, root_id, doc_paths = self.make_recording()
+        conspect_id, name = self.add_conspect(ident, root_id, revisions)
+        if resolved_conflict:
+            recordings.materialize_conspects(self.store, ident, conspect_id=conspect_id)
+            source_root = Path(self.store.db.execute(
+                "SELECT path FROM allowed_roots WHERE root_id=?", (root_id,)).fetchone()["path"])
+            suffix = "json" if resolved_conflict_kind == "json" else "md"
+            (source_root / f"{name}.conspect.{suffix}").write_bytes(b"synthetic external edit")
+            self.save_conspect_revision(ident, conspect_id, name, root_id, 2)
+            recordings.materialize_conspects(self.store, ident, conspect_id=conspect_id)
+            conflict_row = self.store.db.execute(
+                "SELECT conflict_id FROM conspect_conflicts WHERE conspect_id=? AND revision=2 "
+                "AND kind=? AND resolution_operation_id IS NULL",
+                (conspect_id, resolved_conflict_kind)).fetchone()
+            self.assertIsNotNone(conflict_row)
+            self.store.resolve_conspect_conflict(
+                conflict_row["conflict_id"], str(uuid.uuid4()), recordings.operation_context(self.store, "human"))
+            recordings.materialize_conspects(self.store, ident, conspect_id=conspect_id)
+        backup = self.base / "backup.sqlite3"
+        core.backup_store(backup)
+        user_id = self.store.current_identity()["user_id"]
+        new_root = self.base / "restored-docs"
+        new_root.mkdir()
+        json_path = new_root / f"{name}.conspect.json"
+        if conflict:
+            json_path.write_bytes(b"external edit")
+        elif new_root_json is not None:
+            json_path.write_bytes(new_root_json)
+        context = contextlib.nullcontext()
+        if fail_write:
+            import conspect
+            context = mock.patch.object(conspect, "_write_files_raw", side_effect=PermissionError(13, "synthetic"))
+        with context:
+            report = core.restore_from_backup(
+                backup, self.base / "restored.sqlite3", {root_id: new_root}, user_id)
+        return ident, conspect_id, report, new_root, doc_paths, json_path
+
     def restore(self, names=(), later_revisions=0):
         ident, root_id, doc_paths = self.make_recording()
         for number in range(later_revisions):      # ревизии за первой: они ждут её, пока файл занят
@@ -377,7 +438,181 @@ class RestoreFromBackupNamesWhatIsNotWritten(unittest.TestCase):
     def test_restore_that_wrote_everything_has_no_such_warning(self):
         ident, report = self.restore()
         self.assertEqual(report["not_written"], [])
+        self.assertEqual(report["conspects"], {"materialized": [], "not_written": [], "conflicts": []})
         self.assertNotIn("warning", report)
+
+    def test_restore_materializes_conspect_files_and_preserves_document_outcomes(self):
+        ident, conspect_id, report, new_root, doc_paths, json_path = self.restore_conspect()
+        md_path = new_root / "Короткий.conspect.md"
+        self.assertEqual(report["materialized"], [(ident, 1)])
+        self.assertEqual(report["not_written"], [])
+        self.assertTrue((new_root / doc_paths["json"]).is_file())
+        self.assertTrue(json_path.is_file())
+        self.assertEqual(json.loads(json_path.read_bytes())["text"], "Сохранённое содержание")
+        self.assertEqual(md_path.read_bytes(), "# Сохранённое содержание\n".encode("utf-8"))
+        self.assertEqual(report["conspects"]["materialized"],
+                         [{"recording_id": ident, "conspect_id": conspect_id, "revision": 1}])
+        self.assertEqual(report["conspects"]["not_written"], [])
+        self.assertEqual(report["conspects"]["conflicts"], [])
+
+    def test_restore_that_cannot_write_conspect_files_reports_them(self):
+        ident, conspect_id, report, _new_root, _doc_paths, json_path = self.restore_conspect(
+            fail_write=True, revisions=2)
+        rows = report["conspects"]["not_written"]
+        self.assertEqual([(row["recording_id"], row["conspect_id"], row["revision"]) for row in rows],
+                         [(ident, conspect_id, 1), (ident, conspect_id, 2)])
+        self.assertTrue(all(row["error_code"].startswith(recordings.RESTORE_PENDING_ERROR + ":")
+                            for row in rows))
+        self.assertIn("не обновлены", rows[0]["reason"])
+        self.assertFalse(json_path.exists())
+        self.assertTrue(any("не создано — 2" in line for line in report["warning"]), report["warning"])
+        restored = storage.open_store(report["destination"])
+        try:
+            self.assertEqual(recordings.materialize_conspects(
+                restored, ident, conspect_id=conspect_id), [(conspect_id, 2)])
+            self.assertEqual(json.loads(json_path.read_bytes())["text"], "Сохранённое содержание 2")
+        finally:
+            restored.close()
+
+    def test_restore_reports_conspect_conflicts_without_overwriting_them(self):
+        ident, conspect_id, report, _new_root, _doc_paths, json_path = self.restore_conspect(conflict=True)
+        rows = report["conspects"]["conflicts"]
+        self.assertEqual([(row["recording_id"], row["conspect_id"], row["revision"]) for row in rows],
+                         [(ident, conspect_id, 1)])
+        self.assertEqual([item["relative_path"] for item in rows[0]["files"]], ["Короткий.conspect.json"])
+        self.assertEqual(json_path.read_bytes(), b"external edit")
+        self.assertTrue(any("конфликтов — 1" in line for line in report["warning"]), report["warning"])
+
+    def test_restore_materializes_current_conspect_after_resolved_conflict(self):
+        ident, conspect_id, report, new_root, _doc_paths, json_path = self.restore_conspect(
+            resolved_conflict=True)
+        self.assertEqual(report["conspects"]["materialized"],
+                         [{"recording_id": ident, "conspect_id": conspect_id, "revision": 2}],
+                         f"{report['conspects']}; destination JSON exists={json_path.exists()}, "
+                         f"bytes={json_path.read_bytes() if json_path.exists() else None!r}")
+        self.assertEqual(report["conspects"]["not_written"], [])
+        self.assertEqual(report["conspects"]["conflicts"], [])
+        self.assertEqual(json.loads(json_path.read_bytes())["text"], "Сохранённое содержание 2")
+        self.assertEqual((new_root / "Короткий.conspect.md").read_bytes(),
+                         "# Сохранённое содержание 2\n".encode("utf-8"))
+
+    def test_restore_does_not_apply_old_resolution_to_external_file_in_new_root(self):
+        external = b"synthetic external edit"
+        _ident, _conspect_id, report, _new_root, _doc_paths, json_path = self.restore_conspect(
+            resolved_conflict=True, new_root_json=external)
+        conflicts = report["conspects"]["conflicts"]
+        self.assertEqual([item["relative_path"] for item in conflicts[0]["files"]],
+                         ["Короткий.conspect.json"])
+        self.assertEqual(json_path.read_bytes(), external)
+
+    def test_restore_does_not_treat_old_revision_bytes_as_owned_in_new_root(self):
+        old_revision = json.dumps(
+            {"text": "Сохранённое содержание"}, ensure_ascii=False).encode("utf-8")
+        _ident, _conspect_id, report, _new_root, _doc_paths, json_path = self.restore_conspect(
+            resolved_conflict=True, new_root_json=old_revision)
+        conflicts = report["conspects"]["conflicts"]
+        self.assertEqual([item["relative_path"] for item in conflicts[0]["files"]],
+                         ["Короткий.conspect.json"])
+        self.assertEqual(json_path.read_bytes(), old_revision)
+
+    def test_restore_marker_survives_conflict_resolution_and_retry(self):
+        ident, conspect_id, report, new_root, _doc_paths, json_path = self.restore_conspect(
+            resolved_conflict=True, resolved_conflict_kind="md", new_root_json=b"new-root edit")
+        self.assertEqual([item["relative_path"] for item in report["conspects"]["conflicts"][0]["files"]],
+                         ["Короткий.conspect.json"])
+        conflict_id = report["conspects"]["conflicts"][0]["files"][0]["conflict_id"]
+        restored = storage.open_store(report["destination"])
+        try:
+            outbox = restored.db.execute(
+                "SELECT state, error_code FROM conspect_outbox WHERE conspect_id=? AND revision=2",
+                (conspect_id,)).fetchone()
+            self.assertEqual(outbox["state"], "conflict")
+            self.assertTrue(outbox["error_code"].startswith(recordings.RESTORE_PENDING_ERROR + ":"))
+            restored.resolve_conspect_conflict(
+                conflict_id, str(uuid.uuid4()), recordings.operation_context(restored, "human"))
+            self.assertEqual(restored.db.execute(
+                "SELECT error_code FROM conspect_outbox WHERE conspect_id=? AND revision=2",
+                (conspect_id,)).fetchone()["error_code"], outbox["error_code"])
+            self.assertEqual(recordings.materialize_conspects(
+                restored, ident, conspect_id=conspect_id), [(conspect_id, 2)])
+            self.assertEqual(json.loads(json_path.read_bytes())["text"], "Сохранённое содержание 2")
+            self.assertEqual((new_root / "Короткий.conspect.md").read_bytes(),
+                             "# Сохранённое содержание 2\n".encode("utf-8"))
+        finally:
+            restored.close()
+
+    def test_restore_retry_after_a_new_revision_finishes_older_pending_rows(self):
+        ident, conspect_id, report, new_root, _doc_paths, json_path = self.restore_conspect(
+            fail_write=True, revisions=2)
+        restored = storage.open_store(report["destination"])
+        try:
+            saved = restored.get_conspect(conspect_id)
+            self.save_conspect_revision(
+                ident, conspect_id, saved["name"], saved["root_id"], 3, store=restored)
+            self.assertEqual(recordings.materialize_conspects(
+                restored, ident, conspect_id=conspect_id), [(conspect_id, 3)])
+            rows = restored.db.execute(
+                "SELECT state, error_code FROM conspect_outbox WHERE conspect_id=? ORDER BY revision",
+                (conspect_id,)).fetchall()
+            self.assertEqual([(row["state"], row["error_code"]) for row in rows],
+                             [("synced", None), ("synced", None), ("synced", None)])
+            self.assertEqual(json.loads(json_path.read_bytes())["text"], "Сохранённое содержание 3")
+            self.assertEqual((new_root / "Короткий.conspect.md").read_bytes(),
+                             "# Сохранённое содержание 3\n".encode("utf-8"))
+        finally:
+            restored.close()
+
+    def test_restore_continues_writing_other_conspects_after_one_failure(self):
+        ident, root_id, _doc_paths = self.make_recording()
+        failed_id, failed_name = self.add_conspect(ident, root_id, name="Альфа")
+        written_id, written_name = self.add_conspect(ident, root_id, name="Бета")
+        backup = self.base / "backup.sqlite3"
+        core.backup_store(backup)
+        user_id = self.store.current_identity()["user_id"]
+        new_root = self.base / "restored-docs"
+        new_root.mkdir()
+        import conspect
+        write_files = conspect._write_files_raw
+        calls = 0
+
+        def fail_first_write(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise PermissionError(13, "synthetic")
+            return write_files(*args, **kwargs)
+
+        with mock.patch.object(conspect, "_write_files_raw", side_effect=fail_first_write):
+            report = core.restore_from_backup(
+                backup, self.base / "restored.sqlite3", {root_id: new_root}, user_id)
+        self.assertEqual(calls, 2)
+        self.assertEqual(report["conspects"]["materialized"],
+                         [{"recording_id": ident, "conspect_id": written_id, "revision": 1}])
+        self.assertEqual([(row["conspect_id"], row["revision"]) for row in report["conspects"]["not_written"]],
+                         [(failed_id, 1)])
+        self.assertFalse((new_root / f"{failed_name}.conspect.json").exists())
+        self.assertTrue((new_root / f"{written_name}.conspect.json").is_file())
+
+    def test_restore_refuses_backup_missing_current_conspect_outbox(self):
+        import sqlite3
+        ident, root_id, _doc_paths = self.make_recording()
+        conspect_id, _name = self.add_conspect(ident, root_id)
+        backup = self.base / "backup.sqlite3"
+        core.backup_store(backup)
+        db = sqlite3.connect(backup)
+        try:
+            db.execute("DELETE FROM conspect_outbox WHERE conspect_id=? AND revision=1", (conspect_id,))
+            db.commit()
+        finally:
+            db.close()
+        new_root = self.base / "restored-docs"
+        new_root.mkdir()
+        destination = self.base / "restored.sqlite3"
+        with self.assertRaises(core.CoreError):
+            core.restore_from_backup(
+                backup, destination, {root_id: new_root}, self.store.current_identity()["user_id"])
+        self.assertFalse(destination.exists())
+        self.assertEqual(list(new_root.iterdir()), [])
 
 
 class OneRussianTextEverywhere(unittest.TestCase):

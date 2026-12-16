@@ -219,7 +219,8 @@ class RestoreWarningTests(BackupCase):
         destination = self.base / "restored.sqlite3"
         result = core.restore_from_backup(backup, destination, self.mapping(), info["users"][0]["user_id"])
         self.assertEqual(self.named(result["validation"]), damaged)
-        self.assertEqual(result["warning"], info["warning"])
+        self.assertEqual(result["warning"][:len(info["warning"])], info["warning"])
+        self.assertTrue(result["conspects"]["conflicts"])
         self.assertEqual(self.copies(destination), self.copies(backup))
         restored = storage.open_store(destination)
         try:

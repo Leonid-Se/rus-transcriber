@@ -2074,7 +2074,9 @@ class Store:
                 "SELECT 1 FROM conspect_conflicts WHERE conspect_id=? AND revision=? "
                 "AND resolution_operation_id IS NULL", (row["conspect_id"], row["revision"])).fetchone()
             if remaining is None:
-                self.db.execute("UPDATE conspect_outbox SET state='pending', error_code=NULL "
+                self.db.execute("UPDATE conspect_outbox SET state='pending', "
+                                "error_code=CASE WHEN error_code LIKE 'restore_pending:%' "
+                                "THEN error_code ELSE NULL END "
                                 "WHERE conspect_id=? AND revision=? AND state='conflict'",
                                 (row["conspect_id"], row["revision"]))
             return result

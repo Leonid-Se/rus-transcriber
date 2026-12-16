@@ -1046,6 +1046,23 @@ def _not_written_warning(rows):
               for row in rows)]
 
 
+def _conspect_restore_warning(materialized, not_written, conflicts):
+    """Итог формирования файлов свёрток; конфликты и незаписанные файлы не должны выглядеть успехом."""
+    if not not_written and not conflicts:
+        return []
+    lines = [f"Свёртки восстановлены не полностью: записано — {len(materialized)}, "
+             f"не создано — {len(not_written)}, конфликтов — {len(conflicts)}."]
+    lines.extend(
+        f"- запись {row['recording_id']}, свёртка «{row['name']}», ревизия {row['revision']}: {row['reason']}"
+        for row in not_written)
+    lines.extend(
+        f"- запись {row['recording_id']}, свёртка «{row['name']}», ревизия {row['revision']}: "
+        "файл изменён вне программы — решите конфликт на экране (rt.py screen)"
+        + (": " + ", ".join(item["relative_path"] for item in row["files"]) if row["files"] else "")
+        for row in conflicts)
+    return lines
+
+
 def _not_written_reason(row):
     if row.get("state") == "conflict":
         return "файл записи изменён вне программы — решите на экране конфликтов (rt.py screen)"
@@ -1478,13 +1495,14 @@ def _with_leftovers(text, staged, state):
 
 def restore_from_backup(backup_path, destination, root_mapping, user_id, *, replace=True):
     """Мастер восстановления: копия резерва получает новые корни и установку, документы
-    формируются в новых корнях из сохранённых bytes. Живая база подменяется только
+    и свёртки формируются в новых корнях из сохранённых bytes. Живая база подменяется только
     при replace=True и только в Windows: её набор файлов (база, -wal, -shm) переименовывается рядом
     в before-restore-*, ничего не удаляется; из резерва ничего не удаляется (БД-1, S-2).
 
     Порядок: всё, что может дать отказ, — до записи документов в новые корни: проверка резерва и места, копия,
     validate_copy, переназначение в копии, шаг 2 и удержание прежней базы; затем документы, шаги 3–5."""
     import documents
+    import recordings
     import storage
     backup = Path(backup_path).expanduser()
     if not backup.is_file():
@@ -1525,7 +1543,28 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
                 storage.validate_copy(staged, allow_damaged_copies=True, live=False)
                 store = storage.open_store(staged)
                 installation_id = str(uuid.uuid4())
+                restore_operation_cutoff = store.db.execute(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM operations").fetchone()[0]
+                original_root_paths = {row["root_id"]: row["path"] for row in store.db.execute(
+                    "SELECT root_id, path FROM allowed_roots")}
                 document_roots = store.rebind_restored_copy(mapping, installation_id, user_id)
+                missing_conspect_outbox = store.db.execute(
+                    "SELECT 1 FROM conspects c "
+                    "LEFT JOIN conspect_outbox o ON o.conspect_id=c.conspect_id "
+                    "AND o.revision=c.current_revision WHERE o.conspect_id IS NULL LIMIT 1").fetchone()
+                if missing_conspect_outbox is not None:
+                    raise storage.StorageError("нет записи очереди текущей ревизии свёртки")
+                remapped_roots = {
+                    row["root_id"] for row in store.db.execute("SELECT root_id, path FROM allowed_roots")
+                    if os.path.normcase(os.path.abspath(row["path"])) !=
+                    os.path.normcase(os.path.abspath(original_root_paths[row["root_id"]]))
+                }
+                if remapped_roots:
+                    with store._transaction():
+                        for root_id in remapped_roots:
+                            store.db.execute(
+                                "UPDATE conspect_outbox SET error_code=? WHERE root_id=? AND state!='synced'",
+                                (recordings.restore_pending_marker(restore_operation_cutoff), root_id))
             except (storage.StorageError, ValueError) as ex:
                 raise refused(f"восстановление не выполнено ({ex})") from ex
             unreadable = None
@@ -1553,6 +1592,47 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
                         documents.checked_root(root.parent)
                         root.mkdir(exist_ok=True)
                     materialized.extend(documents.materialize_pending(store, root_id, documents.checked_root(root)))
+                conspects_materialized = []
+                conspect_errors = {}
+                conspect_heads = [dict(row) for row in store.db.execute(
+                    "SELECT conspect_id, recording_id, root_id, current_revision "
+                    "FROM conspects ORDER BY recording_id, name")]
+                for head in conspect_heads:
+                    # При переназначении корня сохраняем только текущую версию: решения о файлах старого корня
+                    # неприменимы к новому. Маркер позволяет продолжить после конфликта на новом файле.
+                    try:
+                        conspects_materialized.extend(
+                            {"recording_id": head["recording_id"], "conspect_id": conspect_id,
+                             "revision": revision}
+                            for conspect_id, revision in recordings.materialize_conspects(
+                                store, head["recording_id"], conspect_id=head["conspect_id"],
+                                only_conspect=True, restore=head["root_id"] in remapped_roots))
+                    except (OSError, recordings.JournalStop) as ex:
+                        conspect_errors[head["conspect_id"]] = str(
+                            recordings.conspect_export_failure(ex, saved=False))
+                    except documents.DamagedCopy:
+                        conspect_errors[head["conspect_id"]] = (
+                            "сохранённая копия внешней правки свёртки повреждена; выгрузка остановлена")
+                    except storage.Conflict:
+                        conspect_errors[head["conspect_id"]] = (
+                            "состояние файла свёртки изменилось после проверки; выгрузка остановлена")
+                conspect_unfinished = [dict(row) for row in store.db.execute(
+                    "SELECT c.recording_id, o.conspect_id, c.name, o.revision, o.state, o.error_code "
+                    "FROM conspect_outbox o JOIN conspects c USING(conspect_id) "
+                    "WHERE o.state!='synced' ORDER BY c.recording_id, c.name, o.revision")]
+                conspects_not_written = []
+                conspect_conflicts = []
+                for row in conspect_unfinished:
+                    if row["state"] == "conflict":
+                        row["files"] = [dict(item) for item in store.db.execute(
+                            "SELECT conflict_id, kind, relative_path FROM conspect_conflicts "
+                            "WHERE conspect_id=? AND revision=? AND resolution_operation_id IS NULL ORDER BY rowid",
+                            (row["conspect_id"], row["revision"]))]
+                        conspect_conflicts.append(row)
+                    else:
+                        row["reason"] = conspect_errors.get(
+                            row["conspect_id"], "файлы свёртки остались в очереди записи")
+                        conspects_not_written.append(row)
                 # PR 5б-2: занятый или защищённый от записи файл не обрывает восстановление — называем, что осталось
                 not_written = [dict(row) for row in store.db.execute(
                     "SELECT recording_id, document_revision, state, error_code FROM document_outbox "
@@ -1609,12 +1689,15 @@ def restore_from_backup(backup_path, destination, root_mapping, user_id, *, repl
                        "его после закрытия программы")
     if audio_missing:
         warning.insert(0, f"Аудио не найдено по новым путям у {audio_missing} из {len(audio)} записей. Программа "
-                       "аудио не копирует: положите файлы в восстановленные места аудио под прежними именами, иначе "
-                       "прослушивание и карточки этих записей не найдут звук.")
+                        "аудио не копирует: положите файлы в восстановленные места аудио под прежними именами, иначе "
+                        "прослушивание и карточки этих записей не найдут звук.")
     warning = _not_written_warning(not_written) + _damaged_copies_warning(validation.get("damaged_copies")) + warning
+    warning.extend(_conspect_restore_warning(conspects_materialized, conspects_not_written, conspect_conflicts))
     return {"destination": str(destination), "installation_id": installation_id,
             "previous_saved_as": previous_saved_as, "validation": validation,
             "materialized": materialized, "not_written": not_written, "audio_missing": audio_missing,
+            "conspects": {"materialized": conspects_materialized, "not_written": conspects_not_written,
+                          "conflicts": conspect_conflicts},
             **({"warning": warning} if warning else {})}
 
 

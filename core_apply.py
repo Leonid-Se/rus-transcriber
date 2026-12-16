@@ -115,7 +115,8 @@ def refresh_unapplicable_cards(jp, report):
         return report
     try:
         items = {it.get("id"): it for it in (review_pack.manifest(jp) or {}).get("items") or []}
-        cards = [{**{k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note")
+        cards = [{**{k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note",
+                                                    "overlap_card")
                      if items[aid].get(k) is not None}, "id": aid} for aid in ids if aid in items]
         rep = review_pack.append_cards(jp, cards, actor="system", only=set(ids))   # T257-1: только эти места
     except _card_errors() as ex:

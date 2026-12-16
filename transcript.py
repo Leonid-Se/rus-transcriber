@@ -2553,10 +2553,15 @@ def apply_review(json_path, md_path, decisions, by="claude"):
                                **({"via": "card"} if d.get("via") == "card" else {}),
                                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                                "fingerprint": _listening_fingerprint(heard_words)}
-            it["status"] = "resolved"
-            report["kept"] += 1
-            report["successful_ids"].append(it["id"])
-            continue
+            if "overlap" in d:
+                # прослушивание подтверждено; разметку применит ветка overlap ниже, она же
+                # закроет место (иначе разметка молча терялась под «как есть»)
+                pass
+            else:
+                it["status"] = "resolved"
+                report["kept"] += 1
+                report["successful_ids"].append(it["id"])
+                continue
         if is_gap_place(it) and _place_time(it) is not None and not pause_words(data, *_place_time(it)):
             # В паузе нет слов: подтверждать, подписывать и заменять нечего. Соседнее слово ей не принадлежит.
             report.setdefault("conflicts", []).append({"id": it["id"], "why": _empty_pause_refusal(d, it)})

@@ -1374,6 +1374,141 @@ def _portion_report(jp, info, built):
     return rep
 
 
+def _overlap_card_question(data, place, transcript):
+    """Вопрос карточки «Наложение» для места с причиной overlap и сохранённой зоной, иначе None.
+
+    Окно — слова сегмента места, пересекающие зону, и по одному соседу с каждой стороны внутри
+    сегмента: то самое расширенное окно, которое сервер проверяет при применении (PR-2). Предвыбор —
+    пересечение с зоной. Сохранённые flat_indexes относились к плоскому списку сборки до сохранения:
+    после _ensure_ids слова сегментов лежат с word_id, а поддакивание из inserts в сегменты не попадает,
+    поэтому сопоставление делается явно: плоский список восстанавливается из сегментов с вставками
+    по времени, индекс принимается только если слово реально в сегменте места, в окне и пересекается
+    с зоной; отсутствующие (вставки) в окно не попадают и генерацию не ломают. Дубль-кандидат —
+    тот же приём для duplicate_flat_index, с повторной проверкой повтора в окне; если индекс не
+    подтвердился, кандидат ищется заново по окну, как в worker._overlap_zone_hint.
+    Говорящий вставки: сегментный, чей сегмент пересекает окно и не равен основному; если таких нет —
+    остальные говорящие записи (на двух говорящих — второй), если несколько — выбор человека."""
+    zone = place.get("overlap_zone") if isinstance(place.get("overlap_zone"), dict) else None
+    if zone is None or "overlap" not in (place.get("reasons") or []):
+        return None
+    zs, ze = zone.get("start"), zone.get("end")
+    if not (transcript._finite_number(zs) and transcript._finite_number(ze) and zs <= ze):
+        return None
+    zs, ze = float(zs), float(ze)
+    found = transcript.place_words(data, place)
+    if not found or found[1] or not found[0]:
+        return None
+    where = {}
+    for si, seg in enumerate(data.get("segments") or []):
+        for wi, w in enumerate(seg.get("words") or []):
+            if w.get("word_id"):
+                where[w["word_id"]] = (si, wi)
+    place_segs = {where[x][0] for x in found[0] if x in where}
+    if len(place_segs) != 1:
+        return None
+    si = place_segs.pop()
+    seg = data["segments"][si]
+    ws = seg.get("words") or []
+
+    def hits_zone(w):
+        return (transcript._finite_number(w.get("s")) and transcript._finite_number(w.get("e"))
+                and w["s"] < ze and w["e"] > zs)
+
+    hit = [k for k, w in enumerate(ws) if hits_zone(w)]
+    if not hit:
+        return None
+    lo, hi = max(0, hit[0] - 1), min(len(ws) - 1, hit[-1] + 1)      # расширенное окно внутри сегмента
+    window_src = ws[lo:hi + 1]
+    if any(not isinstance(w.get("word_id"), str) or not w.get("word_id") for w in window_src):
+        return None
+    window = [{"word_id": w["word_id"], "w": w.get("w", ""), "s": w.get("s"), "e": w.get("e")}
+              for w in window_src]
+    window_ids = [w["word_id"] for w in window]
+    # Восстановленный плоский список: слова сегментов (с word_id) вперемешку с вставками inserts
+    # по времени начала — как плоский список сборки до build_replies. Вставка — запись без word_id.
+    flat = []
+    for sj, sg in enumerate(data.get("segments") or []):
+        for w in sg.get("words") or []:
+            flat.append({"s": w.get("s") if transcript._finite_number(w.get("s")) else 0.0,
+                         "word_id": w.get("word_id"), "seg": sj, "word": w})
+        for ins in sg.get("inserts") or []:
+            t = ins.get("t") if isinstance(ins, dict) and transcript._finite_number(ins.get("t")) else 0.0
+            for n, _token in enumerate(str((ins or {}).get("text") or "").split()):
+                flat.append({"s": float(t) + n * 0.001, "word_id": None, "seg": sj, "word": None})
+    flat.sort(key=lambda e: e["s"])                     # стабильно: при равном времени — прежний порядок
+    seg_of = {w["word_id"]: sj for sj, sg in enumerate(data.get("segments") or [])
+              for w in sg.get("words") or [] if w.get("word_id")}
+
+    def mapped(index):
+        """flat[index] -> word_id, только если слово подтвердилось: сегмент места, окно, пересечение зоны."""
+        if type(index) is not int or not 0 <= index < len(flat):
+            return None
+        entry = flat[index]
+        wid = entry["word_id"]
+        if not wid or entry["seg"] != si or wid not in window_ids or not hits_zone(entry["word"]):
+            return None
+        return wid
+
+    preselected = []
+    for index in zone.get("flat_indexes") or []:
+        wid = mapped(index)
+        if wid and wid not in preselected:
+            preselected.append(wid)
+    # Предвыбор по определению — пересечение с зоной: подтверждённые индексы его не сужают и не расширяют.
+    preselected = [wid for wid in window_ids if wid in {ws[k]["word_id"] for k in hit}]
+    import words as W
+    norms = [W.norm_word(w.get("w", "")) for w in window_src]
+    duplicate = mapped(zone.get("duplicate_flat_index"))
+    if duplicate is not None:
+        at = window_ids.index(duplicate)
+        if not (norms[at] and norms[at] in norms[at + 1:]):
+            duplicate = None
+    if duplicate is None:
+        hit_end = max(window_ids.index(ws[k]["word_id"]) for k in hit)
+        duplicate = next((window_ids[j] for j in range(0, hit_end + 1)
+                          if norms[j] and norms[j] in norms[j + 1:]), None)
+    main_speaker = seg.get("speaker")
+    w_start = min(w["s"] for w in window_src if transcript._finite_number(w.get("s")))
+    w_end = max(w["e"] for w in window_src if transcript._finite_number(w.get("e")))
+    intersecting = []
+    for sj, sg in enumerate(data.get("segments") or []):
+        if sj == si or sg.get("speaker") == main_speaker or sg.get("speaker") in intersecting:
+            continue
+        if any(transcript._finite_number(w.get("s")) and transcript._finite_number(w.get("e"))
+               and w["s"] < w_end and w["e"] > w_start for w in sg.get("words") or []):
+            intersecting.append(sg.get("speaker"))
+    candidates = list(intersecting)
+    for name in list(data.get("speakers") or []) + [s.get("speaker") for s in data.get("segments") or []]:
+        if name and name != main_speaker and name not in candidates:
+            candidates.append(name)
+    speaker = intersecting[0] if len(intersecting) == 1 else (
+        candidates[0] if len(candidates) == 1 else None)
+    insert_ids = [wid for wid in preselected if wid != duplicate]
+    drop_ids = [duplicate] if duplicate else []
+    option_speaker = speaker or (candidates[0] if candidates else "")
+    return {
+        "id": place["id"],
+        "question": "Здесь вставка другого говорящего? Отметьте слова вставки и прослушайте фрагмент.",
+        "options": [
+            {"label": "Применить разметку",
+             "decision": {"overlap": {"word_ids": insert_ids, "speaker": option_speaker,
+                                      "drop_word_ids": drop_ids}}},
+            {"label": "Один говорящий",
+             "decision": {"overlap": {"word_ids": [], "speaker": option_speaker,
+                                      "drop_word_ids": []}}},
+        ],
+        "overlap_card": {
+            "words": window,
+            "segment_speaker": main_speaker,
+            "preselected_word_ids": insert_ids,
+            "duplicate_word_id": duplicate,
+            "speaker_candidates": candidates,
+            "speaker": speaker,
+            "zone": {"start": zs, "end": ze},
+        },
+    }
+
+
 def _build_review_pack(job_id, items, rebuild, minutes=None):
     import review_pack as P
     import transcript
@@ -1391,8 +1526,9 @@ def _build_review_pack(job_id, items, rebuild, minutes=None):
             places, portion = _portion_places(jp, data, places, context, minutes, rebuild)
         items = []
         for place in places:
-            card = {"id": place["id"], "question": "Проверьте текст и говорящего. При необходимости введите свой ответ.",
-                    "options": [{"label": "Оставить как есть", "decision": {}}]}
+            card = _overlap_card_question(data, place, transcript) or \
+                {"id": place["id"], "question": "Проверьте текст и говорящего. При необходимости введите свой ответ.",
+                 "options": [{"label": "Оставить как есть", "decision": {}}]}
             if place.get("merged_voice") and place.get("reasons") == ["voice"]:
                 card["question"] = "Кто говорит в этом фрагменте? Прослушайте клип и укажите имя."
             items.append(card)

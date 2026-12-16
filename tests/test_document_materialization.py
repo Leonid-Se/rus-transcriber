@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 from pathlib import Path
 
 import documents
@@ -42,6 +43,20 @@ class DocumentTests(unittest.TestCase):
     def tearDown(self):
         self.store.close()
         self.temp.cleanup()
+
+    def test_prepare_builds_word_index_once_for_many_places(self):
+        import transcript
+        review = {"review": [{"id": f"r{i}", "status": "open", "word_ids": ["w"]}
+                             for i in range(12)]}
+        original = transcript.place_current_text
+        args = (self.recording, 1, 1, 1, self.source, review, self.ctx, self.ctx, "now")
+        with mock.patch.object(transcript, "place_current_text",
+                               side_effect=lambda data, item, by_id=None: original(data, item)):
+            baseline = documents.prepare(*args)
+        with mock.patch.object(transcript, "word_index", wraps=transcript.word_index) as index:
+            result = documents.prepare(*args)
+        self.assertEqual(index.call_count, 1)
+        self.assertEqual(result, baseline)
 
     def test_bytes_manifest_and_historical_name(self):
         op = uid()

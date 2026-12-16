@@ -135,7 +135,8 @@ def answers_payload(json_path):
     store["places"] = {aid: P.place_summary(place, names=names) for aid, place in (store.get("places") or {}).items()}
     # Р4: «Кто отвечает?» — участники базы (по имени); по умолчанию — пользователь установки
     store["participants"] = [{"user_id": k, "name": v} for k, v in names.items()]
-    for key in [k for k in store if k.startswith("_") and k != "_expected_versions"] + ["decisions", "in_force"]:
+    for key in [k for k in store if k.startswith("_") and k != "_expected_versions"] + [
+            "decisions", "in_force", "undo_snapshots", "application_events"]:
         store.pop(key, None)
     return store
 

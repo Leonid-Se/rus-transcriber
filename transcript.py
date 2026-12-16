@@ -237,11 +237,16 @@ def _second_name(data):
     return (model_label(model) or "CTC") if model else "CTC"
 
 
-def place_current_text(data, item):
+def word_index(data):
+    return {w.get("word_id"): w for seg in data.get("segments") or [] for w in seg.get("words") or []}
+
+
+def place_current_text(data, item, by_id=None):
     """Слова места в стенограмме сейчас: по word_ids, а если какого-то уже нет — по времени места.
     У пропуска и места без слов — текст места. Одна функция для обоих отрисовщиков «Сомнений» (PR 7)."""
     if data and not is_gap_place(item):
-        by_id = {w.get("word_id"): w for seg in data.get("segments") or [] for w in seg.get("words") or []}
+        if by_id is None:
+            by_id = word_index(data)
         for place in (item, {k: v for k, v in item.items() if k != "word_ids"}):
             found = place_words(data, place)
             words = [str(by_id[i].get("w", "")) for i in (found[0] if found else None) or [] if i in by_id]

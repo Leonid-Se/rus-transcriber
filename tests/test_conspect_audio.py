@@ -17,6 +17,7 @@ import tempfile
 import threading
 import unittest
 import uuid
+from unittest import mock
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -421,6 +422,26 @@ class ResolveOnRealStoreTests(ConspectAudioCase):
         dumped = json.dumps(preview, ensure_ascii=False)
         self.assertNotIn("audio_path", dumped)
         self.assertNotIn(str(self.source), dumped)
+
+    def test_screen_hashes_once_per_request_and_rechecks_changed_audio(self):
+        import core_screen
+        self.create_recording()
+        self.save_conspect(self.conspect_payload(), "first")
+        self.save_conspect(self.conspect_payload(), "second")
+        proxy = SpyStore(self.store)
+        proxy.close = lambda: None
+        with mock.patch("recordings.open_store", return_value=proxy), \
+                mock.patch("conspect_audio._sha256", wraps=conspect_audio._sha256) as digest:
+            first = core_screen.recording_conspects(self.rid)
+            self.assertEqual(digest.call_count, 1)
+            self.assertEqual(len(first), 2)
+            self.assertTrue(all(p["completeness"] == "complete"
+                                for row in first for p in row["audio_places"]))
+            self.source.write_bytes(b"changed synthetic audio")
+            second = core_screen.recording_conspects(self.rid)
+            self.assertEqual(digest.call_count, 2)
+            self.assertTrue(all(p["error"]["code"] == "audio_fingerprint_mismatch"
+                                for row in second for p in row["audio_places"]))
 
     def test_contiguous_section_words_have_no_warning(self):
         self.create_recording()

@@ -333,6 +333,7 @@ def recording_conspects(recording_id):
         store.current_identity()
         result = []
         loaded = []
+        audio_cache = {}
 
         def data_of():       # стенограмма с разбором, как её читает пересборка файла; один раз на запись
             if not loaded:
@@ -354,7 +355,8 @@ def recording_conspects(recording_id):
                 audio_places = conspect_audio.preview_places_for_payload(
                     item["payload"], recording_id, item["source_revision"],
                     conspect_id=item["conspect_id"],
-                    conspect_revision=int(item["current_revision"]), store=store)["places"]
+                    conspect_revision=int(item["current_revision"]), store=store,
+                    audio_cache=audio_cache)["places"]
                 audio_places_error = None
             except (conspect_audio.ResolveError, KeyError, ValueError, TypeError, OSError,
                     AttributeError, storage.StorageError) as ex:

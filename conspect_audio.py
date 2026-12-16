@@ -284,7 +284,7 @@ def _sha256(path):
     return digest.hexdigest()
 
 
-def _current_audio(store, recording_id, source_payload):
+def _current_audio(store, recording_id, source_payload, audio_cache=None):
     """Текущее место аудио и проверка отпечатка; старый абсолютный путь не участвует."""
     try:
         binding = store.db.execute(
@@ -310,7 +310,15 @@ def _current_audio(store, recording_id, source_payload):
         raise ResolveError("audio_fingerprint_missing",
                            "у исходного снимка нет отпечатка audio_sha256")
     try:
-        actual = _sha256(path)
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if audio_cache is not None and key in audio_cache:
+            actual = audio_cache[key]
+        else:
+            actual = _sha256(path)
+            after = path.stat()
+            if audio_cache is not None and (after.st_mtime_ns, after.st_size) == (stat.st_mtime_ns, stat.st_size):
+                audio_cache[key] = actual
     except OSError as exc:
         raise ResolveError("audio_unavailable", f"аудио не читается: {exc}") from exc
     if actual != expected.strip().lower():
@@ -370,7 +378,7 @@ def preview_places(store, conspect_id, conspect_revision):
 
 
 def preview_places_for_payload(payload, recording_id, source_revision, *, conspect_id,
-                               conspect_revision, store):
+                               conspect_revision, store, audio_cache=None):
     """Предпросмотр по уже загруженному payload свёртки (список конспектов экрана).
 
     Свёртка второй раз не читается; расхождение payload с заданными записью и
@@ -385,10 +393,10 @@ def preview_places_for_payload(payload, recording_id, source_revision, *, conspe
         raise ResolveError("conspect_metadata_mismatch",
                            "метаданные свёртки не совпадают с её содержимым")
     return _preview_places(payload, recording_id, source_revision, conspect_id,
-                           conspect_revision, store)
+                           conspect_revision, store, audio_cache)
 
 
-def _preview_places(payload, recording_id, source_revision, conspect_id, conspect_revision, store):
+def _preview_places(payload, recording_id, source_revision, conspect_id, conspect_revision, store, audio_cache=None):
     if not ((isinstance(payload.get("evidence"), list) and payload["evidence"])
             or (isinstance(payload.get("quotes"), dict) and payload["quotes"])
             or (isinstance(payload.get("unlinked"), list) and payload["unlinked"])):
@@ -404,7 +412,7 @@ def _preview_places(payload, recording_id, source_revision, conspect_id, conspec
         source_payload = None
     if blocked is None:
         try:
-            _current_audio(store, recording_id, source_payload)
+            _current_audio(store, recording_id, source_payload, audio_cache)
         except ResolveError as exc:
             blocked = exc
 

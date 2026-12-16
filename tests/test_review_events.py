@@ -124,6 +124,23 @@ class ReviewEvents(unittest.TestCase):
             self.assertEqual(payload["pack_version"], version)
             self.assertIn("answer_states", payload)
 
+    def test_page_omits_application_history_but_preserves_internal_state(self):
+        import review_page
+        with files() as (jp, md, version):
+            review_pack.add_answers(jp, db_record.answers_for(jp, [{"id": "r2", "version": version, "option": 0,
+                                          "ts": "2026-11-25T10:00:00"}]), "local", trusted_actor="human")
+            core_apply.apply_answers(jp, md)
+            before = review_pack.answers_state(jp)
+            self.assertTrue(before["undo_snapshots"])
+            self.assertTrue(before["application_events"])
+            payload = review_page.answers_payload(jp)
+            self.assertNotIn("undo_snapshots", payload)
+            self.assertNotIn("application_events", payload)
+            self.assertIn("answer_states", payload)
+            after = review_pack.answers_state(jp)
+            self.assertEqual(before["undo_snapshots"], after["undo_snapshots"])
+            self.assertEqual(before["application_events"], after["application_events"])
+
 
 class ValidateCopy(unittest.TestCase):
     def make(self, root, table=True):

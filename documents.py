@@ -1346,9 +1346,10 @@ def prepare(recording_id, source_revision, review_revision, document_revision,
     items = review.get("review", [])
     if not items:
         lines.append("Не указаны.")
+    by_id = transcript_rules.word_index(transcript) if items else None
     for item in items:
         when = transcript_rules._place_time(item)
-        words = transcript_rules.place_current_text(transcript, item)
+        words = transcript_rules.place_current_text(transcript, item, by_id=by_id)
         lines.append(f"- {_md(item['id'])}" + (f" ({_md(transcript_rules.hms(when[0]))})" if when else "")
                      + f": {_md(transcript_rules.place_status_ru(item))}; "
                      + (f"«{_md(words)}»" if words else "слова не указаны"))

@@ -338,12 +338,25 @@ def launch(script, args, src, kind, *, initial_state=None, job_id=None):
     with status.open("x", encoding="utf-8") as stream:
         json.dump({**(initial_state or {}), "state": "queued", "kind": kind, "file": str(src)},
                   stream, ensure_ascii=False)
-    cmd = [sys.executable, str(HERE / script), str(src), "--status", str(status), *args]
-    log = open(JOBS / f"{job_id}.log", "w", encoding="utf-8")
-    flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
-    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                            cwd=str(HERE), creationflags=flags, env=env)
+    log = None
+    try:
+        cmd = [sys.executable, str(HERE / script), str(src), "--status", str(status), *args]
+        log = open(JOBS / f"{job_id}.log", "w", encoding="utf-8")
+        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                                cwd=str(HERE), creationflags=flags, env=env)
+    except BaseException:
+        if log is not None:
+            try:
+                log.close()
+            except OSError:
+                pass
+        try:
+            status.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     import jobslots
     pid_path = _job_path(job_id, ".pid")
     try:

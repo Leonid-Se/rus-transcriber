@@ -204,6 +204,12 @@ def _build_parts(source_parts, index, order):
         selected = set(source["word_ids"])
         intervening_ids = [by_position[position] for position in range(positions[0], positions[-1] + 1)
                            if position in by_position and by_position[position] not in selected]
+        invalid_intervening_ids = [word_id for word_id in intervening_ids if not _valid_word(index[word_id])]
+        if invalid_intervening_ids:
+            raise ResolveError(
+                "word_invalid",
+                "у промежуточных слов исходной ревизии нет текста или корректного времени",
+                invalid_word_ids=invalid_intervening_ids)
         if len(runs) > 1 or intervening_ids:
             warnings.append({"code": "noncontiguous_words", "kind": source["kind"],
                              "also_index": source["also_index"], "source_index": source_index,

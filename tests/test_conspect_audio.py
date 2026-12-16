@@ -62,6 +62,20 @@ class SpyStore:
         return self._store.get_revision(recording_id, kind, revision)
 
 
+class RevisionPayloadStore(SpyStore):
+    """Подменяет только payload снимка ревизии, оставляя аудио и базу настоящими."""
+
+    def __init__(self, store, payload):
+        super().__init__(store)
+        self.payload = payload
+
+    def get_revision(self, recording_id, kind, revision):
+        self.revision_calls.append((recording_id, kind, revision))
+        result = self._store.get_revision(recording_id, kind, revision)
+        result["payload"] = copy.deepcopy(self.payload)
+        return result
+
+
 class ConspectAudioCase(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(prefix="conspect-audio-"))
@@ -275,6 +289,46 @@ class ResolveOnRealStoreTests(ConspectAudioCase):
         self.assertEqual(len(result["warnings"]), 1)
         self.assertEqual(result["warnings"][0]["code"], "noncontiguous_words")
         self.assertEqual(result["warnings"][0]["intervening_word_ids"], ["w2", "w4"])
+
+    def test_invalid_intervening_words_are_structured_errors(self):
+        self.create_recording()
+        payload = self.conspect_payload(evidence=[{"text": "x", "evidence": ["w1", "w3"]}])
+        conspect_id = self.save_conspect(payload)
+        source_payload = self.store.get_revision(self.rid, "transcript", 1)["payload"]
+        variants = {
+            "no_text": lambda item: item.pop("w"),
+            "non_string_text": lambda item: item.update(w=7),
+            "no_start": lambda item: item.pop("s"),
+            "no_end": lambda item: item.pop("e"),
+            "non_numeric_start": lambda item: item.update(s="0.5"),
+            "non_numeric_end": lambda item: item.update(e="0.8"),
+        }
+        for variant, damage in variants.items():
+            with self.subTest(variant=variant):
+                damaged_payload = copy.deepcopy(source_payload)
+                damage(damaged_payload["segments"][0]["words"][1])
+                store = RevisionPayloadStore(self.store, damaged_payload)
+                with self.assertRaises(conspect_audio.ResolveError) as raised:
+                    conspect_audio.resolve(store, conspect_id, 1, section_index=0)
+                self.assertEqual(raised.exception.code, "word_invalid")
+                self.assertEqual(raised.exception.invalid_word_ids, ["w2"])
+                self.assertIn("промежуточных слов", raised.exception.message)
+
+    def test_intervening_word_without_id_breaks_run_but_is_not_listed(self):
+        self.create_recording()
+        payload = self.conspect_payload(evidence=[{"text": "x", "evidence": ["w1", "w3"]}])
+        conspect_id = self.save_conspect(payload)
+        source_payload = self.store.get_revision(self.rid, "transcript", 1)["payload"]
+        source_payload["segments"][0]["words"][1] = {"w": "без ID", "s": 0.5, "e": 0.8}
+        store = RevisionPayloadStore(self.store, source_payload)
+
+        result = conspect_audio.resolve(store, conspect_id, 1, section_index=0)
+
+        self.assertEqual([part["word_ids"] for part in result["parts"]], [["w1"], ["w3"]])
+        self.assertEqual(len(result["warnings"]), 1)
+        self.assertEqual(result["warnings"][0]["code"], "noncontiguous_words")
+        self.assertEqual(result["warnings"][0]["intervening_word_ids"], [])
+        self.assertEqual(result["warnings"][0]["intervening_words"], [])
 
     def test_section_also_parts_are_resolved_and_clipped_separately(self):
         self.create_recording()

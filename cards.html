@@ -53,6 +53,12 @@ audio{width:100%;height:36px}
 .q{font-weight:600;margin:0}
 .priority{color:var(--muted);margin:0}
 .opts{display:grid;gap:6px}
+.ov-words{display:flex;flex-wrap:wrap;gap:6px}
+.ov-word{font:inherit;border:1px solid var(--line);border-radius:999px;padding:4px 10px;background:transparent;color:var(--fg);cursor:pointer}
+.ov-word[data-state="insert"]{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+.ov-word[data-state="drop"]{text-decoration:line-through;color:var(--muted);border-color:var(--warn)}
+.ov-spk select,.ov-spk input{font:inherit;padding:3px 6px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--fg)}
+.card[data-applied="1"] .overlap-card{display:none}
 .opt:disabled{opacity:.55;cursor:not-allowed}
 .opt{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:flex-start;text-align:left;width:100%;padding:9px 12px;border:1px solid var(--line);border-radius:8px;background:transparent;color:var(--fg);font:inherit;cursor:pointer}
 .opt:hover:not(:disabled){border-color:var(--accent)}
@@ -381,6 +387,8 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     if (kind === "keep") return "отмена снята — применённый ответ остаётся";
     let what = {human: "оставлено человеку", skip: "пропущено", voice: "голосовой ответ — распознается на ноутбуке",
                 free: `свой ответ: «${a.text || ""}»`}[kind] || kind || "ответ";
+    if (kind === "overlap") what = overlapAnswerText(a.overlap) +
+      (a.listened ? `, прослушано: ${a.listened === "words" ? "слова верны" : "тишина"}` : "");
     if (kind === "human" && a.text) what += ` («${a.text}»)`;
     if (a.option != null && it.options && it.options[a.option] && (kind === "option" || kind === "recommended"))
       what = `${a.option + 1} — ${it.options[a.option].label}`;
@@ -837,6 +845,27 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   const SUBSCRIBE_FAILED = "Связь с базой потеряна — ответы могли не прийти. Обновите страницу.";
   function note(text, kind) { const n = $("mode-note"); n.textContent = text; n.dataset.kind = kind || ""; n.hidden = !text; }
 
+  // «Наложение»: разметка чипов живёт в Map до отправки (перерисовка карточки её не теряет)
+  const overlapMarks = new Map();
+  function overlapAnswerText(ov) {
+    if (!ov || !(ov.word_ids || []).length) return "наложение: один говорящий";
+    let text = `наложение: вставка — ${ov.speaker || "говорящий не указан"} (${ov.word_ids.length} слов)`;
+    if ((ov.drop_word_ids || []).length) text += `, дубль убрать (${ov.drop_word_ids.length})`;
+    return text;
+  }
+  function overlapState(it, a) {
+    const key = `${it.id}#${revOf(it)}#${man.version}`;
+    let s = overlapMarks.get(key);
+    if (s) return s;
+    const ov = it.overlap_card || {}, saved = a && a.kind === "overlap" ? a.overlap : null;
+    s = saved ? {insert: [...(saved.word_ids || [])], drop: [...(saved.drop_word_ids || [])],
+                 speaker: saved.speaker || ov.speaker || (ov.speaker_candidates || [])[0] || ""}
+              : {insert: [...(ov.preselected_word_ids || [])],
+                 drop: ov.duplicate_word_id ? [ov.duplicate_word_id] : [],
+                 speaker: ov.speaker || (ov.speaker_candidates || [])[0] || ""};
+    overlapMarks.set(key, s);
+    return s;
+  }
   function optionPreview(decision) {
     const d = decision || {}, parts = [];
     if (d.text) parts.push(`текст → «${d.text}»`);
@@ -847,12 +876,13 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     if (d.listened === "words") parts.push("подтвердить после прослушивания: слова верны");
     if (d.listened === "interjections") parts.push("подтвердить после прослушивания: только междометия, не записывать");
     if (d.note) parts.push(`примечание: ${d.note}`);
+    if (d.overlap) parts.push(overlapAnswerText(d.overlap));
     // номера слов человеку ничего не говорят: показываем, сколько слов места подтверждается
     if (Array.isArray(d.word_ids)) parts.push(`подтвердить говорящего у слов места (${d.word_ids.length})`);
     // К-1: противоречие — без служебных имён и хэша предложения
     if (d.contradiction) parts.push(d.contradiction === "keep" ? "слова не меняются, противоречие закрывается" : "противоречие закрывается");
     const other = Object.keys(d).filter(k => !["text", "speaker", "human_after", "status", "reopen", "note", "listened", "word_ids",
-                                               "contradiction", "proposal"].includes(k));
+                                               "contradiction", "proposal", "overlap"].includes(k));
     if (other.length) parts.push("другие параметры: " + other.map(k => `${k}: ${JSON.stringify(d[k])}`).join(", "));
     return parts.join("; ") || "оставить как есть";
   }
@@ -1076,6 +1106,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
       // К-21: сначала вид ответа (пропуск, отмена, «Оставить человеку»), потом вариант и текст
       const kind = a && kindOf(a);
       if (a) what = (kind === "skip" ? "ответ: пропущено" : kind === "revert" ? "ответ: отмена ответа" :
+        kind === "overlap" ? "ответ: " + overlapAnswerText(a.overlap) :
         kind === "human" ? "ответ: оставлено человеку" + (a.text ? ` («${a.text}»)` : "") :
         a.option != null && opts[a.option] ? `ответ: ${a.option + 1} — ${opts[a.option].label}` :
         a.text ? `ответ: «${a.text}»` : "ответ: " + (kind || "без вида")) +
@@ -1374,6 +1405,104 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
       }
     }
 
+    const ovCard = it.overlap_card && Array.isArray(it.overlap_card.words) && it.overlap_card.words.length ?
+      it.overlap_card : null;
+    if (ovCard) {
+      // «Наложение» (PR-3): чипы окна зоны вместо обычных вариантов; разметка уходит ответом вида
+      // overlap, окно и говорящего окончательно проверит сервер при «Применить» (PR-2)
+      const box = document.createElement("div"); box.className = "overlap-card";
+      // место сбоя прохода: разметка применится только с подтверждением прослушивания (F2)
+      const needsListen = !!it.asr_state || it.options.some(isListen);
+      const hint = document.createElement("p"); hint.className = "side";
+      hint.textContent = "Подсвечено — слова вставки. Клик по слову: вставка ↔ основная речь; " +
+        "зачёркнутое слово — предполагаемый дубль, клик снимает отметку." +
+        (needsListen ? " Сначала прослушайте фрагмент целиком: подтверждение прослушивания уйдёт с разметкой." : "");
+      const wordsBox = document.createElement("div"); wordsBox.className = "ov-words";
+      const st = overlapState(it, a);
+      const applyBtn = document.createElement("button"); applyBtn.className = "btn primary"; applyBtn.type = "button";
+      applyBtn.textContent = "Применить разметку";
+      const refreshOv = () => {
+        wordsBox.querySelectorAll(".ov-word").forEach(chip => {
+          const wid = chip.dataset.wordId;
+          const mark = st.insert.includes(wid) ? "insert" : st.drop.includes(wid) ? "drop" : "main";
+          chip.dataset.state = mark;
+          chip.setAttribute("aria-pressed", String(mark === "insert"));
+        });
+        applyBtn.disabled = !st.insert.length || !String(st.speaker || "").trim() ||
+          (needsListen && !heardNow);
+      };
+      ovCard.words.forEach(w => {
+        const chip = document.createElement("button"); chip.className = "ov-word"; chip.type = "button";
+        chip.textContent = w.w || ""; chip.dataset.wordId = w.word_id;
+        chip.title = "Отметить как вставку или вернуть в основную речь";
+        chip.onclick = () => {
+          pendingConfirmation.delete(c);
+          st.insert = st.insert.filter(x => x !== w.word_id);
+          st.drop = st.drop.filter(x => x !== w.word_id);
+          if (chip.dataset.state === "main") st.insert.push(w.word_id);
+          refreshOv();
+        };
+        wordsBox.append(chip);
+      });
+      const spkRow = document.createElement("div"); spkRow.className = "ov-spk row";
+      const candidates = ovCard.speaker_candidates || [];
+      if (candidates.length === 1) {
+        const s = document.createElement("span");
+        s.textContent = `Говорящий вставки: ${candidates[0]}`;
+        s.dataset.speaker = candidates[0];
+        st.speaker = candidates[0];
+        spkRow.append(s);
+      } else {
+        const lab = document.createElement("label"); lab.textContent = "Говорящий вставки: ";
+        if (candidates.length > 1) {
+          const sel = document.createElement("select");
+          candidates.forEach(name => { const o = document.createElement("option"); o.value = name; o.textContent = name; sel.append(o); });
+          sel.value = st.speaker || candidates[0];
+          st.speaker = sel.value;
+          sel.onchange = () => { st.speaker = sel.value; refreshOv(); };
+          lab.append(sel);
+        } else {
+          const inp = document.createElement("input"); inp.type = "text"; inp.placeholder = "Имя говорящего вставки";
+          inp.value = st.speaker || "";
+          inp.addEventListener("input", () => { st.speaker = inp.value; refreshOv(); });
+          lab.append(inp);
+        }
+        spkRow.append(lab);
+      }
+      const ordered = (ids) => ovCard.words.map(w => w.word_id).filter(x => ids.includes(x));
+      const currentOverlap = () => ({word_ids: ordered(st.insert),
+        speaker: String(st.speaker || "").trim(), drop_word_ids: ordered(st.drop)});
+      const sendOverlap = (listened, ov) => {
+        const body = {kind: "overlap", overlap: ov};
+        if (listened) body.listened = listened;
+        if (needsListen && heardHere.has(listenKey)) body.played = true;
+        send(it, body, state);
+      };
+      applyBtn.onclick = () => sendOverlap(needsListen ? "words" : null, currentOverlap());
+      const oneBtn = document.createElement("button"); oneBtn.className = "btn"; oneBtn.type = "button";
+      oneBtn.textContent = "Один говорящий";
+      oneBtn.onclick = () => sendOverlap(needsListen ? "words" : null, {word_ids: [],
+        speaker: String(st.speaker || (candidates[0] || "")).trim(), drop_word_ids: []});
+      const acts = document.createElement("div"); acts.className = "row";
+      acts.append(applyBtn, oneBtn);
+      box.append(hint, wordsBox, spkRow, acts);
+      if (needsListen) {
+        // F2: подтверждение прослушивания рядом с разметкой — отдельной кнопкой «как есть» карточку не закрыть
+        const listenRow = document.createElement("div"); listenRow.className = "row";
+        ["words", "silence"].forEach(mode => {
+          const opt = it.options.find(o => o.decision && o.decision.listened === mode);
+          if (!opt) return;
+          const b = document.createElement("button"); b.className = "btn"; b.type = "button";
+          b.textContent = opt.label; b.dataset.listen = mode;
+          if (!heardNow) { b.disabled = true; b.title = LISTEN_FIRST; }
+          b.onclick = () => sendOverlap(mode, currentOverlap());
+          listenRow.append(b);
+        });
+        if (listenRow.children.length) box.append(listenRow);
+      }
+      c.append(box);
+      refreshOv();
+    }
     const opts = document.createElement("div"); opts.className = "opts";
     it.options.forEach((o, k) => {
       if (isListen(o) && !canHear && !heardNow) return;
@@ -1391,7 +1520,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
       b.onclick = () => send(it, isListen(o) && heardHere.has(listenKey) ? {option: k, played: true} : {option: k}, state);
       opts.append(b);
     });
-    c.append(opts);
+    if (!ovCard) c.append(opts);
     if (!heardNow && it.options.some(isListen)) {
       const h = document.createElement("p"); h.className = "note listen-hint";
       h.textContent = canHear ? LISTEN_FIRST : NO_CLIP_LISTEN; c.append(h);
@@ -1546,6 +1675,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     const who = it.speaker ? it.speaker + ": " : "", was = (it.text || "").trim();
     if (row.group === "keep") return who + (was ? `«${was}»` : "пауза");
     if (row.was_now) { const [b, n] = row.was_now.split(" → "); return (b.trim() ? who + b.trim() : "пауза") + " → " + (n || "").trim(); }
+    if (a && kindOf(a) === "overlap") return (was ? who + was + " → " : "") + overlapAnswerText(a.overlap);
     const opt = a && a.option != null ? ((it.options || [])[a.option] || {}) : null;
     const now = opt ? ((opt.decision || {}).text || opt.label || optionPreview(opt.decision)) : (a && a.text) || "ответ";
     return (was ? who + was : "пауза") + " → " + now;

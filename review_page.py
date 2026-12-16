@@ -352,7 +352,8 @@ def apply_plan(json_path, markdown):
         if guard:
             renew = False
             if guard != P.FREE_OUTSIDE and aid in places:   # будет ли новая редакция (append_cards)
-                q = {k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note")
+                q = {k: items[aid].get(k) for k in ("question", "options", "recommended", "answer_mode", "note",
+                                                    "overlap_card")
                      if items[aid].get(k) is not None}
                 new, _ = P._card(T, data, places[aid], {**q, "id": aid}, priority_context)
                 renew = new is not None and not P._same_question(items[aid], new)

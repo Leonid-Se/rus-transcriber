@@ -282,7 +282,7 @@ OFF_REFUSED = ("Ремонт мест записей требует подтве
 
 class PlanChanged(RuntimeError):
     """T270-3: план ремонта записи под замком не совпал с подтверждённым."""
-_CARD_FIELDS = ("question", "options", "recommended", "answer_mode", "note")
+_CARD_FIELDS = ("question", "options", "recommended", "answer_mode", "note", "overlap_card")
 
 
 def _unmark(row, old, aid):

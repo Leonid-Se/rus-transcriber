@@ -394,5 +394,392 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     }
     return prefix + text;
   }
+  // TS_D1_PLACEHOLDER
+  function initCards() {
+    let manifest = null, api = null, controller = null, selectedId = null;
+    let activeAudio = null, activeItem = null, tracker = null, rafId = 0, followPaused = false;
+    let loadSeq = 0, refreshTimer = 0;
+    let panel, scroller, statusEl, returnEl, followInput, nowBtn, prevBtn, nextBtn, viewerLink, toggleBtn;
+    function items() {
+      return manifest && Array.isArray(manifest.items) ? manifest.items.filter(function (it) {
+        return it && typeof it === "object" && typeof it.id === "string";
+      }) : [];
+    }
+    function itemById(id) { return items().find(function (it) { return it.id === id; }) || null; }
+    function cardLabel(item) {
+      const idx = items().findIndex(function (x) { return x.id === (item && item.id); });
+      return idx >= 0 ? "Карточка №" + (idx + 1) : "Карточка";
+    }
+    function findCardEl(id) {
+      if (!cardsList) return null;
+      const cards = cardsList.querySelectorAll(".card[data-id]");
+      for (const c of cards) if (c.dataset.id === id) return c;
+      return null;
+    }
+    function visibleCardIds() {
+      return Array.from(cardsList.querySelectorAll(".card[data-id]")).map(function (c) { return c.dataset.id; }).filter(Boolean);
+    }
+    function fetchBoth() {
+      return Promise.all([fetchJSON("manifest.json"), fetchJSON("api/transcript")]).then(function (res) {
+        return {manifest: res[0], api: res[1]};
+      });
+    }
+    async function loadPair() {
+      const seq = ++loadSeq;
+      let pair = await fetchBoth();
+      if (seq !== loadSeq) return null;
+      if (pair.api && pair.manifest && pair.api.pack_version !== null && pair.api.pack_version !== pair.manifest.version) {
+        pair = await fetchBoth();
+        if (seq !== loadSeq) return null;
+      }
+      return pair;
+    }
+    function setCollapsed(collapsed) {
+      panel.classList.toggle("ts-collapsed", collapsed);
+      toggleBtn.textContent = collapsed ? "Развернуть" : "Свернуть";
+      toggleBtn.setAttribute("aria-expanded", String(!collapsed));
+    }
+    function buildPanel() {
+      panel = make("aside", "ts-side");
+      panel.id = "ts-panel";
+      panel.setAttribute("aria-label", "Стенограмма");
+      const head = make("div", "ts-head");
+      head.appendChild(make("strong", null, "Стенограмма"));
+      viewerLink = make("a", "ts-link", "Открыть отдельно");
+      viewerLink.href = "transcript.html";
+      head.appendChild(viewerLink);
+      toggleBtn = make("button", "ts-btn", "Свернуть");
+      toggleBtn.type = "button";
+      head.appendChild(toggleBtn);
+      panel.appendChild(head);
+      const controls = make("div", "ts-controls");
+      const followLabel = make("label");
+      followInput = doc.createElement("input");
+      followInput.type = "checkbox"; followInput.checked = true; followInput.id = "ts-follow";
+      followLabel.appendChild(followInput);
+      followLabel.appendChild(doc.createTextNode(" Следовать за звуком"));
+      controls.appendChild(followLabel);
+      nowBtn = make("button", "ts-btn", "К текущему слову"); nowBtn.type = "button"; controls.appendChild(nowBtn);
+      prevBtn = make("button", "ts-btn", "←"); prevBtn.type = "button";
+      prevBtn.title = "Предыдущая карточка"; prevBtn.setAttribute("aria-label", "Предыдущая карточка"); controls.appendChild(prevBtn);
+      nextBtn = make("button", "ts-btn", "→"); nextBtn.type = "button";
+      nextBtn.title = "Следующая карточка"; nextBtn.setAttribute("aria-label", "Следующая карточка"); controls.appendChild(nextBtn);
+      panel.appendChild(controls);
+      statusEl = make("div", "ts-status", "Карточка не выбрана — выберите карточку или запустите её клип.");
+      statusEl.setAttribute("role", "status");
+      panel.appendChild(statusEl);
+      returnEl = make("div", "ts-return-note");
+      returnEl.hidden = true;
+      panel.appendChild(returnEl);
+      scroller = make("div", "ts-scroll");
+      scroller.tabIndex = 0;
+      scroller.setAttribute("aria-label", "Текст стенограммы");
+      controller = createTranscriptController(scroller);
+      panel.appendChild(scroller);
+      const shell = make("div", "ts-shell");
+      cardsRoot.parentNode.insertBefore(shell, cardsRoot);
+      shell.appendChild(panel);
+      shell.appendChild(cardsRoot);
+      doc.body.classList.add("ts-d1");
+      if (win.matchMedia && win.matchMedia("(max-width: 1039px)").matches) setCollapsed(true);
+      toggleBtn.addEventListener("click", function () { setCollapsed(!panel.classList.contains("ts-collapsed")); });
+      followInput.addEventListener("change", function () {
+        if (followInput.checked) {
+          followPaused = false;
+          const target = currentTargetEl();
+          if (target) scrollScrollerTo(scroller, target);
+        }
+      });
+      nowBtn.addEventListener("click", function () {
+        followPaused = false;
+        const target = currentTargetEl();
+        if (!target) return;
+        if (panel.classList.contains("ts-collapsed")) setCollapsed(false);
+        scrollScrollerTo(scroller, target);
+      });
+      prevBtn.addEventListener("click", function () { stepCard(-1); });
+      nextBtn.addEventListener("click", function () { stepCard(1); });
+      ["wheel", "touchstart"].forEach(function (ev) {
+        scroller.addEventListener(ev, function () { followPaused = true; }, {passive: true});
+      });
+      scroller.addEventListener("keydown", function (e) {
+        if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(e.key)) followPaused = true;
+      });
+    }
+    function bindingTarget(binding) {
+      if (!binding || !controller) return null;
+      if (binding.kind === "words") return controller.placeTarget();
+      if (binding.kind === "gap") return controller.timeTarget(binding.interval[0]);
+      if (binding.kind === "anchor") return controller.timeTarget(binding.t);
+      return null;
+    }
+    function currentTargetEl() {
+      const active = controller && controller.activeTarget();
+      if (active) return active;
+      const item = selectedId ? itemById(selectedId) : null;
+      if (!item || !api || !manifest) return null;
+      return bindingTarget(P.resolveBinding(item, api, manifest.version));
+    }
+    function updateCurrentCardClass() {
+      if (!cardsList) return;
+      cardsList.querySelectorAll(".card[data-id]").forEach(function (card) {
+        card.classList.toggle("ts-card-current", !!selectedId && card.dataset.id === selectedId);
+      });
+    }
+    function updateNav() {
+      if (!prevBtn) return;
+      const ids = visibleCardIds();
+      const idx = selectedId ? ids.indexOf(selectedId) : -1;
+      prevBtn.disabled = !ids.length || idx === 0;
+      nextBtn.disabled = !ids.length || (idx >= 0 && idx === ids.length - 1);
+      const item = selectedId ? itemById(selectedId) : null;
+      if (viewerLink) {
+        if (item) {
+          viewerLink.href = "transcript.html?card=" + encodeURIComponent(item.id) +
+            "&rev=" + encodeURIComponent(Number.isInteger(item.rev) ? item.rev : 1) +
+            "&version=" + encodeURIComponent(manifest && manifest.version ? manifest.version : "");
+        } else viewerLink.href = "transcript.html";
+      }
+      panel.classList.toggle("ts-d1-active", !!item);
+    }
+    function applySelection(options) {
+      if (!controller || !statusEl) return;
+      const item = selectedId ? itemById(selectedId) : null;
+      if (!item) {
+        controller.setBinding(null);
+        statusEl.textContent = "Карточка не выбрана — выберите карточку или запустите её клип.";
+        updateCurrentCardClass(); updateNav();
+        return;
+      }
+      const binding = P.resolveBinding(item, api, manifest && manifest.version);
+      controller.setBinding(binding);
+      statusEl.textContent = bindingText(item, binding, cardLabel(item));
+      updateCurrentCardClass(); updateNav();
+      if (options && options.scroll) {
+        const target = bindingTarget(binding);
+        if (target) {
+          if (panel.classList.contains("ts-collapsed")) setCollapsed(false);
+          scrollScrollerTo(scroller, target);
+        }
+      }
+    }
+    function decorateCards() {
+      if (!cardsList) return;
+      cardsList.querySelectorAll(".card[data-id]").forEach(function (card) {
+        card.classList.toggle("ts-card-current", !!selectedId && card.dataset.id === selectedId);
+        if (card.dataset.tsDecorated) return;
+        const head = card.querySelector(".head") || card;
+        const btn = make("button", "ts-show", "В стенограмме");
+        btn.type = "button";
+        btn.title = "Показать в стенограмме";
+        btn.setAttribute("aria-label", "Показать в стенограмме");
+        head.appendChild(btn);
+        card.dataset.tsDecorated = "1";
+      });
+      if (selectedId && !findCardEl(selectedId)) {
+        stopPlayback(true);
+        selectedId = null;
+        controller.setBinding(null);
+        if (statusEl) statusEl.textContent = "Карточка скрыта фильтром или списком — выберите другую.";
+        updateNav(); updateCurrentCardClass();
+      }
+    }
+    function stopPlayback(clear) {
+      cancelRaf();
+      const old = activeAudio;
+      activeAudio = null; activeItem = null; tracker = null;
+      if (old && !old.paused) { try { old.pause(); } catch (_) {} }
+      if (clear && controller) controller.clearActive();
+    }
+    function cancelRaf() {
+      if (rafId) { try { win.cancelAnimationFrame(rafId); } catch (_) {} rafId = 0; }
+    }
+    function syncPlayback(reset) {
+      if (!activeAudio || !activeItem || !controller) return;
+      const recordT = P.clipRecordTime(activeItem, activeAudio.currentTime);
+      if (recordT === null) { controller.clearActive(); return; }
+      if (reset) tracker = P.buildActiveTracker(api && api.segments || []);
+      const ids = tracker ? tracker.advance(recordT) : P.activeIdsAt(api && api.segments || [], recordT);
+      controller.setActive(ids);
+      if (followInput && followInput.checked && !followPaused && !panel.classList.contains("ts-collapsed")) {
+        const target = controller.activeTarget();
+        if (target && !isVisibleIn(scroller, target)) scrollScrollerTo(scroller, target);
+      }
+    }
+    function startRaf() {
+      cancelRaf();
+      function tick() {
+        if (!activeAudio) return;
+        syncPlayback(false);
+        rafId = win.requestAnimationFrame(tick);
+      }
+      rafId = win.requestAnimationFrame(tick);
+    }
+    function mediaEvent(e) {
+      const audio = e.target;
+      if (!audio || !audio.tagName || audio.tagName.toLowerCase() !== "audio") return;
+      if (!cardsList.contains(audio)) return;
+      const card = audio.closest(".card[data-id]");
+      if (!card) return;
+      const id = card.dataset.id;
+      if (e.type === "play") {
+        if (activeAudio && activeAudio !== audio) stopPlayback(true);
+        const item = itemById(id);
+        if (!item) return;
+        activeAudio = audio; activeItem = item;
+        if (selectedId !== id) selectCard(id, {scroll: true, explicit: true, keepAudio: true});
+        else applySelection({scroll: true});
+        tracker = P.buildActiveTracker(api && api.segments || []);
+        syncPlayback(false);
+        startRaf();
+      } else if (activeAudio === audio) {
+        if (e.type === "pause" || e.type === "ended") {
+          cancelRaf(); syncPlayback(false);
+        } else if (e.type === "seeked") {
+          cancelRaf(); syncPlayback(true);
+          if (activeAudio && !activeAudio.paused) startRaf();
+        } else if (e.type === "timeupdate" && !rafId) {
+          syncPlayback(false);
+        }
+      }
+    }
+    function selectCard(id, options) {
+      const opts = options || {};
+      const item = itemById(id);
+      if (!item) return;
+      const explicit = opts.explicit !== false;
+      if (explicit && selectedId && selectedId !== id && activeAudio && !opts.keepAudio) stopPlayback(true);
+      selectedId = id;
+      applySelection({scroll: opts.scroll !== false});
+    }
+    function stepCard(delta) {
+      const ids = visibleCardIds();
+      if (!ids.length) return;
+      let idx = selectedId ? ids.indexOf(selectedId) : -1;
+      let nextIdx;
+      if (idx < 0) nextIdx = delta > 0 ? 0 : ids.length - 1;
+      else nextIdx = Math.max(0, Math.min(ids.length - 1, idx + delta));
+      const id = ids[nextIdx];
+      if (!id) return;
+      selectCard(id, {scroll: true, explicit: true});
+      const card = findCardEl(id);
+      if (card && typeof card.scrollIntoView === "function") {
+        card.scrollIntoView({block: "nearest", behavior: prefersReduced() ? "auto" : "smooth"});
+      }
+    }
+    function meaningfulMutations(mutations) {
+      for (const m of mutations) {
+        if (m.target && m.target.nodeType === 1 && m.target.closest && m.target.closest(".ts-side")) continue;
+        const nodes = Array.from(m.addedNodes || []).concat(Array.from(m.removedNodes || []));
+        if (!nodes.length) return true;
+        if (nodes.some(function (n) {
+          return !(n.nodeType === 1 && n.classList && (n.classList.contains("ts-show") || n.classList.contains("ts-return-note")));
+        })) return true;
+      }
+      return false;
+    }
+    function scheduleRefresh(delay) {
+      clearTimeout(refreshTimer);
+      refreshTimer = win.setTimeout(function () { refresh(); }, delay || 500);
+    }
+    function applyPair(pair) {
+      const oldManifest = manifest;
+      const oldSelected = selectedId ? itemById(selectedId) : null;
+      const versionChanged = !oldManifest || pair.manifest.version !== oldManifest.version;
+      const revChanged = !oldManifest || (pair.manifest.pack_rev || 0) !== (oldManifest.pack_rev || 0);
+      if (versionChanged) {
+        if (activeAudio) stopPlayback(true);
+        selectedId = null;
+      } else if (revChanged && selectedId) {
+        const nextItem = (Array.isArray(pair.manifest.items) ? pair.manifest.items : []).find(function (it) {
+          return it && it.id === selectedId;
+        }) || null;
+        if (!oldSelected || !nextItem || nextItem.rev !== oldSelected.rev || nextItem.clip !== oldSelected.clip ||
+            nextItem.clip_t1 !== oldSelected.clip_t1 || nextItem.t1 !== oldSelected.t1) {
+          if (activeAudio) stopPlayback(true);
+          selectedId = null;
+        } else if (activeItem && activeAudio) {
+          activeItem = nextItem;
+        }
+      }
+      manifest = pair.manifest; api = pair.api;
+      if (!panel) buildPanel();
+      controller.setData(api);
+      decorateCards();
+      if (selectedId) applySelection({scroll: false});
+      else {
+        controller.setBinding(null);
+        if (statusEl) statusEl.textContent = "Карточка не выбрана — выберите карточку или запустите её клип.";
+        updateNav(); updateCurrentCardClass();
+      }
+    }
+    async function refresh() {
+      try {
+        const pair = await loadPair();
+        if (pair) applyPair(pair);
+      } catch (_) { /* прежний снимок остаётся; обычный разбор не страдает */ }
+    }
+    async function handleReturnQuery() {
+      const params = P.parseQuery(win.location.search);
+      if (!params.card) return;
+      const item = itemById(params.card);
+      if (!item) {
+        returnEl.textContent = "Карточка " + params.card + " не найдена в текущем пакете.";
+        returnEl.hidden = false;
+        return;
+      }
+      const note = P.returnNote(item, params, manifest && manifest.version);
+      if (note) { returnEl.textContent = note; returnEl.hidden = false; }
+      let cardEl = findCardEl(item.id);
+      const deadline = Date.now() + 2500;
+      while (!cardEl && Date.now() < deadline) {
+        const allBtn = doc.getElementById("f-all");
+        if (allBtn && allBtn.getAttribute("aria-pressed") !== "true") allBtn.click();
+        await new Promise(function (resolve) { win.setTimeout(resolve, 100); });
+        cardEl = findCardEl(item.id);
+      }
+      if (!cardEl) {
+        returnEl.textContent = (returnEl.textContent ? returnEl.textContent + " " : "") + "Карточка не появилась в списке.";
+        returnEl.hidden = false;
+        return;
+      }
+      selectCard(item.id, {scroll: true, explicit: true});
+      if (typeof cardEl.scrollIntoView === "function") {
+        cardEl.scrollIntoView({block: "center", behavior: prefersReduced() ? "auto" : "smooth"});
+      }
+    }
+    async function start() {
+      try {
+        const pair = await loadPair();
+        if (!pair) return;
+        applyPair(pair);
+      } catch (_) { return; }
+      doc.addEventListener("play", mediaEvent, true);
+      doc.addEventListener("pause", mediaEvent, true);
+      doc.addEventListener("ended", mediaEvent, true);
+      doc.addEventListener("seeked", mediaEvent, true);
+      doc.addEventListener("timeupdate", mediaEvent, true);
+      cardsList.addEventListener("click", function (e) {
+        const btn = e.target && e.target.closest ? e.target.closest(".ts-show") : null;
+        if (!btn) return;
+        const card = btn.closest(".card[data-id]");
+        if (!card) return;
+        e.preventDefault(); e.stopPropagation();
+        selectCard(card.dataset.id, {scroll: true, explicit: true});
+      });
+      const mo = new MutationObserver(function (mutations) {
+        decorateCards();
+        if (meaningfulMutations(mutations)) scheduleRefresh(500);
+      });
+      mo.observe(cardsList, {childList: true, subtree: true});
+      doc.addEventListener("visibilitychange", function () {
+        if (doc.visibilityState === "visible") scheduleRefresh(100);
+      });
+      win.addEventListener("focus", function () { scheduleRefresh(150); });
+      handleReturnQuery().catch(function () {});
+    }
+    start();
+  }
+  if (cardsRoot && cardsList) initCards();
 })();
 </script>

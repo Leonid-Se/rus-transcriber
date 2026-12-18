@@ -323,14 +323,21 @@ class LocalSave(unittest.TestCase):
           document.activeElement = null;
           globalThis.schedulePlan = () => {};
           globalThis.render = eval("(" + ''' + json.dumps(render_src) + r''' + ")");
+          let reads = 0, renderedReads = 0;
+          const renderCards = globalThis.render;
+          globalThis.render = (...args) => {
+            const result = renderCards(...args);
+            renderedReads = reads;                         // список обработан и карточки перерисованы
+            return result;
+          };
           const stateEl = {textContent: "", isConnected: true};
           const c2Answer = {id: "c2", version: "v1", kind: "option", option: 0, ts: "t1", source: "local"};
           for (const [label, c2Changes] of [["ответ другой карточки не менялся", false], ["ответ другой карточки изменился", true]]) {
             answers = {}; live = {}; delete cardCache.get("c2"); cardCache.clear();
+            reads = 0; renderedReads = 0;
             render();
             const before = cards.c2;
             before.free.value = "неотправленный текст"; before.note.value = "заметка";
-            let reads = 0;
             global.fetch = async (url) => {
               if (url === "api/answer") throw new TypeError("Failed to fetch");
               reads++;
@@ -339,7 +346,12 @@ class LocalSave(unittest.TestCase):
             };
             api = localApi();
             await send(man.items[0], {option: 1}, stateEl);
-            await new Promise((done) => setTimeout(done, 150));
+            const expectedReads = 1 + LOST_RECHECKS;
+            const deadline = Date.now() + 5000;
+            while (renderedReads < expectedReads || (c2Changes && cards.c2 === before)) {
+              if (Date.now() >= deadline) throw Error(label + ": список не завершил обновление другой карточки");
+              await new Promise((done) => setTimeout(done, 10));
+            }
             if (reads !== 1 + LOST_RECHECKS) throw Error(label + ": чтений списка: " + reads);
             const now = cards.c2;
             if (c2Changes && now === before) throw Error(label + ": карточка не перестроена");

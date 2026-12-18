@@ -88,7 +88,7 @@ class WhisperCT2WorkerTests(unittest.TestCase):
         with patch.object(backends, "WhisperCT2", CT2), \
              patch.object(words, "make_chunks", return_value=chunks), \
              patch.object(words, "assign_voices", return_value=0), \
-             patch.object(words, "build_replies", return_value=[]), \
+             patch.object(words, "build_replies", return_value=([], [])), \
              patch.object(words, "overlap_regions", return_value=[]), \
              patch.object(words, "doubt_flags", return_value=0), \
              patch.object(words, "review_items", return_value=[]), \

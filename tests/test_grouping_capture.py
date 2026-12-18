@@ -66,6 +66,16 @@ class GroupingCaptureTests(unittest.TestCase):
         self.assertLess(self.path.stat().st_size, len(content.encode("utf-8")))
         self.assertEqual(self.path.read_bytes()[4:8], b"\0\0\0\0")
 
+    def test_decisions_are_saved_in_capture_not_quality(self):
+        decision = [{"cluster": "c1", "decision": "insufficient_margin", "speaker": None}]
+        quality = {}
+        worker._capture_grouping(self.words, ["c1"] * 4, {}, [], .05, "full",
+                                 "job-1", None, quality, decision_log=decision)
+        with gzip.open(self.path, "rt", encoding="utf-8") as f:
+            obj = json.load(f)
+        self.assertEqual(obj["decisions"], decision)
+        self.assertNotIn("decisions", quality["grouping"])
+
     def test_off(self):
         self.assertEqual(self.capture("off"), {})
         self.assertFalse(self.path.exists())

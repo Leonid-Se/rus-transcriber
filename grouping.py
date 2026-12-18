@@ -18,11 +18,70 @@ def match_scores(scores, minimum, margin):
     return out
 
 
+def separate_overlapping_matches(mapping, spans):
+    """Не объединять одноимённые кластеры, которые звучали одновременно.
+
+    При противоречии обе метки остаются неопознанными: сходство не позволяет
+    безопасно выбрать, кто из двух говорящих действительно владелец профиля.
+    """
+    conflicts = set()
+    intervals = sorted((start, end, label) for start, end, label in spans if label in mapping)
+    for i, (start, end, label) in enumerate(intervals):
+        for other_start, other_end, other in intervals[i + 1:]:
+            if other_start >= end:
+                break
+            if label != other and other_end > start and mapping[label][0] == mapping[other][0]:
+                conflicts.update((label, other))
+    return {label: value for label, value in mapping.items() if label not in conflicts}
+
+
+def profile_decision_log(scores, initial, final, minimum, margin):
+    """Объяснить реально принятые решения о кластерах, не пересчитывая их."""
+    counts = {}
+    for name, _ in final.values():
+        counts[name] = counts.get(name, 0) + 1
+    result = []
+    for label, candidates in scores.items():
+        ranked = sorted((float(value) for value in candidates.values()), reverse=True)
+        if label in initial and label not in final:
+            reason = "excluded_overlap"
+        elif label in final:
+            reason = "merged" if counts[final[label][0]] > 1 else "matched"
+        elif not ranked:
+            reason = "no_profile"
+        elif ranked[0] < minimum:
+            reason = "below_threshold"
+        elif len(ranked) > 1 and ranked[0] - ranked[1] < margin:
+            reason = "insufficient_margin"
+        else:
+            reason = "unmatched"
+        result.append({"cluster": label, "decision": reason,
+                       "speaker": final[label][0] if label in final else None})
+    return result
+
+
 def cluster_order(raw):
     order = {}
     for _, _, speaker in sorted(raw):
         order.setdefault(speaker, f"Спикер {len(order) + 1}")
     return order
+
+
+def segment_labels(replies, references, label_name, label_of, taken=()):
+    """Вернуть новые словари меток, не меняя входные данные."""
+    names, labels = dict(label_name), dict(label_of)
+    used = (set(names) | set(labels.values()) | set(taken) | {r["spk"] for r in replies}
+            | {str(x) for x in references if str(x).startswith("Спикер")})
+    for name in references:
+        if name not in labels and not str(name).startswith("Спикер"):
+            k = 1
+            while f"Спикер {k}" in used:
+                k += 1
+            label = f"Спикер {k}"
+            labels[name] = label
+            names[label] = name
+            used.add(label)
+    return names, labels
 
 
 class LabelAt:
@@ -80,10 +139,11 @@ def weak_voice_words(words, found, minimum):
     return out, weak
 
 
-def reply_groups(words, gap, backchannel):
+def reply_groups(words, gap, backchannel, with_log=False):
     """Копии обновлённых слов и реплики с индексами слов вместо ссылок на них."""
     words = [dict(w) for w in words]
     indices = {id(w): i for i, w in enumerate(words)}
+    log = []
 
     def is_backchannel(ws, prev):
         if prev is not None and str(prev.get("w", "")).rstrip().endswith("?"):
@@ -107,20 +167,33 @@ def reply_groups(words, gap, backchannel):
                 and r["words"][0]["s"] - out[-1]["words"][-1]["e"] < gap \
                 and runs[i + 1]["words"][0]["s"] - r["words"][-1]["e"] < gap:
             if is_backchannel(r["words"], out[-1]["words"][-1]):
+                log.append({"decision": "separated", "reason": "backchannel",
+                            "first_word_id": indices[id(r["words"][0])],
+                            "last_word_id": indices[id(r["words"][-1])]})
                 out[-1].setdefault("inserts", []).append(
                     {"t": r["words"][0]["s"], "speaker": r["spk"], "text": " ".join(w["w"] for w in r["words"])})
                 out[-1]["words"] += runs[i + 1]["words"]
                 i += 2
                 continue
             if len(r["words"]) == 1 and r["words"][0].get("margin", 1) < 0.05:
+                log.append({"decision": "merged", "reason": "short_low_margin",
+                            "first_word_id": indices[id(r["words"][0])],
+                            "last_word_id": indices[id(r["words"][0])]})
                 r["words"][0]["spk"] = out[-1]["spk"]
                 r["words"][0]["voice_doubt"] = True
                 out[-1]["words"] += r["words"] + runs[i + 1]["words"]
                 i += 2
                 continue
         if out and out[-1]["spk"] == r["spk"] and r["words"][0]["s"] - out[-1]["words"][-1]["e"] < gap:
+            log.append({"decision": "merged", "reason": "same_speaker",
+                        "first_word_id": indices[id(r["words"][0])],
+                        "last_word_id": indices[id(r["words"][-1])]})
             out[-1]["words"] += r["words"]
         else:
+            log.append({"decision": "kept", "reason": "separate_run",
+                        "first_word_id": indices[id(r["words"][0])],
+                        "last_word_id": indices[id(r["words"][-1])]})
             out.append({**r, "words": list(r["words"])})
         i += 1
-    return words, [{**r, "words": [indices[id(w)] for w in r["words"]]} for r in out]
+    result = (words, [{**r, "words": [indices[id(w)] for w in r["words"]]} for r in out])
+    return (*result, log) if with_log else result

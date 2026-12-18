@@ -902,11 +902,13 @@ def _is_backchannel(ws, prev=None):
     return len(ws) <= 2 and all(norm_word(w["w"]) in BACKCHANNEL for w in ws)
 
 
-def build_replies(words):
-    updated, replies = grouping.reply_groups(words, REPLY_GAP, BACKCHANNEL)
-    for word, result in zip(words, updated):
-        word.update(result)
-    return [{**reply, "words": [words[i] for i in reply["words"]]} for reply in replies]
+def build_replies(words, with_log=False):
+    result = grouping.reply_groups(words, REPLY_GAP, BACKCHANNEL, with_log=with_log)
+    updated, replies = result[:2]
+    for word, updated_word in zip(words, updated):
+        word.update(updated_word)
+    replies = [{**reply, "words": [words[i] for i in reply["words"]]} for reply in replies]
+    return (replies, result[2]) if with_log else replies
 
 
 def reply_text(ws):

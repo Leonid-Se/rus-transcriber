@@ -5,6 +5,33 @@ import grouping
 
 
 class MatchScoresTests(unittest.TestCase):
+    def test_guest_with_small_margin_and_confident_person(self):
+        scores = {"guest": {"A": .8, "B": .76}, "person": {"A": .9, "B": .6},
+                  "low": {"A": .49, "B": .1}}
+        matches = grouping.match_scores(scores, .5, .08)
+        self.assertEqual(matches, {"person": ("A", .9)})
+        log = grouping.profile_decision_log(scores, matches, matches, .5, .08)
+        self.assertEqual([entry["decision"] for entry in log],
+                         ["insufficient_margin", "matched", "below_threshold"])
+        self.assertIsNone(log[0]["speaker"])
+
+    def test_profile_log_overlap_and_merge(self):
+        scores = {"a": {"A": .9}, "b": {"A": .8}, "c": {"B": .8}, "empty": {}}
+        initial = grouping.match_scores(scores, .5, .08)
+        final = grouping.separate_overlapping_matches(initial, [(0, 2, "a"), (1, 3, "b")])
+        log = grouping.profile_decision_log(scores, initial, final, .5, .08)
+        self.assertEqual([entry["decision"] for entry in log],
+                         ["excluded_overlap", "excluded_overlap", "matched", "no_profile"])
+        self.assertEqual(grouping.profile_decision_log(scores, initial, initial, .5, .08)[0]["decision"], "merged")
+
+    def test_simultaneous_clusters_with_same_profile_are_unknown(self):
+        matches = {"a": ("Anna", .9), "b": ("Anna", .8), "c": ("Boris", .9)}
+        spans = [(0, 2, "a"), (1, 3, "b"), (1, 2, "c")]
+        self.assertEqual(grouping.separate_overlapping_matches(matches, spans), {"c": ("Boris", .9)})
+        self.assertEqual(len(matches), 3)
+        self.assertEqual(grouping.separate_overlapping_matches(matches, [(0, 1, "a"), (1, 2, "b")]), matches)
+        self.assertEqual(grouping.separate_overlapping_matches(matches, [(0, 2, "a"), (1, 2, "c")]), matches)
+
     def test_threshold_margin_unknown_and_repeated_person(self):
         scores = {
             "first": {"A": 0.8, "B": 0.6},
@@ -23,6 +50,17 @@ class MatchScoresTests(unittest.TestCase):
 
 
 class ExistingDecisionsTests(unittest.TestCase):
+    def test_segment_labels_reserve_all_existing_labels_without_mutation(self):
+        names = {"Спикер 1": "a"}
+        labels = {"a": "Спикер 1"}
+        refs = {"a": None, "b": None, "c": None, "Спикер 5": None}
+        new_names, new_labels = grouping.segment_labels(
+            [{"spk": "Спикер 3"}], refs, names, labels, {"Спикер 2"})
+        self.assertEqual(new_labels, {"a": "Спикер 1", "b": "Спикер 4", "c": "Спикер 6"})
+        self.assertEqual(new_names, {"Спикер 1": "a", "Спикер 4": "b", "Спикер 6": "c"})
+        self.assertEqual(names, {"Спикер 1": "a"})
+        self.assertEqual(labels, {"a": "Спикер 1"})
+
     def test_order_and_prior(self):
         self.assertEqual(grouping.cluster_order([(2, 3, "b"), (0, 1, "a"), (0.5, 1, "a")]),
                          {"a": "Спикер 1", "b": "Спикер 2"})
@@ -73,6 +111,16 @@ class ExistingDecisionsTests(unittest.TestCase):
         back[0]["w"] = "hello?"
         _, replies = grouping.reply_groups(back, 1.5, {"да"})
         self.assertEqual(len(replies), 3)
+
+    def test_reply_log_reports_real_rules_without_text(self):
+        words = [{"w": "secret", "spk": "a", "s": 0, "e": 1},
+                 {"w": "word", "spk": "b", "s": 1, "e": 1.1, "margin": .01},
+                 {"w": "more", "spk": "a", "s": 1.1, "e": 2}]
+        _, replies, log = grouping.reply_groups(words, 1.5, {"да"}, with_log=True)
+        self.assertEqual(replies[0]["words"], [0, 1, 2])
+        self.assertIn({"decision": "merged", "reason": "short_low_margin",
+                       "first_word_id": 1, "last_word_id": 1}, log)
+        self.assertNotIn("secret", str(log))
 
 
 if __name__ == "__main__":

@@ -92,7 +92,7 @@ class WhisperFallbackTests(unittest.TestCase):
         quality = {"speaker_fixes": [], "vocab_fixes": []}
         chunks = [{"a": 0, "b": 1, "own": (0, 1)}, {"a": 1, "b": 3, "own": (1, 3)}]
         with patch.object(backends, "WhisperOV", GPU), patch.object(words, "make_chunks", return_value=chunks), \
-             patch.object(words, "assign_voices", return_value=0), patch.object(words, "build_replies", return_value=[]), \
+             patch.object(words, "assign_voices", return_value=0), patch.object(words, "build_replies", return_value=([], [])), \
              patch.object(words, "overlap_regions", return_value=[]), patch.object(words, "doubt_flags", return_value=0), \
              patch.object(words, "review_items", return_value=[]), patch.object(words, "vote3", return_value={}), \
              patch.object(words, "disagreement_times", return_value=disagreement or []):

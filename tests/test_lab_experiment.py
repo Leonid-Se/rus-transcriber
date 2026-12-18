@@ -707,7 +707,7 @@ class CaptureWithRealPipeline(unittest.TestCase):
              mock.patch.object(backends, "WhisperCT2", CT2), \
              mock.patch.object(words, "make_chunks", return_value=chunks), \
              mock.patch.object(words, "assign_voices", return_value=0), \
-             mock.patch.object(words, "build_replies", return_value=[]), \
+             mock.patch.object(words, "build_replies", return_value=([], [])), \
              mock.patch.object(words, "overlap_regions", return_value=[]), \
              mock.patch.object(words, "doubt_flags", return_value=0), \
              mock.patch.object(words, "review_items", return_value=[]):

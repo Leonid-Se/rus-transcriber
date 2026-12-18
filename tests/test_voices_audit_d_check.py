@@ -372,6 +372,18 @@ class ProfileConfusionsTests(unittest.TestCase):
 class MergeTests(unittest.TestCase):
     """Д2: одно имя на несколько кластеров (voices.match, worker.py:1707–1712)."""
 
+    def test_guest_with_small_profile_margin_remains_unmatched(self):
+        guest = np.array([0.70, 0.67, (1 - 0.70**2 - 0.67**2)**0.5])
+        with mock.patch.dict(CLUSTER_VEC, {"S1": guest}):
+            out = run_main(None)
+        self.addCleanup(out.cleanup)
+        ctx = out.captured["voice_ctx"]
+        self.assertNotIn("Спикер 2", ctx["mapping"])
+        self.assertEqual(ctx["mapping"]["Спикер 1"][0], "Анна")
+        self.assertEqual(next(x for x in ctx["grouping_log"] if x["cluster"] == "Спикер 2")["decision"],
+                         "insufficient_margin")
+        self.assertEqual(out.captured["turns"][1]["label"], "Спикер 2")
+
     def test_match_gives_one_name_to_two_clusters_even_for_a_different_similar_person(self):
         cents = {"Спикер 1": VEC["Анна"], "Спикер 2": SIMILAR, "Спикер 3": VEC["Борис"]}
         got = voices.match(cents, VEC)

@@ -48,6 +48,93 @@ class MatchScoresTests(unittest.TestCase):
                                                 "one": {"A": 0.5}}, 0.5, 0),
                          {"tie": ("B", 0.8), "one": ("A", 0.5)})
 
+    def test_support_must_confirm_the_average_vector(self):
+        scores = {"guest": {"A": .70, "B": .10}, "person": {"A": .80, "B": .10}}
+        support = {"guest": {"A": .40}, "person": {"A": .90}}
+        self.assertEqual(grouping.match_scores(scores, .5, .08, support=support),
+                         {"person": ("A", .8)})
+        # нет поддержки у кластера — нет имени (среднего вектора недостаточно)
+        self.assertEqual(grouping.match_scores(scores, .5, .08, support={"person": {"A": .9}}),
+                         {"person": ("A", .8)})
+        # ровно порог поддержки 0,5 проходит, чуть ниже — нет
+        self.assertEqual(grouping.match_scores({"g": {"A": .7}}, .5, .08, support={"g": {"A": .5}}),
+                         {"g": ("A", .7)})
+        self.assertEqual(grouping.match_scores({"g": {"A": .7}}, .5, .08, support={"g": {"A": .49}}), {})
+
+    def test_gender_and_channel_side_must_not_contradict(self):
+        scores = {"a": {"A": .8, "B": .1}, "b": {"A": .8, "B": .1}}
+        genders = {"A": "f"}
+        cluster_genders = {"a": "m", "b": "f"}
+        self.assertEqual(grouping.match_scores(scores, .5, .08, genders=genders,
+                                               cluster_genders=cluster_genders),
+                         {"b": ("A", .8)})
+        sides = {"A": "L"}
+        cluster_sides = {"a": "R", "b": "L"}
+        self.assertEqual(grouping.match_scores(scores, .5, .08, sides=sides,
+                                               cluster_sides=cluster_sides),
+                         {"b": ("A", .8)})
+        # неизвестный пол или сторона конфликтом не считаются
+        self.assertEqual(grouping.match_scores(scores, .5, .08, genders=genders,
+                                               cluster_genders={"a": None}),
+                         {"a": ("A", .8), "b": ("A", .8)})
+
+    def test_several_clusters_are_one_person_only_when_consistent(self):
+        mapping = {"a": ("Анна", .9), "b": ("Анна", .8), "c": ("Борис", .7)}
+        self.assertEqual(grouping.consistent_matches(mapping), mapping)
+        self.assertEqual(grouping.consistent_matches(mapping, cluster_sides={"a": "L", "b": "R"}),
+                         {"a": ("Анна", .9), "c": ("Борис", .7)})
+        self.assertEqual(grouping.consistent_matches(mapping, cluster_genders={"a": "f", "b": "m"}),
+                         {"a": ("Анна", .9), "c": ("Борис", .7)})
+        # согласованные кластеры остаются вместе
+        self.assertEqual(grouping.consistent_matches(mapping, cluster_sides={"a": "L", "b": "L"}),
+                         mapping)
+
+    def test_turn_support_is_share_of_seconds_not_turns(self):
+        items = [("x", 2.0, {"A": .9, "B": .1}), ("x", 2.0, {"A": .1, "B": .9}),
+                 ("x", 4.0, {"B": .8, "A": .2}), ("y", 1.0, {})]
+        support = grouping.turn_support(items)
+        self.assertEqual(set(support), {"x"})
+        self.assertAlmostEqual(support["x"]["A"], .25)
+        self.assertAlmostEqual(support["x"]["B"], .75)
+        # при равных оценках имя выбирается как в match_scores
+        self.assertEqual(grouping.turn_support([("z", 1.0, {"A": .5, "B": .5})]), {"z": {"B": 1.0}})
+
+    def test_unanchored_cluster_keeps_its_label(self):
+        words = [{"s": 0, "spk": "Анна", "sims": {"Анна": .9}, "margin": .8},
+                 {"s": 1, "spk": "Анна", "sims": {"Анна": .3}, "margin": .2},
+                 {"s": 2, "spk": "Анна", "sims": {"Анна": .6, "Борис": .58}, "margin": .02},
+                 {"s": 3, "spk": "Спикер 2"}]
+        label_at = {0: "c1", 1: "c1", 2: "c1", 3: "c2"}.__getitem__
+        # c1: первое слово поддержано, второе ниже порога, у третьего нет отрыва
+        self.assertEqual(grouping.unanchored_labels(words, label_at, {"c2"}, .5, .08), {"c1"})
+        # явная поддержка сохраняет прежнюю подпись по отпечатку (Т-1-Н1, №243)
+        self.assertEqual(grouping.unanchored_labels(words[:1], label_at, set(), .5, .08), set())
+        # одна опора: отрыв не измерялся и не мешает
+        one = [{"s": 0, "spk": "Анна", "sims": {"Анна": .9}, "margin": 1.0, "margin_unmeasured": True}]
+        self.assertEqual(grouping.unanchored_labels(one, label_at, set(), .5, .08), set())
+
+    def test_gender_evidence_can_take_back_a_name(self):
+        words = [{"w": "я", "s": 0, "spk": "Анна"}, {"w": "сказал", "s": 1, "spk": "Анна"},
+                 {"w": "я", "s": 2, "spk": "Анна"}, {"w": "был", "s": 3, "spk": "Анна"},
+                 {"w": "я", "s": 4, "spk": "Анна"}, {"w": "устала", "s": 5, "spk": "Анна"}]
+        label_at = lambda t: "c1" if t < 4 else "c2"
+        self.assertEqual(grouping.gender_mismatched_labels(words, label_at, {"Анна": "f"}),
+                         {"c1": {"name": "Анна", "gender": "m", "evidence": ["сказал", "был"]}})
+        # одного признака мало, совпадающий пол не трогается, чужое имя без доказательств не снимается
+        self.assertEqual(grouping.gender_mismatched_labels(words[4:], label_at, {"Анна": "f"}), {})
+        self.assertEqual(grouping.gender_mismatched_labels(words, label_at, {"Анна": "m"}), {})
+
+    def test_decision_log_names_the_new_refusals(self):
+        scores = {"weak": {"A": .8, "B": .1}}
+        log = grouping.profile_decision_log(scores, {}, {}, .5, .08, support={"weak": {"A": .2}})
+        self.assertEqual(log, [{"cluster": "weak", "decision": "weak_support", "speaker": None}])
+        log = grouping.profile_decision_log(scores, {}, {}, .5, .08, genders={"A": "f"},
+                                            cluster_genders={"weak": "m"})
+        self.assertEqual(log[0]["decision"], "gender_conflict")
+        log = grouping.profile_decision_log(scores, {}, {}, .5, .08, sides={"A": "L"},
+                                            cluster_sides={"weak": "R"})
+        self.assertEqual(log[0]["decision"], "side_conflict")
+
 
 class ExistingDecisionsTests(unittest.TestCase):
     def test_segment_labels_reserve_all_existing_labels_without_mutation(self):

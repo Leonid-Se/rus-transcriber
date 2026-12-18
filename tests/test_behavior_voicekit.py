@@ -262,6 +262,36 @@ class VoiceKitTests(unittest.TestCase):
         self.assertEqual(speakers[12.0], ["Анна", "Борис", "Спикер"])  # «Спикер 3»: своя опора от 10 с
 
     @in_sandbox
+    def test_gender_evidence_takes_back_a_borrowed_name(self):
+        """Гость, похожий на Анну (порог и отрыв пройдены), но говорящий о себе в мужском роде:
+        имя снимается, остаётся метка разметки; человек подтверждает имя на экране."""
+        w = self.world
+        w.vocab({"Анна": "f"})
+        w.profile({"Анна": [("Анна", 40, "old1")]})
+        w.voice("Гость", like="Анна", sim=0.7)
+        rec = w.recording("gender", [T(0.5, 8.0, "Анна", "SPEAKER_00", "я сказала это"),
+                                     T(8.5, 14.5, "Гость", "SPEAKER_01", "я сказал я был")])
+        run = w.run(rec, "--names", "Анна", *G)
+        lines = V.speakers_line(run)
+        self.assertTrue(any("Спикер 2 [Спикер 2]" in line for line in lines), lines)
+        self.assertIn({"cluster": "Спикер 2", "name": "Анна", "gender": "m",
+                       "evidence": ["сказал", "был"]}, run.quality.get("gender_conflict") or [])
+        self.assertNotIn("Спикер 2", V.load(run.jp).get("speaker_names") or {})
+
+    @in_sandbox
+    def test_tiny_cluster_without_center_keeps_its_label(self):
+        """У кластера короче 1,5 с нет центра: его слова не отдаются чужому имени, остаётся метка."""
+        w = self.world
+        w.vocab({"Анна": "f"})
+        w.profile({"Анна": [("Анна", 40, "old1")]})
+        rec = w.recording("tiny", [T(0.5, 8.0, "Анна", "SPEAKER_00", "здравствуйте все"),
+                                   T(8.5, 9.2, "Гость", "SPEAKER_01", "я тут")])
+        run = w.run(rec, "--names", "Анна", *G)
+        lines = V.speakers_line(run)
+        self.assertTrue(any("Спикер 2 [Спикер 2]" in line for line in lines), lines)
+        self.assertIn("Спикер 2", run.quality.get("unanchored_clusters") or [])
+
+    @in_sandbox
     def test_profile_learns_from_earlier_recording_with_confirmed_names(self):
         """Основа S10: автопополнение берёт прежнюю запись с подтверждёнными именами."""
         w = self.world

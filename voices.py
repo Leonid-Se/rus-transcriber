@@ -966,14 +966,16 @@ def learn(prof, folder, embedder, load_audio, names=None, limit=6, only=None, gr
     return learned
 
 
-def match(cents, vecs, allowed=None):
+def match(cents, vecs, allowed=None, support=None):
     """Каждый кластер записи сравнивается с голосами профиля отдельно: имя даётся при сходстве
     ≥ MATCH_MIN и отрыве от второго ≥ MATCH_MARGIN. Несколько кластеров могут получить одно имя
     (pyannote иногда делит голос надвое); отсутствующий в записи участник никому не навязывается.
+    support: {label: {имя: доля речи}} — подтверждение по отдельным отрезкам (grouping.turn_support);
+    без него решает только средний вектор.
     -> {label: (имя, сходство)}"""
     names = [n for n in vecs if not allowed or n in allowed]
     scores = {lbl: {n: float(c @ vecs[n]) for n in names} for lbl, c in cents.items()}
-    return grouping.match_scores(scores, MATCH_MIN, MATCH_MARGIN)
+    return grouping.match_scores(scores, MATCH_MIN, MATCH_MARGIN, support=support)
 
 
 def references(cents, turns, mapping):

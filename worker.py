@@ -1684,8 +1684,34 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
                            win_near_change=float(cfg.get("word_win_near_change", 0) or 0),
                            confusions=voice_ctx.get("confusions"),
                            progress=prog(75, 85, "голос для каждого слова"))
-    capture_words = [dict(w) for w in words]
     cluster_at = W.LabelAt([(s, e, order[spk]) for s, e, spk in raw])
+    import grouping
+    import voices
+    # Кластер без центра и имени не получает чужое имя, если отпечаток не даёт явной поддержки:
+    # его слова остаются под меткой разметки, имя подтверждает человек. Явная поддержка
+    # (сходство и отрыв как у сопоставления профилю) сохраняет прежнюю подпись по отпечатку (Т-1-Н1, №243).
+    anchored = set(voice_ctx.get("cents") or ()) | set(mapping)
+    lost = grouping.unanchored_labels(words, lambda t: cluster_at(t + W.WORD_OFFSET), anchored,
+                                      voices.MATCH_MIN, voices.MATCH_MARGIN)
+    if lost:
+        for w in words:
+            label = cluster_at(w["s"] + W.WORD_OFFSET)
+            if label in lost:
+                w["spk"], w["margin"] = label, 0.0
+        quality["unanchored_clusters"] = sorted(lost)
+    # Пол, доказанный словами кластера, против присвоенного имени: имя снимается, метка остаётся.
+    conflicts = grouping.gender_mismatched_labels(
+        words, lambda t: cluster_at(t + W.WORD_OFFSET), genders_by_name)
+    if conflicts:
+        for w in words:
+            label = cluster_at(w["s"] + W.WORD_OFFSET)
+            info = conflicts.get(label)
+            if info and w.get("spk") == info["name"]:
+                w["spk"], w["voice_doubt"] = label, True
+        quality["gender_conflict"] = [{"cluster": label, "name": info["name"],
+                                       "gender": info["gender"], "evidence": info["evidence"]}
+                                      for label, info in sorted(conflicts.items())]
+    capture_words = [dict(w) for w in words]
     capture_marks = [cluster_at(w["s"] + W.WORD_OFFSET) for w in words]
     timing.update(word_voice_sec=round(time.time() - t3, 1), word_windows=nwin)
     replies, reply_log = W.build_replies(words, with_log=True)
@@ -2101,16 +2127,23 @@ def main():
                                                          for t, v in zip(work, embs)]}, ensure_ascii=False), encoding="utf-8")
                 cents = voices.centroids(work, embs)
                 pvecs = voices.voice_vectors(prof, exclude_audio=src)
-                initial_mapping = voices.match(cents, pvecs, allowed or None)
-                mapping = grouping.separate_overlapping_matches(
-                    initial_mapping, [(s, e, order[spk]) for s, e, spk in raw])
+                # поддержка имени отдельными отрезками: средний вектор может совпасть с профилем случайно
+                support = grouping.turn_support(
+                    (t["label"], t["e"] - t["s"],
+                     {name: float(v @ vector) for name, vector in pvecs.items()
+                      if (not allowed or name in allowed) and v is not None})
+                    for t, v in zip(work, embs))
+                initial_mapping = voices.match(cents, pvecs, allowed or None, support=support)
+                mapping = grouping.consistent_matches(grouping.separate_overlapping_matches(
+                    initial_mapping, [(s, e, order[spk]) for s, e, spk in raw]))
                 profile_scores = {
                     lbl: {name: float(center @ vector) for name, vector in pvecs.items()
                           if not allowed or name in allowed}
                     for lbl, center in cents.items()
                 }
                 grouping_log = grouping.profile_decision_log(
-                    profile_scores, initial_mapping, mapping, voices.MATCH_MIN, voices.MATCH_MARGIN)
+                    profile_scores, initial_mapping, mapping, voices.MATCH_MIN, voices.MATCH_MARGIN,
+                    support=support)
                 new_refs, new_label_of = voices.references(cents, work, mapping)
                 merged_voice_spans = {}
                 if pipeline == "words":

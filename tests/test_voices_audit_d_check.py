@@ -32,6 +32,7 @@ if "paths" not in sys.modules:   # папка данных — временна�
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import core
+import grouping
 import recordings
 import settings
 import transcript
@@ -390,6 +391,18 @@ class MergeTests(unittest.TestCase):
         self.assertEqual({lbl: nm for lbl, (nm, _) in got.items()},
                          {"Спикер 1": "Анна", "Спикер 2": "Анна", "Спикер 3": "Борис"})
         self.assertEqual(got["Спикер 2"][1], 0.7)     # сходство 0,70 при пороге MATCH_MIN = 0,50
+
+    def test_similar_guest_is_not_named_when_most_speech_points_elsewhere(self):
+        """Гость прошёл бы порог и отрыв по среднему вектору, но большинство его речи
+        отдельными отрезками ближе к другому человеку: имя не даётся, метка остаётся."""
+        cents = {"Спикер 2": SIMILAR}
+        support = grouping.turn_support([("Спикер 2", 6.0, {"Анна": 0.45, "Борис": 0.89}),
+                                         ("Спикер 2", 4.0, {"Анна": 0.99, "Борис": 0.01})])
+        self.assertEqual(voices.match(cents, VEC, support=support), {})
+        # если большинство речи поддерживает кандидата, имя возвращается
+        support = grouping.turn_support([("Спикер 2", 6.0, {"Анна": 0.9, "Борис": 0.1}),
+                                         ("Спикер 2", 4.0, {"Анна": 0.2, "Борис": 0.8})])
+        self.assertEqual(voices.match(cents, VEC, support=support), {"Спикер 2": ("Анна", 0.7)})
 
     def test_main_merges_the_labels_and_records_the_pairing_in_quality_match(self):
         out = run_main(None)

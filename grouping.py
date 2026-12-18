@@ -3,9 +3,35 @@
 import bisect
 import re
 
+import gender
 
-def match_scores(scores, minimum, margin):
-    """Сопоставить каждый кластер с профилем по заранее вычисленным сходствам."""
+SUPPORT_MIN = 0.5      # доля речи кластера, где кандидат должен быть лучшим отдельно
+
+
+def _conflict(first, second, kind):
+    """Известные и разные значения одного вида (пол, сторона канала) противоречат."""
+    a, b = (kind or {}).get(first), (kind or {}).get(second)
+    return bool(a) and bool(b) and a != b
+
+
+def _disagree(name, label, profile_kind, cluster_kind):
+    """Пол (или сторона) профиля и кластера известны и разные."""
+    a, b = (profile_kind or {}).get(name), (cluster_kind or {}).get(label)
+    return bool(a) and bool(b) and a != b
+
+
+def match_scores(scores, minimum, margin, *, support=None, genders=None, cluster_genders=None,
+                 sides=None, cluster_sides=None):
+    """Сопоставить каждый кластер с профилем по заранее вычисленным сходствам.
+
+    Имя даётся только при явной поддержке:
+    - лучший кандидат не ниже minimum и отрывается от второго не меньше margin
+      (близкие top-1/top-2 остаются «неизвестными»);
+    - support: доля речи кластера, где кандидат был лучшим на отдельных отрезках,
+      не ниже SUPPORT_MIN (средний вектор может подойти профилю случайно);
+    - пол кластера не противоречит полу профиля, если оба известны;
+    - сторона канала кластера не противоречит стороне профиля, если обе известны.
+    """
     out = {}
     for label, candidates in scores.items():
         sims = sorted(((float(score), name) for name, score in candidates.items()), reverse=True)
@@ -13,8 +39,97 @@ def match_scores(scores, minimum, margin):
             continue
         best = sims[0]
         second = sims[1][0] if len(sims) > 1 else -1.0
-        if best[0] >= minimum and best[0] - second >= margin:
-            out[label] = (best[1], round(best[0], 3))
+        if best[0] < minimum or best[0] - second < margin:
+            continue
+        if support is not None and support.get(label, {}).get(best[1], 0.0) < SUPPORT_MIN:
+            continue
+        if _disagree(best[1], label, genders, cluster_genders):
+            continue
+        if _disagree(best[1], label, sides, cluster_sides):
+            continue
+        out[label] = (best[1], round(best[0], 3))
+    return out
+
+
+def turn_support(items):
+    """Поддержка имени по отдельным отрезкам кластера, а не только по среднему вектору.
+
+    items: [(метка, секунды, {имя: сходство})] по отрезкам записи.
+    -> {метка: {имя: доля секунд, где имя было лучшим}}; при равных оценках имя
+    выбирается так же, как в match_scores (по убыванию пары (оценка, имя)).
+    """
+    raw = {}
+    for label, seconds, scores in items:
+        if not scores or seconds <= 0:
+            continue
+        best = sorted(((float(v), n) for n, v in scores.items()), reverse=True)[0][1]
+        bucket = raw.setdefault(label, {})
+        bucket[best] = bucket.get(best, 0.0) + float(seconds)
+    out = {}
+    for label, bucket in raw.items():
+        total = sum(bucket.values())
+        out[label] = {name: value / total for name, value in bucket.items()} if total > 0 else {}
+    return out
+
+
+def consistent_matches(mapping, *, cluster_genders=None, cluster_sides=None):
+    """Оставить одно имя на нескольких кластерах, только если они не противоречат друг другу.
+
+    Несколько кластеров одного человека допустимы (pyannote иногда делит голос надвое),
+    но при известном противоречии (пол или сторона канала) имя остаётся у сильнейшего
+    кластера, остальные становятся неизвестными: сходство не доказывает, кто из них настоящий.
+    """
+    kept = {}
+    for label, value in sorted(mapping.items(), key=lambda item: (-item[1][1], item[0])):
+        name = value[0]
+        same = [other for other, (kept_name, _) in kept.items() if kept_name == name]
+        if any(_conflict(label, other, cluster_genders) or _conflict(label, other, cluster_sides)
+               for other in same):
+            continue
+        kept[label] = value
+    return {label: value for label, value in mapping.items() if label in kept}
+
+
+def unanchored_labels(words, label_at, anchored, minimum, margin):
+    """Метки без центра, где отпечаток не даёт явной поддержки имени.
+
+    anchored — метки с центром (или уже опознанные). Слово кластера без центра
+    получало бы имя участника по слабому сходству или при почти равных кандидатах.
+    Явная поддержка (лучшее сходство не ниже minimum и отрыв не меньше margin)
+    считается достаточной: прежняя подпись по отпечатку сохраняется (Т-1-Н1, №243).
+    -> множество меток.
+    """
+    out = set()
+    for word in words:
+        label = label_at(word["s"])
+        if label is None or label in anchored or word.get("spk") == label:
+            continue
+        best = max((word.get("sims") or {}).values(), default=0.0)
+        gap = 1.0 if word.get("margin_unmeasured") else word.get("margin", 1.0)
+        if best < minimum or gap < margin:
+            out.add(label)
+    return out
+
+
+def gender_mismatched_labels(words, label_at, genders, min_evidence=2):
+    """Кластеры, чьё присвоенное имя противоречит полу, доказанному их словами.
+
+    words: [{"w": текст, "s": время, "spk": присвоенное имя}]; label_at(t) -> метка кластера.
+    genders: {имя: "m"|"f"}. Верим только уверенному доказательству (gender.evidence:
+    все найденные признаки согласны) и не меньше min_evidence признаков.
+    -> {метка: {"name": имя, "gender": пол слов, "evidence": [слова]}}
+    """
+    texts = {}
+    for word in words:
+        label = label_at(word["s"])
+        if label is not None:
+            texts.setdefault((label, word.get("spk")), []).append(word.get("w", ""))
+    out = {}
+    for (label, name), parts in texts.items():
+        need = (genders or {}).get(name)
+        found, evidence = gender.evidence(" ".join(parts))
+        if need and found and found != need and len(evidence) >= min_evidence:
+            out[label] = {"name": name, "gender": found, "evidence": evidence}
     return out
 
 
@@ -35,24 +150,32 @@ def separate_overlapping_matches(mapping, spans):
     return {label: value for label, value in mapping.items() if label not in conflicts}
 
 
-def profile_decision_log(scores, initial, final, minimum, margin):
+def profile_decision_log(scores, initial, final, minimum, margin, *, support=None, genders=None,
+                         cluster_genders=None, sides=None, cluster_sides=None):
     """Объяснить реально принятые решения о кластерах, не пересчитывая их."""
     counts = {}
     for name, _ in final.values():
         counts[name] = counts.get(name, 0) + 1
     result = []
     for label, candidates in scores.items():
-        ranked = sorted((float(value) for value in candidates.values()), reverse=True)
+        ranked = sorted(((float(value), name) for name, value in candidates.items()), reverse=True)
+        top = ranked[0][1] if ranked else None
         if label in initial and label not in final:
             reason = "excluded_overlap"
         elif label in final:
             reason = "merged" if counts[final[label][0]] > 1 else "matched"
         elif not ranked:
             reason = "no_profile"
-        elif ranked[0] < minimum:
+        elif ranked[0][0] < minimum:
             reason = "below_threshold"
-        elif len(ranked) > 1 and ranked[0] - ranked[1] < margin:
+        elif len(ranked) > 1 and ranked[0][0] - ranked[1][0] < margin:
             reason = "insufficient_margin"
+        elif support is not None and support.get(label, {}).get(top, 0.0) < SUPPORT_MIN:
+            reason = "weak_support"
+        elif _disagree(top, label, genders, cluster_genders):
+            reason = "gender_conflict"
+        elif _disagree(top, label, sides, cluster_sides):
+            reason = "side_conflict"
         else:
             reason = "unmatched"
         result.append({"cluster": label, "decision": reason,

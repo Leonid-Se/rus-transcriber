@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import db_record as DB  # noqa: E402
 import paths  # noqa: E402
+import recordings  # noqa: E402
 import review_page as R  # noqa: E402
 import transcript as T  # noqa: E402
 
@@ -131,6 +132,9 @@ class TranscriptPayloadTests(unittest.TestCase):
         data["names_confirmed"] = True
         seg = self._payload(data)["segments"][0]
         self.assertEqual((seg["name"], seg["name_status"]), ("Анна", "confirmed"))
+        data["speaker_naming"] = {"S1": {"name": "Анна", "source": "voice", "confirmed": False}}
+        seg = self._payload(data)["segments"][0]
+        self.assertEqual((seg["name"], seg["name_status"]), ("Анна", "auto"))
 
 
 class TranscriptHTTPTests(unittest.TestCase):
@@ -215,8 +219,16 @@ class TranscriptHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("transcript.html", absolute=False)[0], 200)
         self.assertEqual(self.request("/transcript.html", absolute=True)[0], 403)
 
+    def _snapshot(self):
+        store, binding = recordings.open_for_document(self.jp, readonly=True)
+        try:
+            return json.dumps(recordings.load_recording(store, binding["recording_id"]),
+                              ensure_ascii=False, sort_keys=True)
+        finally:
+            store.close()
+
     def test_api_transcript_projection_bindings_and_read_only(self):
-        before = T.load(self.jp)
+        before = self._snapshot()
         status, body, _ = self.request("api/transcript")
         self.assertEqual(status, 200)
         payload = json.loads(body.decode("utf-8"))
@@ -236,9 +248,7 @@ class TranscriptHTTPTests(unittest.TestCase):
         for forbidden in ("state.sqlite3", str(self.tmp.name), "quality", "undo", "choices", "answers"):
             self.assertNotIn(forbidden, raw)
         self.assertEqual(self.request("api/transcript")[0], 200)
-        after = T.load(self.jp)
-        self.assertEqual((after.get("source_revision"), after.get("review_revision"), len(after.get("edits") or [])),
-                         (before.get("source_revision"), before.get("review_revision"), len(before.get("edits") or [])))
+        self.assertEqual(self._snapshot(), before)
 
     def test_local_pages_get_fragment_but_cloud_cards_source_does_not(self):
         raw_cards = (PROJECT / "cards.html").read_text(encoding="utf-8")
@@ -276,13 +286,15 @@ assert.deepStrictEqual(tr.seek(2.2).sort(), ['b']);
 assert.strictEqual(P.clipRecordTime({t1: 10, clip_t1: 2}, 1.5), 9.5);
 assert.strictEqual(P.clipRecordTime({t1: 10, clip_t1: 'x'}, 1.5), null);
 const item = {id: 'r1', rev: 2, t1: 5};
-const api = {pack_version: 'v1', bindings: {
+const api = {pack_version: 'v1', pack_rev: 1, bindings: {
   r1: {rev: 2, kind: 'words', word_ids: ['a', 'b']},
   r2: {rev: 2, kind: 'gap', interval: [1, 2]},
   r3: {rev: 2, kind: 'anchor', t: 3}}};
+assert.deepStrictEqual(P.resolveBinding(item, api, 'v1', 1), {kind: 'words', word_ids: ['a', 'b']});
+assert.deepStrictEqual(P.resolveBinding(item, api, 'v1', 2), {kind: 'anchor', t: 5});
 assert.deepStrictEqual(P.resolveBinding(item, api, 'v1'), {kind: 'words', word_ids: ['a', 'b']});
-assert.deepStrictEqual(P.resolveBinding({...item, rev: 1}, api, 'v1'), {kind: 'anchor', t: 5});
-assert.deepStrictEqual(P.resolveBinding(item, api, 'v2'), {kind: 'anchor', t: 5});
+assert.deepStrictEqual(P.resolveBinding({...item, rev: 1}, api, 'v1', 1), {kind: 'anchor', t: 5});
+assert.deepStrictEqual(P.resolveBinding(item, api, 'v2', 1), {kind: 'anchor', t: 5});
 assert.deepStrictEqual(P.resolveBinding({id: 'r2', rev: 2, t1: 5}, api, 'v1'), {kind: 'gap', interval: [1, 2]});
 assert.deepStrictEqual(P.resolveBinding({id: 'r3', rev: 2, t1: 5}, api, 'v1'), {kind: 'anchor', t: 3});
 assert.deepStrictEqual(P.resolveBinding({id: 'r9', rev: 1}, api, 'v1'), {kind: 'none'});

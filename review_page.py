@@ -199,7 +199,10 @@ def _speaker_identity(data, label, fallback=None):
     if not shown or shown == label:
         return label, "label"
     row = naming.get(label) if isinstance(naming.get(label), dict) else {}
-    confirmed = row.get("confirmed") is True or (data.get("names_confirmed") is True and bool(saved))
+    if isinstance(row.get("confirmed"), bool):
+        confirmed = row["confirmed"] is True
+    else:
+        confirmed = data.get("names_confirmed") is True and bool(saved)
     return shown, "confirmed" if confirmed else "auto"
 
 

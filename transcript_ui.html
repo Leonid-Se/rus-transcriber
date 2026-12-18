@@ -125,12 +125,13 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     if (item && isNum(item.t)) return {kind: "anchor", t: item.t};
     return {kind: "none"};
   }
-  function resolveBinding(item, api, manifestVersion) {
+  function resolveBinding(item, api, manifestVersion, manifestPackRev) {
     if (!item || typeof item.id !== "string") return {kind: "none"};
     const binding = api && api.bindings ? api.bindings[item.id] : null;
     const rev = Number.isInteger(item.rev) ? item.rev : 1;
     const versionOk = api && api.pack_version !== null && api.pack_version !== undefined && api.pack_version === manifestVersion;
-    if (!versionOk || !binding || typeof binding !== "object" || binding.rev !== rev) return anchorBinding(item);
+    const packRevOk = manifestPackRev === undefined || (api && api.pack_rev === manifestPackRev);
+    if (!versionOk || !packRevOk || !binding || typeof binding !== "object" || binding.rev !== rev) return anchorBinding(item);
     const out = {kind: binding.kind};
     if (binding.kind === "words") {
       const ids = Array.isArray(binding.word_ids) ? binding.word_ids.filter(function (x) { return typeof x === "string" && x; }) : [];
@@ -207,6 +208,11 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       return r.json();
     });
   }
+  function pairInconsistent(pair) {
+    const api = pair && pair.api, manifest = pair && pair.manifest;
+    if (!api || !manifest || api.pack_version === null || api.pack_version === undefined) return false;
+    return api.pack_version !== manifest.version || (api.pack_rev || 0) !== (manifest.pack_rev || 0);
+  }
   function prefersReduced() {
     return !!(win.matchMedia && win.matchMedia("(prefers-reduced-motion: reduce)").matches);
   }
@@ -221,8 +227,8 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     return text;
   }
   function renderTranscript(container, api) {
-    const wordEls = new Map(), wordOrder = new Map(), wordTimes = new Map();
-    let order = 0;
+    const wordEls = new Map(), wordOrder = new Map(), wordTimes = new Map(), timed = [];
+    let order = 0, timedOrder = 0;
     const zones = ((api.overlaps && Array.isArray(api.overlaps.zones)) ? api.overlaps.zones : []).filter(function (z) {
       return z && P.isNum(z.s) && P.isNum(z.e) && z.e > z.s;
     });
@@ -264,6 +270,10 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         row.appendChild(span);
         row.appendChild(doc.createTextNode(" "));
       }
+      if (!words.length && typeof seg.text === "string" && seg.text) {
+        row.appendChild(doc.createTextNode(seg.text));
+        row.appendChild(doc.createTextNode(" "));
+      }
       words.forEach(function (w, idx) {
         (byPos.get(idx) || []).forEach(appendInsert);
         if (!w || typeof w !== "object") return;
@@ -278,18 +288,18 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
             wordTimes.set(wid, {s: s, e: e});
           }
         }
+        if (s !== null || e !== null) timed.push({el: span, s: s, e: e, order: timedOrder++});
         if (s !== null && e !== null && e > s && zones.some(function (z) { return s < z.e && e > z.s; }))
           span.classList.add("ts-word--overlap");
         row.appendChild(span);
         row.appendChild(doc.createTextNode(" "));
       });
       (byPos.get(words.length) || []).forEach(appendInsert);
-      if (!words.length && !inserts.length && typeof seg.text === "string" && seg.text) row.appendChild(doc.createTextNode(seg.text));
       frag.appendChild(row);
     });
     if (!(Array.isArray(api.segments) && api.segments.length)) frag.appendChild(make("div", "ts-empty", "Стенограмма пуста."));
     container.replaceChildren(frag);
-    return {wordEls: wordEls, wordOrder: wordOrder, wordTimes: wordTimes};
+    return {wordEls: wordEls, wordOrder: wordOrder, wordTimes: wordTimes, timed: timed};
   }
   function scrollScrollerTo(scroller, target) {
     if (!scroller || !target) return;
@@ -303,6 +313,26 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
   function isVisibleIn(scroller, target) {
     const cRect = scroller.getBoundingClientRect(), tRect = target.getBoundingClientRect();
     return tRect.top >= cRect.top + 8 && tRect.bottom <= cRect.bottom - 8;
+  }
+  function isScrollbarEvent(scroller, e) {
+    if (typeof e.clientX !== "number" || typeof e.clientY !== "number") return false;
+    const r = scroller.getBoundingClientRect();
+    const vertical = scroller.scrollHeight > scroller.clientHeight &&
+      e.clientY >= r.top + scroller.clientTop + scroller.clientHeight;
+    const horizontal = scroller.scrollWidth > scroller.clientWidth &&
+      e.clientX >= r.left + scroller.clientLeft + scroller.clientWidth;
+    return vertical || horizontal;
+  }
+  function bindFollowPause(scroller, setPaused) {
+    ["wheel", "touchstart"].forEach(function (ev) {
+      scroller.addEventListener(ev, function () { setPaused(true); }, {passive: true});
+    });
+    ["pointerdown", "mousedown"].forEach(function (ev) {
+      scroller.addEventListener(ev, function (e) { if (isScrollbarEvent(scroller, e)) setPaused(true); }, {passive: true});
+    });
+    scroller.addEventListener("keydown", function (e) {
+      if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(e.key)) setPaused(true);
+    });
   }
   function createTranscriptController(container) {
     let api = null, refs = null, textKey = null, binding = null, activeSet = new Set(), activeShown = new Set(), placeEls = [];
@@ -365,14 +395,13 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     }
     function timeTarget(at) {
       if (!refs || !P.isNum(at)) return null;
-      let best = null, bestDist = Infinity;
-      for (const [id, span] of refs.wordEls) {
-        const row = refs.wordTimes.get(id);
-        const t = row ? (P.isNum(row.s) ? row.s : P.isNum(row.e) ? row.e : null) : null;
+      let best = null, bestDist = Infinity, bestOrder = Infinity;
+      for (const row of (refs.timed || [])) {
+        const t = P.isNum(row.s) ? row.s : P.isNum(row.e) ? row.e : null;
         if (t === null) continue;
         const d = Math.abs(t - at);
-        if (d < bestDist || (d === bestDist && best && (refs.wordOrder.get(id) || 0) < (refs.wordOrder.get(best) || 0))) {
-          bestDist = d; best = span;
+        if (d < bestDist || (d === bestDist && row.order < bestOrder)) {
+          bestDist = d; best = row.el; bestOrder = row.order;
         }
       }
       return best;
@@ -389,7 +418,11 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     else if (binding.kind === "anchor") text = "место примерно на " + P.formatTime(binding.t) + " — точная привязка недоступна.";
     else text = "у карточки нет точного времени места.";
     if (binding.tracks && binding.tracks.length) {
-      const labels = Array.from(new Set(binding.tracks.map(function (row) { return row.name || row.label; }).filter(Boolean)));
+      const labels = Array.from(new Set(binding.tracks.map(function (row) {
+        let shown = row.name || row.label || "";
+        if (shown && row.name_status === "auto") shown += " (не подтверждено)";
+        return shown;
+      }).filter(Boolean)));
       if (labels.length) text += " Наложение (подсказка): " + labels.join(", ") + ".";
     }
     return prefix + text;
@@ -428,7 +461,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       const seq = ++loadSeq;
       let pair = await fetchBoth();
       if (seq !== loadSeq) return null;
-      if (pair.api && pair.manifest && pair.api.pack_version !== null && pair.api.pack_version !== pair.manifest.version) {
+      if (pairInconsistent(pair)) {
         pair = await fetchBoth();
         if (seq !== loadSeq) return null;
       }
@@ -499,12 +532,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       });
       prevBtn.addEventListener("click", function () { stepCard(-1); });
       nextBtn.addEventListener("click", function () { stepCard(1); });
-      ["wheel", "touchstart"].forEach(function (ev) {
-        scroller.addEventListener(ev, function () { followPaused = true; }, {passive: true});
-      });
-      scroller.addEventListener("keydown", function (e) {
-        if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(e.key)) followPaused = true;
-      });
+      bindFollowPause(scroller, function () { followPaused = true; });
     }
     function bindingTarget(binding) {
       if (!binding || !controller) return null;
@@ -518,7 +546,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       if (active) return active;
       const item = selectedId ? itemById(selectedId) : null;
       if (!item || !api || !manifest) return null;
-      return bindingTarget(P.resolveBinding(item, api, manifest.version));
+      return bindingTarget(P.resolveBinding(item, api, manifest.version, manifest.pack_rev || 0));
     }
     function updateCurrentCardClass() {
       if (!cardsList) return;
@@ -551,7 +579,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         updateCurrentCardClass(); updateNav();
         return;
       }
-      const binding = P.resolveBinding(item, api, manifest && manifest.version);
+      const binding = P.resolveBinding(item, api, manifest && manifest.version, manifest && (manifest.pack_rev || 0));
       controller.setBinding(binding);
       statusEl.textContent = bindingText(item, binding, cardLabel(item));
       updateCurrentCardClass(); updateNav();
@@ -576,6 +604,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         head.appendChild(btn);
         card.dataset.tsDecorated = "1";
       });
+      if (activeAudio && !cardsList.contains(activeAudio)) stopPlayback(true);
       if (selectedId && !findCardEl(selectedId)) {
         stopPlayback(true);
         selectedId = null;
@@ -684,9 +713,12 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     }
     function applyPair(pair) {
       const oldManifest = manifest;
+      const oldApi = api;
       const oldSelected = selectedId ? itemById(selectedId) : null;
       const versionChanged = !oldManifest || pair.manifest.version !== oldManifest.version;
       const revChanged = !oldManifest || (pair.manifest.pack_rev || 0) !== (oldManifest.pack_rev || 0);
+      const transcriptChanged = JSON.stringify(pair.api && pair.api.transcript_mark || null) !==
+        JSON.stringify(oldApi && oldApi.transcript_mark || null);
       if (versionChanged) {
         if (activeAudio) stopPlayback(true);
         selectedId = null;
@@ -712,6 +744,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         if (statusEl) statusEl.textContent = "Карточка не выбрана — выберите карточку или запустите её клип.";
         updateNav(); updateCurrentCardClass();
       }
+      if (transcriptChanged && activeAudio && activeItem) syncPlayback(true);
     }
     async function refresh() {
       try {
@@ -792,6 +825,9 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       }) : [];
     }
     function itemById(id) { return items().find(function (it) { return it.id === id; }) || null; }
+    function clipAvailable(item) {
+      return !!(item && typeof item.clip === "string" && item.clip && manifest && !manifest.clips_removed && !item.clip_missing);
+    }
     function cardLabel(item) {
       const idx = items().findIndex(function (x) { return x.id === (item && item.id); });
       return idx >= 0 ? "Карточка №" + (idx + 1) : "Карточка";
@@ -805,7 +841,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       const seq = ++loadSeq;
       let pair = await fetchBoth();
       if (seq !== loadSeq) return null;
-      if (pair.api && pair.manifest && pair.api.pack_version !== null && pair.api.pack_version !== pair.manifest.version) {
+      if (pairInconsistent(pair)) {
         pair = await fetchBoth();
         if (seq !== loadSeq) return null;
       }
@@ -878,15 +914,10 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         const target = currentTargetEl();
         if (target) scrollScrollerTo(scroller, target);
       });
-      ["wheel", "touchstart"].forEach(function (ev) {
-        scroller.addEventListener(ev, function () { followPaused = true; }, {passive: true});
-      });
-      scroller.addEventListener("keydown", function (e) {
-        if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(e.key)) followPaused = true;
-      });
+      bindFollowPause(scroller, function () { followPaused = true; });
       audio.addEventListener("play", function () {
         const item = selectedId ? itemById(selectedId) : null;
-        if (!item || !item.clip) return;
+        if (!item || !clipAvailable(item)) return;
         activeItem = item;
         tracker = P.buildActiveTracker(api && api.segments || []);
         syncPlayback(false);
@@ -894,6 +925,12 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       });
       audio.addEventListener("pause", function () { cancelRaf(); syncPlayback(false); });
       audio.addEventListener("ended", function () { cancelRaf(); syncPlayback(false); });
+      audio.addEventListener("error", function () {
+        cancelRaf();
+        if (controller) controller.clearActive();
+        audio.hidden = true;
+        audioCaption.textContent = "Звук — клип карточки не загрузился";
+      });
       audio.addEventListener("seeked", function () {
         cancelRaf();
         if (!activeItem) return;
@@ -928,7 +965,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       if (active) return active;
       const item = selectedId ? itemById(selectedId) : null;
       if (!item || !api || !manifest) return null;
-      return bindingTarget(P.resolveBinding(item, api, manifest.version));
+      return bindingTarget(P.resolveBinding(item, api, manifest.version, manifest.pack_rev || 0));
     }
     function updateButtons() {
       if (!prevBtn) return;
@@ -952,7 +989,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     function syncPlayback(reset) {
       if (!controller) return;
       const item = activeItem || (selectedId ? itemById(selectedId) : null);
-      if (!item || !item.clip || !audio) { controller.clearActive(); return; }
+      if (!item || !clipAvailable(item) || !audio) { controller.clearActive(); return; }
       const recordT = P.clipRecordTime(item, audio.currentTime);
       if (recordT === null) { controller.clearActive(); return; }
       if (reset) tracker = P.buildActiveTracker(api && api.segments || []);
@@ -989,14 +1026,16 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       stopAudio(true);
       if (!item) { audio.hidden = true; audioCaption.textContent = "Звук — клип карточки не выбран"; return; }
       activeItem = item;
-      const label = cardLabel(item);
-      if (typeof item.clip === "string" && item.clip) {
+      const idx = items().findIndex(function (x) { return x.id === item.id; }) + 1;
+      if (clipAvailable(item)) {
         audio.hidden = false;
         audio.src = item.clip;
-        audioCaption.textContent = "Звук — клип карточки №" + (items().findIndex(function (x) { return x.id === item.id; }) + 1) + " (только этот фрагмент, не вся запись)";
+        audioCaption.textContent = "Звук — клип карточки №" + idx + " (только этот фрагмент, не вся запись)";
       } else {
         audio.hidden = true;
-        audioCaption.textContent = "Звук — клипа карточки №" + (items().findIndex(function (x) { return x.id === item.id; }) + 1) + " нет";
+        const why = manifest && manifest.clips_removed ? "клипы удалены после применения ответов" :
+          item.clip_missing ? "клип не найден" : "нет клипа";
+        audioCaption.textContent = "Звук — " + why + " (карточка №" + idx + ")";
       }
     }
     function applySelection(options) {
@@ -1007,7 +1046,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         updateButtons();
         return;
       }
-      const binding = P.resolveBinding(item, api, manifest && manifest.version);
+      const binding = P.resolveBinding(item, api, manifest && manifest.version, manifest && (manifest.pack_rev || 0));
       controller.setBinding(binding);
       statusEl.textContent = bindingText(item, binding, cardLabel(item));
       updateButtons();

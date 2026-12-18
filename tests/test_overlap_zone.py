@@ -21,6 +21,7 @@ if "paths" not in sys.modules:
 
 import transcript  # noqa: E402
 import worker  # noqa: E402
+import words  # noqa: E402
 
 
 def murco_like():
@@ -63,6 +64,46 @@ class OverlapZoneHintTests(unittest.TestCase):
         self.assertEqual(hint["flat_indexes"], [2, 3, 4])
         self.assertNotIn("duplicate_flat_index", hint)
 
+    def test_touching_zone_boundary_is_not_intersection(self):
+        """Касание границы зоны (конец зоны = начало места, конец слова = начало зоны) — не пересечение."""
+        ws = [{"w": "a", "s": 0.0, "e": 1.0}, {"w": "b", "s": 2.0, "e": 2.5}]
+        self.assertIsNone(worker._overlap_zone_hint(ws, [(1.0, 2.0)], [], 2.0, 3.0))
+        self.assertIsNone(worker._overlap_zone_hint(ws, [(1.0, 2.0)], [], 0.0, 1.0))
+        # пересечение хотя бы одним концом внутрь зоны принимается
+        self.assertIsNotNone(worker._overlap_zone_hint(ws, [(0.5, 1.5)], [], 0.9, 1.1))
+
+    def test_all_intersecting_zones_not_only_first(self):
+        """Место задевает две зоны: берутся обе (интервал от первой до последней), предвыбор и треки — по любой
+        из них, слово в промежутке между зонами в предвыбор не попадает."""
+        ws = [{"w": f"w{i}", "s": float(i), "e": float(i + 1)} for i in range(5)]
+        tracks = [(0.0, 1.0, "A"), (2.0, 3.0, "B"), (4.0, 5.0, "C")]
+        hint = worker._overlap_zone_hint(ws, [(0.2, 0.8), (2.2, 2.8)], tracks, 0.0, 3.0)
+        self.assertEqual((hint["start"], hint["end"]), (0.2, 2.8))
+        self.assertEqual(hint["zones"], [[0.2, 0.8], [2.2, 2.8]])
+        self.assertEqual(hint["flat_indexes"], [0, 2])
+        self.assertEqual([t["label"] for t in hint["tracks"]], ["A", "B"])
+
+
+class BrokenAnnotation:
+    """Разметка, которая не читается: itertracks падает."""
+
+    def itertracks(self, yield_label=False):
+        raise RuntimeError("битая разметка")
+
+
+class BadTimesAnnotation:
+    """Разметка с нечисловым временем отрезка."""
+
+    def itertracks(self, yield_label=False):
+        yield SimpleNamespace(start="x", end=None), None, "SPEAKER_00"
+
+
+class OverlapRegionsRobustTests(unittest.TestCase):
+    def test_broken_annotation_gives_no_zones(self):
+        self.assertEqual(words.overlap_regions(BrokenAnnotation()), [])
+        self.assertEqual(words.overlap_regions(BadTimesAnnotation()), [])
+        self.assertEqual(words.overlap_regions(None), [])
+
 
 class FakeAnnotation:
     """Неисключающая разметка pyannote: itertracks(yield_label=True) по списку (начало, конец, метка)."""
@@ -91,6 +132,17 @@ class ReviewPlacesOverlapZoneTests(unittest.TestCase):
         self.assertEqual(item["overlap_zone"]["duplicate_flat_index"], 3)
         self.assertEqual([t["label"] for t in item["overlap_zone"]["tracks"]],
                          ["SPEAKER_01", "SPEAKER_00"])
+
+    def test_broken_annotation_does_not_break_review_places(self):
+        """Битая разметка не роняет обработку: зон наложения нет, места строятся дальше."""
+        sources = [{**w, "spk": "Борис", "margin": 1.0, "margin_unmeasured": True, "c": 1.0}
+                   for w in murco_like()]
+        segments = [{"speaker": "Борис", "words": [{**w, "_flags_src": w} for w in sources]}]
+        items, _thr, overlaps = worker._review_places(
+            sources, segments, [], BrokenAnnotation(), {"review_missed": False}, {},
+            {"whisper": [], "other": []}, {})
+        self.assertEqual(overlaps, [])
+        self.assertTrue(all("overlap_zone" not in it for it in items))
 
 
 class OldPlaceWithoutFieldTests(unittest.TestCase):

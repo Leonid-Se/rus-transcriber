@@ -1194,6 +1194,9 @@ def _annotation_tracks(annotation):
 def _overlap_zone_hint(words, overlaps, tracks, place_start, place_end):
     """Необязательное поле overlap_zone места с причиной overlap: зона наложения, её треки и предвыбор —
     только подсказка для карточки, не ответ. Зоны у места нет или слов в ней нет — поля нет (None).
+    Зон несколько (место задевает несколько участков одновременной речи) — берутся все: интервал поля
+    от начала первой до конца последней, предвыбор и треки — по любой из них, а сами интервалы зон
+    сохраняются в zones, чтобы карточка не предвыбирала слова из промежутков.
 
     Предвыбор — индексы пересекающихся с зоной слов ПЛОСКОГО списка этой сборки: word_id на этом этапе ещё
     нет (их ставит сохранение, transcript._ensure_ids), поэтому поле называется честно flat_indexes.
@@ -1201,11 +1204,15 @@ def _overlap_zone_hint(words, overlaps, tracks, place_start, place_end):
     нормализованное слово повторяется позже в окне: дубль на границе зоны может оказаться как перед
     предвыбором, так и внутри пересечения (слитый поток ASR), а его повтор — у следующего слова.
     """
-    zone = next(((s, e) for s, e in overlaps if s < place_end and e > place_start), None)
-    if zone is None:
+    zones = [(s, e) for s, e in overlaps if s < place_end and e > place_start]
+    if not zones:
         return None
-    zs, ze = zone
-    preselected = [i for i, w in enumerate(words) if w["s"] < ze and w["e"] > zs]
+    zs, ze = min(s for s, _ in zones), max(e for _, e in zones)
+
+    def in_zones(w):
+        return any(w["s"] < e and w["e"] > s for s, e in zones)
+
+    preselected = [i for i, w in enumerate(words) if in_zones(w)]
     if not preselected:
         return None
     lo, hi = max(0, preselected[0] - 1), min(len(words) - 1, preselected[-1] + 1)
@@ -1213,9 +1220,10 @@ def _overlap_zone_hint(words, overlaps, tracks, place_start, place_end):
     duplicate = next((j for j in range(lo, preselected[-1] + 1)
                       if norms[j] and norms[j] in norms[j + 1:hi + 1]), None)
     hint = {"start": round(float(zs), 3), "end": round(float(ze), 3),
+            "zones": [[round(float(s), 3), round(float(e), 3)] for s, e in sorted(zones)],
             "tracks": [{"label": label, "start": round(float(s), 3), "end": round(float(e), 3)}
                        for s, e, label in sorted(tracks, key=lambda t: (t[0], str(t[2])))
-                       if s < ze and e > zs],
+                       if any(s < e0 and e > s0 for s0, e0 in zones)],
             "flat_indexes": preselected}
     if duplicate is not None:
         hint["duplicate_flat_index"] = duplicate

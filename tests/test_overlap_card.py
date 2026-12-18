@@ -30,6 +30,7 @@ import db_record as DB  # noqa: E402
 import review_answers  # noqa: E402
 import review_pack  # noqa: E402
 import transcript  # noqa: E402
+import worker  # noqa: E402
 
 
 def _word(wid, text, start):
@@ -138,6 +139,27 @@ class GenerationTests(CardCase):
                          ["w3", "w4", "w5", "w6", "w7", "w8"])
         self.assertEqual(ov["preselected_word_ids"], ["w4", "w6", "w7"])
         self.assertEqual(ov["duplicate_word_id"], "w5")
+
+    def test_saved_duplicate_before_zone_is_checked_first(self):
+        """F4 приёмки №396: сохранённый дубль перед зоной не отбрасывается проверкой пересечения зоны."""
+        data = fixture(flat_indexes=(5, 6), duplicate=4)     # w5 «водки.» перед зоной, повтор у w7
+        data["review"][0]["overlap_zone"].update({"start": 1.75, "end": 2.3})
+        q = core._overlap_card_question(data, data["review"][0], transcript)
+        self.assertIsNotNone(q)
+        self.assertEqual(q["overlap_card"]["duplicate_word_id"], "w5")
+
+    def test_multiple_zones_preselection_skips_gap_word(self):
+        """F1 проверки №411: весь путь worker -> карточка. Worker сохраняет слова, пересекающие любую
+        зону, а карточка предвыбирает их же, без слова из промежутка между зонами."""
+        data = fixture()
+        place = data["review"][0]
+        flat = [w for seg in data["segments"] for w in seg["words"]]
+        hint = worker._overlap_zone_hint(flat, [(0.1, 0.4), (1.0, 1.3)], [], 0.0, 1.3)
+        self.assertEqual(hint["flat_indexes"], [0, 1, 3])     # w1, w2, w4; w3 в промежутке
+        place.update({"t1": 0.0, "t2": 1.3, "word_ids": ["w2"], "overlap_zone": hint})
+        q = core._overlap_card_question(data, place, transcript)
+        self.assertIsNotNone(q)
+        self.assertEqual(q["overlap_card"]["preselected_word_ids"], ["w1", "w2", "w4"])
 
     def test_overlap_card_in_card_fingerprint(self):
         """Смена содержимого окна — другой вопрос: прежний ответ не переносится (_same_question)."""

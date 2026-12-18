@@ -777,23 +777,31 @@ LabelAt = grouping.LabelAt
 
 
 def overlap_regions(annotation):
-    """Где по неисключающей разметке pyannote говорят двое и больше."""
+    """Где по неисключающей разметке pyannote говорят двое и больше.
+
+    Одно место для всех, кто читает зоны наложения: битая разметка (itertracks падает, у отрезка
+    нет числового времени) не роняет обработку записи — зон наложения просто нет, с одной строкой
+    предупреждения. Пустая разметка и None дают []."""
     if annotation is None:
         return []
-    ev = []
-    for seg, _, _ in annotation.itertracks(yield_label=True):
-        ev += [(seg.start, 1), (seg.end, -1)]
-    ev.sort()
-    out, n, start = [], 0, None
-    for t, d in ev:
-        n += d
-        if n >= 2 and start is None:
-            start = t
-        elif n < 2 and start is not None:
-            if t - start >= 0.1:
-                out.append((start, t))
-            start = None
-    return out
+    try:
+        ev = []
+        for seg, _, _ in annotation.itertracks(yield_label=True):
+            ev += [(float(seg.start), 1), (float(seg.end), -1)]
+        ev.sort()
+        out, n, start = [], 0, None
+        for t, d in ev:
+            n += d
+            if n >= 2 and start is None:
+                start = t
+            elif n < 2 and start is not None:
+                if t - start >= 0.1:
+                    out.append((start, t))
+                start = None
+        return out
+    except Exception as ex:
+        print(f"[words] разметка наложений не читается, зон наложения нет: {ex}", file=sys.stderr, flush=True)
+        return []
 
 
 def _score_words(audio, words, idx, R, names, embedder, win, prior, progress=None, confusions=None):

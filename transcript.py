@@ -2686,6 +2686,16 @@ def apply_review(json_path, md_path, decisions, by="claude"):
                     _propose_from_review(data, it, {"text": " ".join(w["w"] for w in insert_words),
                                                     "speaker": new_spk, "word_ids": ov_ids}, by, report)
                 continue
+            # Удаление дубля — обычная правка слова: та же проверка overwrite_refusal, что у удаления
+            # через _diff_words. Агент не перезаписывает ничью прежнюю правку, человек поверх чужой
+            # карточки конфликтует так же, как при обычном ответе.
+            refused = [(w.get("edited"), why) for w in drop_words
+                       for why in [overwrite_refusal(w, data, by, it["id"])] if why]
+            if refused:
+                report.setdefault("conflicts", []).append(
+                    {"id": it["id"], "kept_edits": sorted({str(e) for e, _ in refused if e}),
+                     "why": "; ".join(dict.fromkeys(why for _, why in refused))})
+                continue
             seen_before = _seen_snapshot([(w, seg["speaker"]) for w in ws
                                           if w.get("word_id") in set(ov_ids) | set(drop_ids)])
             before_text = seg.get("text") or " ".join(w["w"] for w in ws)
@@ -2716,6 +2726,9 @@ def apply_review(json_path, md_path, decisions, by="claude"):
             data["segments"][si:si + 1] = new_segs
             if drop_words:      # ссылки мест на удалённый дубль снимаются, как у обычной замены
                 _relink_places(data, drop_words, [])
+            # F5: место после разметки ссылается только на оставшиеся слова вставки — иначе при
+            # reopen его окно снова смешивает основную речь и вставку.
+            it["word_ids"] = [w["word_id"] for w in insert_words if w.get("word_id")]
             seen_changed = _seen_settle(seen_before, [(w, new_spk) for w in insert_words]) if seen_before else []
             if seen_changed and by != "human":
                 report.setdefault("seen_changed", []).extend(seen_changed)

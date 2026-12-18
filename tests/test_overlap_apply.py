@@ -40,12 +40,16 @@ def _word(wid, text, start):
     return {"word_id": wid, "w": text, "s": round(start, 2), "e": round(start + 0.3, 2), "c": 0.9}
 
 
-def fixture(*, place_status="open", touched=None, with_zone=True):
+def fixture(*, place_status="open", touched=None, with_zone=True, edited=None):
     texts = ["первое", "предложение", "говорит", "водки.", "И",
              "русской", "водки,", "а", "потом", "конец"]
     words = [_word(f"w{i + 1}", text, i * 0.35) for i, text in enumerate(texts)]
     if touched:
         next(w for w in words if w["word_id"] == touched)["by"] = "human"
+    if edited:
+        # прежняя правка агента по карточке: слово правил не человек и не эта карточка
+        next(w for w in words if w["word_id"] == edited)["edited"] = "r0"
+        next(w for w in words if w["word_id"] == edited)["by"] = "claude"
     seg_a = {"segment_id": "seg-a", "speaker": "Анна", "label": "speaker-1",
              "start": words[0]["s"], "end": words[-1]["e"],
              "text": " ".join(texts), "words": words}
@@ -181,6 +185,14 @@ class SplitAndDropTests(OverlapApplyCase):
         self.assertEqual(by_index[1]["completeness"], "incomplete")
         self.assertEqual(by_index[1]["error"]["code"], "word_not_found")
 
+    def test_place_word_ids_narrowed_to_insert(self):
+        """F5 приёмки №395: после разметки место ссылается только на оставшиеся слова вставки."""
+        jp, md = self.record()
+        data, rep = transcript.apply_review(
+            jp, md, [decision(word_ids=["w5", "w6"], drop_word_ids=[])], by="human")
+        self.assertEqual(rep["applied"], 1, rep)
+        self.assertEqual(self.place(data, "r1")["word_ids"], ["w5", "w6"])
+
     def test_one_speaker_empty_ranges_keep_everything(self):
         jp, md = self.record()
         before = transcript.load(jp)
@@ -267,6 +279,23 @@ class RefusalTests(OverlapApplyCase):
         self.assertEqual(rep["applied"], 0, rep)
         self.assertEqual([c.get("kept_edits") for c in rep["conflicts"]], [["human"]])
         self.unchanged(jp, before)
+
+    def test_dropped_duplicate_with_prior_agent_edit_refused(self):
+        """F3 приёмки №395: удаление дубля проходит общий overwrite_refusal, как обычное удаление слова."""
+        jp, md = self.record(edited="w4")
+        before = transcript.load(jp)
+        _data, rep = transcript.apply_review(jp, md, [decision()], by="claude")
+        self.assertEqual(rep["applied"], 0, rep)
+        self.assertEqual([c.get("kept_edits") for c in rep["conflicts"]], [["r0"]])
+        self.assertIn("правкой агента", rep["conflicts"][0]["why"])
+        self.unchanged(jp, before)
+
+    def test_dropped_duplicate_with_prior_edit_overwritten_by_human(self):
+        """Человек поверх прежней правки агента проходит, как при обычном ответе."""
+        jp, md = self.record(edited="w4")
+        data, rep = transcript.apply_review(jp, md, [decision()], by="human")
+        self.assertEqual(rep["applied"], 1, rep)
+        self.assertNotIn("w4", [w["word_id"] for w in self.flat(data)])
 
     def test_intersecting_ranges_in_one_batch_refused(self):
         jp, md = self.record()

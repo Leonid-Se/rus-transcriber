@@ -29,7 +29,7 @@ DEFAULTS = {"asr_backend": "auto", "asr_device": "CPU", "asr_model": "v3_e2e_rnn
             "diar_segmentation_batch": 0, "torch_threads": 0, "ort_threads": 0, "ct2_threads": 0,
             "single_speaker_vad": False,
              "pipeline": "words", "max_heavy_jobs": 2, "cpu_budget_percent": 85, "worker_background": False, "default_group": "", "voice_auto_learn_default": True,
-            "voice_quality_policy_default": "warn",
+            "voice_quality_policy_default": "warn", "grouping_capture": "full",
             # порог совпадения текста с эталоном при выборе устройства в тесте скорости.
             # 0.97 — обычный компромисс; для работы, где важнее точность, поднимите до 0.99.
             "bench_min_similarity": 0.97,
@@ -52,6 +52,8 @@ CONFIG_TYPES = {**{key: type(value) for key, value in DEFAULTS.items()}, **EXTRA
 
 
 def _valid_config_value(key, value):
+    if key == "grouping_capture":
+        return value in ("off", "summary", "full")
     if key == "cpu_budget_percent":
         return type(value) is int and 1 <= value <= 100
     if key in ("ort_threads", "ct2_threads"):

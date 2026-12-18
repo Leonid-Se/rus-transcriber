@@ -252,7 +252,7 @@ SCENARIOS = {
 # виде даёт прежние отпечатки всех сценариев (second_fails подписи не содержит и не изменился).
 # 22.11.2026 (faster-whisper только для large-v3-turbo): в ct2_retry третья модель названа
 # «whisper-large-v3-turbo» вместо «whisper»; обратная замена имени даёт прежний отпечаток.
-EXPECTED = {
+EXPECTED_BEFORE_CAPTURE = {
     "three_models": "64cfb7584947c48cf95bdad005071cf5afa5a5cae23a718e93b0a9d18738f91a",
     "second_fails": "e2638ce9942cac3ec1c3a64bee7520d84b18ee61d8c6b8f7af9ad2e4650ad259",
     "whisper_fails": "7c1470d356a39efd2d89954a300e8c400e11d5048d7d43650b07407017a57eb0",
@@ -262,6 +262,19 @@ EXPECTED = {
     "ct2_retry": "0463b5c880afe2eb213ab94ec41e64fcaf874b0ad74c6fa78fb726f992897f06",
     "gpu_then_cpu": "3f2c02aec99d7491e74b98cf2ac707ae8ef73541c4d3d9eb63d8c0665f58027d",
     "args_override": "52289a92987d8ebde448dc33484744dd2b5fe58170c73b51897c3462f81f3adf",
+}
+
+# При включённом захвате в quality добавляются только агрегаты группировки.
+EXPECTED = {
+    "three_models": "d9d338b28a5f04a9f4d3273df99eafba26200efc2d30534f8b1b4338b1e9d778",
+    "second_fails": "2bd2242c332af1b66be209084f39332f511210de9fe72114f86b8770298e62d4",
+    "whisper_fails": "b86cdd5386f448a0473b31e0cd3fc77651aea0c7909e40134b6f483bc22a8854",
+    "whisper_doubt": "7b379525d471cbd43f8335974eebbf34abc724e36a5af574f541222bf3dda8a0",
+    "whisper_off": "c2038d7cd262c4b6c1062226760020defc957a804edb76d7078d856e1ab31c55",
+    "primary_chunk_error": "1c13eb8b68088901fe912389762c733a7d509e37a7b140538b43ecd8e69acbeb",
+    "ct2_retry": "ccbe7753feb5b73b4ba191cf61fa9d81a89ce5b23ccf17257140a1c08d642a39",
+    "gpu_then_cpu": "8f45507cf3210cbe32d7b634845b4d8d0fd8d7ab492ae6de2d540ac2e86faf86",
+    "args_override": "1f6858c4adc61e745d8dc19859b99694e2c5dd03b9110006be10c7b2471f886d",
 }
 
 
@@ -278,6 +291,18 @@ class RunWordsGoldenTests(unittest.TestCase):
                 continue
             with self.subTest(scenario=name):
                 self.assertEqual(got, EXPECTED[name], canonical(data, calls)[:4000])
+
+    def test_capture_changes_only_grouping_quality(self):
+        for name, params in SCENARIOS.items():
+            with self.subTest(scenario=name):
+                disabled = dict(params)
+                disabled["cfg_extra"] = {**disabled.get("cfg_extra", {}), "grouping_capture": "off"}
+                old, old_calls = run_scenario(**disabled)
+                new, new_calls = run_scenario(**params)
+                self.assertEqual(digest(old, old_calls), EXPECTED_BEFORE_CAPTURE[name])
+                self.assertIn("grouping", new["quality"])
+                new["quality"].pop("grouping")
+                self.assertEqual(canonical(new, new_calls), canonical(old, old_calls))
 
     def test_three_models_vote_is_readable(self):
         """То же, что зашито в отпечаток, но словами: что именно решило голосование."""

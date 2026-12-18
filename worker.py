@@ -14,6 +14,8 @@ worker берёт его из базы сам, как программа в мо
 """
 import argparse
 import contextlib
+import gzip
+import io
 import json
 import math
 import re
@@ -1533,6 +1535,55 @@ def _save_hypotheses(cap, quality, timing, vocab, recording_id=None):
     return saved
 
 
+def _capture_grouping(words, marks, genders, overlaps, threshold, mode, job_id, recording_id, quality):
+    """Диагностика без текста и аудио; ошибка записи не мешает результату."""
+    if mode == "off":
+        return
+    try:
+        counts, margins, selected = {}, [], []
+        previous = object()
+        for i, (word, mark) in enumerate(zip(words, marks)):
+            label = word.get("spk")
+            counts[label or "?"] = counts.get(label or "?", 0) + 1
+            margin = word.get("margin") if not word.get("margin_unmeasured") else None
+            if margin is not None:
+                margins.append(margin)
+            changed = i > 0 and label != previous
+            previous = label
+            if mode != "full" and not changed and not (margin is not None and margin < threshold):
+                continue
+            row = {"word_id": i, "start": word["s"], "end": word["e"], "cluster": mark,
+                   "speaker": label, "margin": margin,
+                   "top3": sorted((word.get("sims") or {}).items(), key=lambda x: (-x[1], x[0]))[:3],
+                   "gender": genders.get(label),
+                   "overlap": any(s < word["e"] and e > word["s"] for s, e in overlaps)}
+            if "channel" in word:
+                row["channel"] = word["channel"]
+            selected.append(row)
+        aggregates = {"words_by_label": counts, "mean_confidence": sum(margins) / len(margins) if margins else None,
+                      "min_confidence": min(margins) if margins else None,
+                      "low_confidence": sum(m < threshold for m in margins)}
+        quality["grouping"] = aggregates
+        job_id = job_id or uuid.uuid4().hex
+        key = recording_id or job_id
+        if not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", v) for v in (job_id, key)):
+            raise ValueError("небезопасный идентификатор захвата")
+        base = paths.DATA_DIR / "grouping-captures"
+        folder = base / key
+        for part in (base, folder):
+            if part.is_symlink() or (hasattr(part, "is_junction") and part.is_junction()):
+                raise ValueError("ссылка в пути захвата")
+            part.mkdir(exist_ok=True)
+        with (folder / (job_id + ".json.gz")).open("xb") as raw_file:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=raw_file, mtime=0) as compressed:
+                with io.TextIOWrapper(compressed, encoding="utf-8", newline="\n") as f:
+                    json.dump({"mode": mode, "threshold": threshold, "aggregates": aggregates, "words": selected},
+                              f, ensure_ascii=False)
+    except Exception as ex:
+        print(f"[grouping] предупреждение: захват не сохранён: {type(ex).__name__}: {ex}",
+              file=sys.stderr, flush=True)
+
+
 def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name, label_of, voice_ctx,
               allowed, genders_by_name, vocab, quality, make_asr, a):
     """Пословная обработка (words.py). -> данные расшифровки (без file/duration/timing).
@@ -1588,6 +1639,9 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
                            win_near_change=float(cfg.get("word_win_near_change", 0) or 0),
                            confusions=voice_ctx.get("confusions"),
                            progress=prog(75, 85, "голос для каждого слова"))
+    capture_words = [dict(w) for w in words]
+    cluster_at = W.LabelAt([(s, e, order[spk]) for s, e, spk in raw])
+    capture_marks = [cluster_at(w["s"] + W.WORD_OFFSET) for w in words]
     timing.update(word_voice_sec=round(time.time() - t3, 1), word_windows=nwin)
     segments = _segments_from_replies(W.build_replies(words), refs, label_name, label_of,
                                       taken={t["label"] for t in turns} | set(order.values()))
@@ -1595,6 +1649,10 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
     items, thr, overlaps = _review_places(words, segments, turns, full_ann, cfg, label_name,
                                           fused["evidence"], quality, speech_sec=sum(speech.values()),
                                           merged_voice_spans=voice_ctx.get("merged_voice_spans"))
+    _capture_grouping(capture_words, capture_marks, genders_by_name, overlaps, thr,
+                      cfg.get("grouping_capture", "full"),
+                      Path(a.status).stem if getattr(a, "status", "") else None,
+                      getattr(st, "data", {}).get("recording_id"), quality)
     _interaction_layer(audio, raw, full_ann, overlaps, cfg, quality, timing)
     _emotions(audio, segments, cfg, a, quality, timing)
 

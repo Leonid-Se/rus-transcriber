@@ -313,7 +313,23 @@ class RunWordsLayerTests(unittest.TestCase):
 
     OVERLAPS = [(1.0, 1.6)]
 
-    def run_words(self, cfg_extra=None, emotions=False, full_ann=None):
+    def test_grouping_capture_is_connected_to_run_words(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(worker.paths, "DATA_DIR", Path(folder)):
+            data, quality = self.run_words()
+            captures = list((Path(folder) / "grouping-captures").glob("*/*.json.gz"))
+            self.assertEqual(len(captures), 1)
+            self.assertIn("grouping", data["quality"])
+            self.assertNotIn("words", quality["grouping"])
+
+    def test_transcript_preserves_existing_margin(self):
+        reply = {"spk": "L0", "words": [{"w": "тест", "s": .1, "e": .5, "margin": .02,
+                                         "sims": {"L0": .9}}]}
+        data, _ = self.run_words({"grouping_capture": "off"}, replies=[reply])
+        word = data["segments"][0]["words"][0]
+        self.assertEqual(word["margin"], .02)
+        self.assertNotIn("sims", word)
+
+    def run_words(self, cfg_extra=None, emotions=False, full_ann=None, replies=None):
         cfg = {"asr_model": "primary", "asr_second_model": "", "asr_third_mode": "off",
                "emotions": emotions, "review_missed": False, **(cfg_extra or {})}
         args = SimpleNamespace(whisper="", whisper_max_repeat=-1, no_emotions=not emotions)
@@ -324,7 +340,7 @@ class RunWordsLayerTests(unittest.TestCase):
         fake_emo = SimpleNamespace(load_model=lambda *a, **k: SimpleNamespace(get_probs=lambda path: {"neutral": 1.0}))
         with mock.patch.object(words, "make_chunks", return_value=chunks), \
                 mock.patch.object(words, "assign_voices", return_value=0), \
-                mock.patch.object(words, "build_replies", return_value=[]), \
+                mock.patch.object(words, "build_replies", return_value=replies or []), \
                 mock.patch.object(words, "overlap_regions", return_value=list(self.OVERLAPS)), \
                 mock.patch.object(words, "doubt_flags", return_value=0), \
                 mock.patch.object(words, "review_items", return_value=[]), \

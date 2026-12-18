@@ -852,7 +852,7 @@ def _score_words(audio, words, idx, R, names, embedder, win, prior, progress=Non
 
 
 def _voice_by_diarization(words, prior, labels=None):
-    """Голос слова — метка разметки pyannote (prior), без сверки отпечатков: так подписывает и диаризация.
+    """Голос слова — метка разметки речи (prior), без сверки отпечатков: так подписывает и диаризация.
     labels=None — все слова (опор нет вовсе); иначе только слова, чья метка разметки в labels (у этих голосов
     нет опоры, и сверка отдала бы их чужому голосу). Слову вне разметки — голос предыдущего слова, у первых —
     первая найденная метка, без разметки — «Спикер 1». Отрыв 1,0 с признаком margin_unmeasured (отрыв не
@@ -879,7 +879,7 @@ def _voice_by_diarization(words, prior, labels=None):
 
 def assign_voices(audio, words, refs, embedder, prior=None, info=None, progress=None, win_near_change=0.0,
                   confusions=None, unreferenced=()):
-    """refs: {имя или метка: вектор}; prior(t) -> имя по pyannote или None.
+    """refs: {имя или метка: вектор}; prior(t) -> имя по разметке речи или None.
     Пишет в каждое слово spk, margin, sims. -> число окон.
     win_near_change > 0 (например 1.0): слова в пределах 1 с от смены говорящего пересчитываются
     короткими окнами этой длины — у смены длинное окно захватывает два голоса сразу.
@@ -888,7 +888,7 @@ def assign_voices(audio, words, refs, embedder, prior=None, info=None, progress=
     names = list(refs)
     if not names:
         n = _voice_by_diarization(words, prior)
-        _log(f"опорных голосов нет: голос всех слов ({n}) — по разметке pyannote")
+        _log(f"опорных голосов нет: голос всех слов ({n}) — по разметке речи")
         return 0
     R = np.stack([refs[n] for n in names])
     n_win = _score_words(audio, words, range(len(words)), R, names, embedder, WIN, prior, progress, confusions)

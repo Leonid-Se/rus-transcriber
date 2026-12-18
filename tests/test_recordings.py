@@ -1179,12 +1179,6 @@ class BackendSelectionTests(unittest.TestCase):
         import voices
         import tmpfiles
 
-        class FakeEmbedder:
-            seconds = 0
-
-            def __init__(self, _pipe):
-                pass
-
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             db = root / "state.sqlite3"
@@ -1200,23 +1194,28 @@ class BackendSelectionTests(unittest.TestCase):
             data = WorkerSnapshotTests().worker_result()
             data["review"][0].pop("word_ids")
             data["_timing"] = {}
-            args = ["worker.py", str(src), "--status", str(status), "--no-voices"]
+            args = ["worker.py", str(src), "--status", str(status), "--speakers", "1", "--no-voices"]
             with mock.patch.object(settings.paths, "STATE_DB", db), \
                     mock.patch.object(sys, "argv", args), \
                     mock.patch.dict(os.environ, {"HF_TOKEN": "synthetic-token"}), \
                     mock.patch.object(worker, "wait_slot"), \
                     mock.patch.object(tmpfiles, "sweep_stale"), \
-                    mock.patch.object(worker, "load_config", return_value={"pipeline": "words"}), \
+                    mock.patch.object(worker, "load_config",
+                                      return_value={"pipeline": "words", "single_speaker_vad": True}), \
                     mock.patch.object(worker, "resolve_vocab_details",
                                       return_value={"path": None, "vocab": {}, "group": None, "report": {}}), \
                     mock.patch.object(worker, "load_audio", return_value=[0] * worker.SR), \
                     mock.patch.object(worker, "diarize",
-                                      return_value=([(0.0, 1.0, "s1")], {}, None, None)), \
-                    mock.patch.object(voices, "Embedder", FakeEmbedder), \
+                                      return_value=([(0.0, 1.0, "s1")], {"vad_path": "silero"}, None, None)) as diarize, \
+                    mock.patch.object(voices, "Embedder") as embedder, \
                     mock.patch.object(worker, "run_words", return_value=db_record.with_place_uids(data)):
                 worker.main()
+            embedder.assert_not_called()
+            self.assertTrue(diarize.call_args.kwargs["vad_only"])
             result = json.loads(status.read_text(encoding="utf-8"))
             self.assertEqual(result["state"], "done")
+            self.assertEqual(result["timing"]["embeddings_sec"], 0.0)
+            self.assertEqual(result["timing"]["diarization"]["vad_path"], "silero")
             self.assertEqual(result["document_sync"], "synced")
             with mock.patch.object(settings.paths, "STATE_DB", db), \
                     mock.patch.object(review_pack, "cut_clip", side_effect=lambda _s, t1, _t2, _out: t1):

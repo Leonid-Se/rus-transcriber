@@ -27,6 +27,7 @@ DEFAULTS = {"asr_backend": "auto", "asr_device": "CPU", "asr_model": "v3_e2e_rnn
             "asr_third_batch": 4, "asr_third_long_chunks": True, "asr_third_max_repeat": 3,
             "diar_embeddings": "auto", "diar_ov_device": "CPU", "diar_chunks_per_batch": 16,
             "diar_segmentation_batch": 0, "torch_threads": 0, "ort_threads": 0, "ct2_threads": 0,
+            "single_speaker_vad": False,
              "pipeline": "words", "max_heavy_jobs": 2, "cpu_budget_percent": 85, "worker_background": False, "default_group": "", "voice_auto_learn_default": True,
             "voice_quality_policy_default": "warn",
             # порог совпадения текста с эталоном при выборе устройства в тесте скорости.

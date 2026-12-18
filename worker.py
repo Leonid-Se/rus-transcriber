@@ -371,9 +371,43 @@ def diarization_bounds(a, allowed, names):
     return max_spk, min_spk
 
 
-def diarize(audio, num_speakers, token, cfg, status, max_speakers=0, min_speakers=0):
+def single_speaker_vad_requested(cfg, args):
+    """VAD вместо разделения голосов включается только для точного одноголосого запуска без профилей."""
+    return (bool(cfg.get("single_speaker_vad", False))
+            and getattr(args, "speakers", 0) == 1
+            and bool(getattr(args, "no_voices", False)))
+
+
+def _pyannote_speech_spans(annotation):
+    """Объединяет найденные pyannote интервалы речи в разметку одного говорящего."""
+    spans = sorted((float(segment.start), float(segment.end))
+                   for segment, _, _ in annotation.itertracks(yield_label=True)
+                   if segment.end > segment.start)
+    merged = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end, "SPEAKER_00") for start, end in merged]
+
+
+def single_speaker_vad_boundaries(audio, torch):
+    """Запускает только Silero и возвращает интервалы одного говорящего.
+
+    Ошибка намеренно передаётся вызывающему коду: тот записывает причину и лишь затем
+    запускает полный pyannote-пайплайн как более дорогой запасной путь. Silero необязателен:
+    пакет не входит в lock, а load_audio уже приводит звук к 16 кГц моно.
+    """
+    from silero_vad import get_speech_timestamps, load_silero_vad
+
+    stamps = get_speech_timestamps(torch.from_numpy(audio), load_silero_vad(),
+                                   sampling_rate=SR, return_seconds=True)
+    return [(float(stamp["start"]), float(stamp["end"]), "SPEAKER_00") for stamp in stamps]
+
+
+def diarize(audio, num_speakers, token, cfg, status, max_speakers=0, min_speakers=0, vad_only=False):
     import torch
-    from pyannote.audio import Pipeline
 
     threads = int(cfg.get("torch_threads", 0) or 0)
     if threads == 0:
@@ -381,6 +415,20 @@ def diarize(audio, num_speakers, token, cfg, status, max_speakers=0, min_speaker
         threads = threads_per_job(cfg.get("max_heavy_jobs", 2), cfg.get("cpu_budget_percent", 85))
     if threads > 0:
         torch.set_num_threads(threads)
+    vad_fallback = None
+    if vad_only:
+        try:
+            raw = single_speaker_vad_boundaries(audio, torch)
+        except Exception as ex:
+            if isinstance(ex, ModuleNotFoundError) and ex.name == "silero_vad":
+                vad_fallback = "silero_vad_unavailable"
+            else:
+                vad_fallback = f"{type(ex).__name__}: {ex}"[:300]
+        else:
+            return raw, {"torch_threads": torch.get_num_threads(), "vad_path": "silero"}, None, None
+
+    from pyannote.audio import Pipeline
+
     name = "pyannote/speaker-diarization-community-1"
     try:
         pipe = Pipeline.from_pretrained(name, token=token)          # pyannote 4.x
@@ -416,6 +464,9 @@ def diarize(audio, num_speakers, token, cfg, status, max_speakers=0, min_speaker
     ann = (getattr(out, "exclusive_speaker_diarization", None)
            or getattr(out, "speaker_diarization", None) or out)
     full = getattr(out, "speaker_diarization", None)   # с наложениями — для меток «говорят одновременно»
+    if vad_only:
+        info.update(vad_path="pyannote", vad_fallback=vad_fallback)
+        return _pyannote_speech_spans(full or ann), info, pipe, None
     return [(seg.start, seg.end, spk) for seg, _, spk in ann.itertracks(yield_label=True)], info, pipe, full
 
 
@@ -926,7 +977,7 @@ def _voice_references(audio, turns, emb, label_name, voice_ctx, allowed, speech=
     pvecs = voice_ctx.get("pvecs") or {}
     min_sec = REF_MIN_SEC_PROFILE if _has_profiles(voice_ctx, allowed) else REF_MIN_SEC
     cents = voice_ctx.get("cents") or {}
-    if not cents:
+    if not cents and emb is not None:
         embs = emb.spans(audio, [(t["s"], t["e"]) for t in turns])
         cents = voices.centroids(turns, embs)
     refs = {}
@@ -1500,14 +1551,14 @@ def run_words(audio, src, cfg, st, raw, order, turns, full_ann, emb, label_name,
     refs, found = _voice_references(audio, turns, emb, label_name, voice_ctx, allowed, speech=speech)
     mapping = voice_ctx.get("mapping") or {}
 
-    def name_of_label(lbl):   # метка pyannote -> имя (в т.ч. для кластеров, слитых в одного человека)
+    def name_of_label(lbl):   # метка разметки -> имя (в т.ч. для кластеров, слитых в одного человека)
         return (mapping.get(lbl) or (label_name.get(lbl),))[0] or lbl
 
     prior = W.LabelAt([(s, e, name_of_label(order[spk])) for s, e, spk in raw])
     # при голосовых профилях — прежнее поведение: слова кластера без опоры идут по отпечатку к ближайшей опоре
     unref = set() if _has_profiles(voice_ctx, allowed) else _without_reference(turns, label_name, refs)
     if unref or not refs:
-        # голос этих слов назначает программа по разметке pyannote, без сверки отпечатков (Т-1-Н5, Т-1-Н1)
+        # голос этих слов назначает программа по разметке речи, без сверки отпечатков (Т-1-Н5, Т-1-Н1)
         quality["voice_refs"] = {"refs": len(refs), "without_reference": sorted(unref), "assigned_by": "diarization"}
 
     # проходы моделей по длинным кускам -> гипотезы
@@ -1886,8 +1937,10 @@ def main():
         st.set(stage="разделение по спикерам", progress=5, duration=hms(duration))
         # участники известны: не меньше их числа и запас на один посторонний голос; точное число — только --speakers
         max_spk, min_spk = diarization_bounds(a, allowed, names)
-        raw, diar_info, pipe, full_ann = diarize(audio, a.speakers, token, cfg, st, max_speakers=max_spk,
-                                                 min_speakers=min_spk)
+        diar_args = {"max_speakers": max_spk, "min_speakers": min_spk}
+        if single_speaker_vad_requested(cfg, a):
+            diar_args["vad_only"] = True
+        raw, diar_info, pipe, full_ann = diarize(audio, a.speakers, token, cfg, st, **diar_args)
         order = {}
         for _, _, spk in sorted(raw):
             order.setdefault(spk, f"Спикер {len(order) + 1}")
@@ -1898,12 +1951,15 @@ def main():
         quality = {"vocab": str(vocab_path) if vocab_path else None,
                    "vocab_resolution": resolution["report"], "speaker_fixes": [], "vocab_fixes": [],
                    "review": []}
+        if diar_info.get("vad_path"):
+            quality["diarization"] = {"vad_path": diar_info["vad_path"]}
+            if diar_info.get("vad_fallback"):
+                quality["diarization"]["vad_fallback"] = diar_info["vad_fallback"]
         label_name, label_of, refs, emb, t_voice = {}, {}, {}, None, 0.0
         voice_ctx = {}
         pipeline = cfg.get("pipeline", "words")
-        if pipeline == "words":
-            # пословной обработке отпечатки нужны всегда (опорные голоса, голос каждого слова): сбой создания
-            # модели — ошибка задачи, а не «голоса отключены»; создаём один раз, до блока голосов
+        if pipeline == "words" and diar_info.get("vad_path") != "silero":
+            # Только подтверждённый Silero-only путь обходится без эмбеддера; pipe=None сам по себе этого не означает.
             import voices
             emb = voices.Embedder(pipe)
         if not a.no_voices and cfg.get("voices", True):
@@ -2016,7 +2072,7 @@ def main():
                              voice_ctx, allowed, genders_by_name, vocab, quality, make_asr, a)
             timing = {"total_sec": round(time.time() - t0), "diarization_sec": round(t_diar),
                       "voices_sec": round(t_voice, 1), **data.pop("_timing"), "diarization": diar_info,
-                      "embeddings_sec": round(emb.seconds, 1),
+                      "embeddings_sec": round(emb.seconds, 1) if emb is not None else 0.0,
                       "realtime_factor": round(duration / max(time.time() - t0, 1e-6), 2)}
             data.update(file=str(src), duration=hms(duration), timing=timing,
                         group=None if no_profile else (vgroup or "default"))

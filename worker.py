@@ -1597,7 +1597,7 @@ def _capture_grouping(words, marks, genders, overlaps, threshold, mode, job_id, 
             previous = label
             if mode != "full" and not changed and not (margin is not None and margin < threshold):
                 continue
-            row = {"word_id": i, "start": word["s"], "end": word["e"], "cluster": mark,
+            row = {"index": i, "start": word["s"], "end": word["e"], "cluster": mark,   # index: номер в плоском списке прогона (word_id ещё не присвоены)
                    "speaker": label, "margin": margin,
                    "top3": sorted((word.get("sims") or {}).items(), key=lambda x: (-x[1], x[0]))[:3],
                    "gender": genders.get(label),

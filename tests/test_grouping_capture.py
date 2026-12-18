@@ -44,7 +44,7 @@ class GroupingCaptureTests(unittest.TestCase):
         quality = self.capture()
         with gzip.open(self.path, "rt", encoding="utf-8") as f:
             obj = json.load(f)
-        self.assertEqual([x["word_id"] for x in obj["words"]], [2, 3])
+        self.assertEqual([x["index"] for x in obj["words"]], [2, 3])
         self.assertEqual(obj["words"][0]["cluster"], "c1")
         self.assertEqual(obj["words"][0]["gender"], "f")
         self.assertTrue(obj["words"][0]["overlap"])

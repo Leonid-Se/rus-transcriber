@@ -323,6 +323,56 @@ def load_audio(src):
     return audio
 
 
+def stereo_hints(src, segments, mono_length):
+    """Необязательная подсказка по энергии; не влияет на распознавание или голоса."""
+    import soundfile as sf
+
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+         "-select_streams", "a:0", "-show_entries", "stream=channels",
+         "-of", "csv=p=0", str(src)], check=True, capture_output=True, text=True)
+    if int(probe.stdout.strip()) != 2:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        wav = Path(tmp) / "stereo.wav"
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-protocol_whitelist", "file,pipe",
+                        "-i", str(src), "-map", "0:a:0", "-ac", "2", "-ar", str(SR),
+                        "-c:a", "pcm_f32le", str(wav)], check=True, capture_output=True)
+        audio, rate = sf.read(wav, dtype="float32", always_2d=True)
+    if rate != SR or audio.shape != (mono_length, 2):
+        raise ValueError("stereo and mono audio lengths differ")
+    counts = {"L": 0, "R": 0, "?": 0}
+    shares = []
+    annotations = []
+    for segment in segments:
+        for word in segment.get("words", []):
+            start = max(0, min(len(audio), int(float(word["s"]) * SR)))
+            end = max(0, min(len(audio), int(float(word["e"]) * SR)))
+            piece = audio[start:end].astype(np.float64)
+            energy = np.sum(piece * piece, axis=0)
+            total = float(energy.sum())
+            share = float(energy[0] / total) if total > 0 and math.isfinite(total) else None
+            side = "?" if share is None or 0.35 <= share <= 0.65 else ("L" if share > 0.65 else "R")
+            counts[side] += 1
+            if share is not None:
+                shares.append(share)
+            annotations.append((word, side))
+    for word, side in annotations:
+        word["channel_side"] = side
+    return {"counts": counts, "mean_left_share": sum(shares) / len(shares) if shares else None}
+
+
+def add_stereo_hints(src, data, mono_length, cfg):
+    if cfg.get("stereo_channels", "off") != "auto":
+        return
+    try:
+        result = stereo_hints(src, data["segments"], mono_length)
+        if result is not None:
+            data["quality"]["stereo"] = result
+    except Exception as ex:
+        data["quality"]["stereo"] = {"warning": f"{type(ex).__name__}: {ex}"[:300]}
+
+
 DIAR_STEPS_RU = {"segmentation": "поиск речи", "speaker_counting": "подсчёт голосов",
                  "embeddings": "отпечатки голосов", "discrete_diarization": "сборка разметки"}
 
@@ -2146,6 +2196,7 @@ def main():
                 quality["names_outside_vocab"] = names_outside
             hyp = data.pop("_hyp", None)
             _always_layer_guarded(audio, cfg, vocab, quality, hyp)
+            add_stereo_hints(src, data, len(audio), cfg)
             saved = _save_worker_result(data, src, st, sqlite_target, json_path, md_path)
             hyp_state = _finish_hypotheses(hyp, quality, timing, vocab, saved)
             model = _execute_workflow_model(st)

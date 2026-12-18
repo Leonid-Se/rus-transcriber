@@ -27,7 +27,7 @@ DEFAULTS = {"asr_backend": "auto", "asr_device": "CPU", "asr_model": "v3_e2e_rnn
             "asr_third_batch": 4, "asr_third_long_chunks": True, "asr_third_max_repeat": 3,
             "diar_embeddings": "auto", "diar_ov_device": "CPU", "diar_chunks_per_batch": 16,
             "diar_segmentation_batch": 0, "torch_threads": 0, "ort_threads": 0, "ct2_threads": 0,
-            "single_speaker_vad": False,
+            "single_speaker_vad": False, "stereo_channels": "off",
              "pipeline": "words", "max_heavy_jobs": 2, "cpu_budget_percent": 85, "worker_background": False, "default_group": "", "voice_auto_learn_default": True,
             "voice_quality_policy_default": "warn", "grouping_capture": "full",
             # порог совпадения текста с эталоном при выборе устройства в тесте скорости.
@@ -52,6 +52,8 @@ CONFIG_TYPES = {**{key: type(value) for key, value in DEFAULTS.items()}, **EXTRA
 
 
 def _valid_config_value(key, value):
+    if key == "stereo_channels":
+        return value in ("off", "auto")
     if key == "grouping_capture":
         return value in ("off", "summary", "full")
     if key == "cpu_budget_percent":

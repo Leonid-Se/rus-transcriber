@@ -25,9 +25,10 @@ def recording_locked(func):
         bound = inspect.signature(func).bind_partial(json_path, *args, **kwargs)
         bound.apply_defaults()
         by = bound.arguments.get("by")
+        user_id = bound.arguments.get("user_id")
         actor_kind = "human" if by is None or by == "human" else ("model" if by == "claude" else "unknown")
         with conspect.write_lock(json_path):
-            with recordings.operation_for_document(json_path, actor_kind):
+            with recordings.operation_for_document(json_path, actor_kind, user_id=user_id):
                 return func(json_path, *args, **kwargs)
     return wrapped
 
@@ -966,7 +967,7 @@ def _undo_restore(data, aid, snapshot):
 
 
 @recording_locked
-def rename(json_path, md_path, mapping, *, expected_versions=None):
+def rename(json_path, md_path, mapping, *, expected_versions=None, user_id=None):
     """mapping: {"Спикер 4": "Анна", ...}. Ключом может быть исходная метка или уже данное имя.
     Исходная метка сохраняется в поле label каждого сегмента, поэтому переименовывать можно повторно."""
     data = load(json_path)
@@ -977,6 +978,8 @@ def rename(json_path, md_path, mapping, *, expected_versions=None):
     mapping = {str(k).strip(): str(v).strip() for k, v in mapping.items() if str(v).strip()}
     current = data.get("speaker_names") or {}            # исходная метка -> имя
     labels_all = {s.get("label", s["speaker"]) for s in data["segments"]}
+    labels_all.update(ins.get("label", ins["speaker"]) for segment in data["segments"]
+                      for ins in segment.get("inserts") or [])
     for label, name in list(current.items()):
         if name in mapping:                              # переименование уже данного имени
             current[label] = mapping.pop(name)

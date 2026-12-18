@@ -8,7 +8,9 @@
     python review_page.py <...transcript.json> --status <файл статуса> [--port 8765] [--hours 3]
 """
 import argparse
+import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -19,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -45,6 +48,9 @@ DRAIN_TIMEOUT = 2               # секунд на всё такое дочит
 # чужих данных. Сообщение с таким началом и подробностями после «:» показывается без подробностей.
 SAFE_ERRORS = (
     "версия пакета изменилась",
+    "версия стенограммы изменилась",
+    "стенограмма изменилась после запроса подтверждения",
+    "не выбран участник — обновите страницу и выберите, кто отвечает",
     P.REV_STALE,
     P.REV_UNKNOWN,
     "карточка не найдена",
@@ -54,6 +60,11 @@ SAFE_ERRORS = (
     "Ответ неизвестного происхождения нельзя применять как человеческий; необходимо явное подтверждение",
     "Ответы сохранены в БД; обновление документа не завершено",
     "Ответы сохранены, но конспекты не обновлены",
+    "неверный список имён говорящих",
+    "неизвестная метка говорящего",
+    "имя говорящего пустое",
+    "имя говорящего содержит недопустимые символы",
+    "выберите действие для каждого говорящего",
 )
 
 
@@ -624,20 +635,224 @@ def clip_notes(json_path, man):
 
 
 def page_manifest(json_path):
-    """manifest.json страницы: manifest пакета, у карточек без звука — clip_missing (clip_notes) или None.
-    Сбой при сборке надписей страницу не ломает: manifest уходит без них (O368-6)."""
+    """Локальный manifest: актуальные подписи говорящих в карточках и заголовке, плюс clip_missing."""
     manifest = P.manifest(json_path)
     if manifest is None:
         return None
+    import transcript as T
+    data = T.load(json_path)
+    speaker_names = data.get("speaker_names")
+    if not isinstance(speaker_names, dict):
+        speaker_names = {}
+    current_source = manifest.get("source_revision") == data.get("source_revision")
+    items = []
+    for item in manifest.get("items") or []:
+        if not isinstance(item, dict):
+            items.append(item)
+            continue
+        row = dict(item)
+        label = _speaker_label_for_card(data, row) if current_source else None
+        if label:
+            row["speaker"] = speaker_names.get(label) or label
+        items.append(row)
+    current = dict(manifest, items=items, speakers=data.get("speakers") or [],
+                   speaker_names=speaker_names)
     try:
         notes = clip_notes(json_path, manifest)
     except Exception as ex:
         print(f"[page] надписи о звуке не собраны: {type(ex).__name__}", file=sys.stderr, flush=True)
         notes = {}
-    if not notes:
-        return manifest
-    return dict(manifest, items=[dict(it, clip_missing=notes[it["id"]]) if isinstance(it, dict)
-                                 and it.get("id") in notes else it for it in manifest.get("items") or []])
+    if notes:
+        current["items"] = [dict(it, clip_missing=notes[it["id"]]) if isinstance(it, dict)
+                            and it.get("id") in notes else it for it in items]
+    return current
+
+
+def _segment_label(segment):
+    label = segment.get("label") or segment.get("speaker")
+    return label if isinstance(label, str) and label.strip() else None
+
+
+def _time_number(value, default=0.0):
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return value if isinstance(value, float) and math.isfinite(value) else default
+
+
+def _speaker_label_for_card(data, item):
+    """Определить метку ближайшего сегмента к месту карточки, в том числе при одинаковых именах кластеров."""
+    at = _time_number(item.get("t1", item.get("t")))
+    speaker = item.get("speaker")
+    names = data.get("speaker_names")
+    if not isinstance(names, dict):
+        names = {}
+    candidates = []
+    for order, segment in enumerate(data.get("segments") or []):
+        if not isinstance(segment, dict):
+            continue
+        rows = [(segment, _time_number(segment.get("start")), _time_number(segment.get("end")), 0)]
+        rows.extend((insert, _time_number(insert.get("t", segment.get("start"))),
+                     _time_number(insert.get("t", segment.get("start"))), insert_index + 1)
+                    for insert_index, insert in enumerate(segment.get("inserts") or [])
+                    if isinstance(insert, dict))
+        for row, start, end, suborder in rows:
+            label = _segment_label(row)
+            if not label:
+                continue
+            if end < start:
+                start, end = end, start
+            distance = start - at if at < start else at - end if at > end else 0.0
+            matches = speaker in (label, row.get("speaker"), names.get(label))
+            candidates.append((not matches, distance, order, suborder, label))
+    return min(candidates)[4] if candidates else None
+
+
+def _speaker_version(data):
+    """Отпечаток ревизий стенограммы; проверка записи всё равно выполняется в transcript.rename."""
+    revision = [data.get("source_revision"), data.get("review_revision")]
+    raw = json.dumps(revision, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def speaker_names_payload(json_path, manifest=None):
+    """Имена и первые фразы кластеров для локального экрана подтверждения."""
+    import transcript as T
+    data = T.load(json_path)
+    segments = [s for s in data.get("segments") or [] if isinstance(s, dict)]
+    clusters = {}
+
+    def add(label, start, end, text, order):
+        if not label:
+            return
+        row = clusters.setdefault(label, {"label": label, "duration": 0.0, "first": float("inf"),
+                                          "samples": [], "order": order})
+        start, end = _time_number(start), _time_number(end)
+        row["duration"] += max(0.0, end - start)
+        row["first"] = min(row["first"], start)
+        if isinstance(text, str) and text.strip():
+            row["samples"].append((start, order, " ".join(text.split())[:240]))
+
+    for order, segment in enumerate(segments):
+        add(_segment_label(segment), segment.get("start"), segment.get("end"), segment.get("text"), order)
+        for insert_index, insert in enumerate(segment.get("inserts") or []):
+            if isinstance(insert, dict):
+                at = insert.get("t", segment.get("start"))
+                add(_segment_label(insert), at, at, insert.get("text"), order + insert_index + 1)
+
+    rows = sorted(clusters.values(), key=lambda row: (-row["duration"], row["first"], row["order"]))
+    if len(rows) <= 1:
+        return {"version": _speaker_version(data), "speakers": []}
+
+    suggestions = []
+    try:
+        participants, _ = P.participants(json_path)
+        suggestions.extend(participants.values())
+    except (OSError, ValueError, RuntimeError):
+        pass
+    try:
+        import vocab
+        binding = vocab.transcript_binding(data)
+        if binding.get("vocab_status") == "valid" and not binding.get("conflict"):
+            _, dictionary = vocab.inspect(binding["vocab_path"], "quality.vocab")
+            if isinstance(dictionary, dict):
+                suggestions.extend(person.get("name") for person in dictionary.get("participants") or []
+                                   if isinstance(person, dict))
+    except (OSError, ValueError, RuntimeError):
+        pass
+    saved_names = data.get("speaker_names") or {}
+    if isinstance(saved_names, dict):
+        suggestions.extend(saved_names.values())
+    suggestions.extend(segment.get("speaker") for segment in segments
+                       if isinstance(segment.get("speaker"), str))
+    labels = set(clusters)
+    suggestions = list(dict.fromkeys(
+        name.strip() for name in suggestions if isinstance(name, str) and name.strip()
+        and name.strip() not in labels
+        and len(name.strip()) <= 80 and not any(unicodedata.category(ch).startswith("C") for ch in name)
+    ))
+
+    man = manifest if manifest is not None else (P.manifest(json_path) or {})
+    cards = sorted((item for item in man.get("items") or [] if isinstance(item, dict))
+                   if man.get("source_revision") == data.get("source_revision") else [],
+                   key=lambda item: _time_number(item.get("t1", item.get("t"))))
+    clip_by_label = {}
+    for item in cards:
+        label = _speaker_label_for_card(data, item)
+        clip = item.get("clip")
+        if label and label not in clip_by_label and isinstance(clip, str) and _clip_rel(clip):
+            clip_by_label[label] = _clip_rel(clip)
+
+    result = []
+    for row in rows:
+        label = row["label"]
+        samples = [text for _, _, text in sorted(row["samples"])[:2]]
+        current_name = saved_names.get(label) if isinstance(saved_names, dict) else None
+        if not isinstance(current_name, str) or not current_name.strip():
+            current_name = next((segment.get("speaker") for segment in segments
+                                 if _segment_label(segment) == label and isinstance(segment.get("speaker"), str)), label)
+        result.append({"label": label, "name": current_name, "sample": "\n".join(samples),
+                       "clip": clip_by_label.get(label), "suggestions": suggestions})
+    return {"version": _speaker_version(data), "speakers": result}
+
+
+def apply_speaker_names(json_path, obj):
+    """Записать только выбранные имена как действие выбранного человека."""
+    import recordings
+    import transcript as T
+
+    if not isinstance(obj, dict) or not isinstance(obj.get("names"), dict):
+        raise ValueError("неверный список имён говорящих")
+    participant = obj.get("participant")
+    if not isinstance(participant, str) or not participant.strip():
+        raise ValueError(NO_PARTICIPANT)
+    names = obj["names"]
+    with recordings.operation_for_document(json_path, "human", user_id=participant):
+        data = T.load(json_path)
+        labels = set()
+        for segment in data.get("segments") or []:
+            if not isinstance(segment, dict):
+                continue
+            label = _segment_label(segment)
+            if label:
+                labels.add(label)
+            for insert in segment.get("inserts") or []:
+                if isinstance(insert, dict):
+                    label = _segment_label(insert)
+                    if label:
+                        labels.add(label)
+        if any(not isinstance(label, str) or label not in labels for label in names):
+            raise ValueError("неизвестная метка говорящего")
+        if set(names) != labels:
+            raise ValueError("выберите действие для каждого говорящего")
+
+        clean = {}
+        for label, name in names.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("имя говорящего пустое")
+            name = name.strip()
+            if len(label) > 80 or len(name) > 80 or any(
+                    unicodedata.category(char).startswith("C") for char in label + name):
+                raise ValueError("имя говорящего содержит недопустимые символы")
+            clean[label] = name
+
+        current = data.get("speaker_names") or {}
+        same = bool(clean) and data.get("names_source") == "rename" and data.get("names_confirmed") is True \
+            and all(current.get(label) == name for label, name in clean.items())
+        if obj.get("version") != _speaker_version(data):
+            if same:
+                return {"unchanged": True, "mapping": current}
+            raise ValueError("версия стенограммы изменилась: обновите страницу и повторите")
+        if not clean or same:
+            return {"unchanged": True, "mapping": current}
+        expected = {"source_revision": data.get("source_revision"),
+                    "review_revision": data.get("review_revision")}
+        renamed, unknown = T.rename(json_path, data.get("markdown"), clean,
+                                    expected_versions=expected, user_id=participant)
+        result = {"unchanged": False, "speakers": renamed.get("speakers"),
+                  "mapping": renamed.get("speaker_names")}
+        if unknown:
+            result["warning"] = f"таких меток нет в расшифровке: {unknown}"
+        return result
 
 
 def byte_range(header, size):
@@ -760,6 +975,8 @@ def main():
                     return self._send(200, SKELETON.replace("{BODY}", html).encode("utf-8"), "text/html; charset=utf-8")
                 if u == "api/answers":
                     return self._send(200, answers_payload(a.json_path))
+                if u == "api/speakers":
+                    return self._send(200, speaker_names_payload(a.json_path, P.manifest(a.json_path)))
                 if u == "manifest.json":
                     manifest = page_manifest(a.json_path)
                     if manifest is None:
@@ -800,7 +1017,7 @@ def main():
             if u is None:
                 return
             if u not in ("api/answer", "api/voice", "api/apply", "api/preview", "api/plan", "api/event",
-                         "api/participant"):
+                         "api/participant", "api/speaker-names"):
                 return self._refuse(404, {"error": "не найдено"})
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             types = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/wav": "wav"}
@@ -879,6 +1096,11 @@ def main():
                     with lock:
                         user = P.add_participant(a.json_path, obj.get("name") if isinstance(obj, dict) else None)
                     return self._send(200, {"user_id": user["user_id"], "name": user["display_name"]})
+                if u == "api/speaker-names":
+                    obj = json.loads(body.decode("utf-8"))
+                    with lock:
+                        result = apply_speaker_names(a.json_path, obj)
+                    return self._send(200, result)
                 if u == "api/event":
                     event = json.loads(body.decode("utf-8"))
                     if not isinstance(event, dict):

@@ -43,6 +43,17 @@ button.chip[aria-pressed="true"]{background:var(--fg);color:var(--bg);border-col
 .who{font-weight:600}
 .who-bar{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;font-size:.9rem}
 .who-bar select,.who-bar input{font:inherit;padding:3px 6px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--fg)}
+.speaker-panel{display:grid;gap:10px}
+.speaker-panel[hidden]{display:none}
+.speaker-panel h2{font:600 1.05rem var(--f-display);margin:0}
+.speaker-row{display:grid;gap:8px;padding-top:10px;border-top:1px solid var(--line)}
+.speaker-row:first-child{border-top:0;padding-top:0}
+.speaker-row h3{font:600 .95rem var(--f-body);margin:0}
+.speaker-row p{margin:0;white-space:pre-line;overflow-wrap:anywhere}
+.speaker-row .speaker-name{width:min(100%,32rem);box-sizing:border-box;font:inherit;padding:6px 9px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg)}
+.speaker-choices{display:flex;flex-wrap:wrap;gap:6px 16px}
+.speaker-choices label{display:flex;gap:6px;align-items:center}
+.speaker-status{min-height:1.2em;color:var(--muted)}
 .conflict .row{margin-top:6px}
 .reasons{display:flex;gap:4px;flex-wrap:wrap;margin-left:auto}
 .ctx{display:grid;gap:4px;font-size:.93rem;min-width:0}
@@ -131,6 +142,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   <header>
     <h1 id="title">Разбор расшифровки</h1>
     <p class="sub" id="sub">Загружаю пакет разбора…</p>
+    <p class="sub" id="speaker-summary" hidden></p>
     <div class="bar">
       <div class="meter" aria-hidden="true"><i id="meter"></i></div>
       <span class="count" id="count">0 / 0</span>
@@ -152,6 +164,13 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     <button class="btn" id="apply" type="button" hidden>Применить сохранённые ответы</button>
     <div class="note" id="apply-report" hidden aria-live="polite"></div>
   </header>
+  <section class="card speaker-panel" id="speaker-panel" hidden aria-labelledby="speaker-heading">
+    <h2 id="speaker-heading">Говорящие: кто есть кто</h2>
+    <p class="sub">Для каждого говорящего подтвердите имя, укажите другое или выберите «Не знаю», чтобы оставить метку.</p>
+    <div id="speaker-list"></div>
+    <div class="row"><button class="btn primary" id="speaker-apply" type="button">Применить имена</button></div>
+    <p class="speaker-status" id="speaker-status" aria-live="polite"></p>
+  </section>
   <main id="list"><div class="empty" id="empty">Пакет ещё не загружен. Здесь появятся сомнительные места расшифровки: клип, реплика с выделенным местом и варианты ответа.</div></main>
 </div>
 
@@ -165,7 +184,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   const NUM = ["1", "2", "3", "4"];
   // К-6: у места сбоя прохода (asr_state не disagreement) чип не говорит «модели расходятся»
   const chipText = (it, r) => r === "asr" && it.asr_state && it.asr_state !== "disagreement" ? "сбой распознавания" : REASONS[r] || r;
-  let man = null, answers = {}, live = {}, showAll = false, api = null;
+  let man = null, answers = {}, live = {}, showAll = false, api = null, speakerVersion = null;
   const pageSession = typeof window !== "undefined" && window.crypto && window.crypto.randomUUID ?
     window.crypto.randomUUID() :
     `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -643,6 +662,8 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         participants = s.participants || []; defaultParticipant = s.default_participant || null; showParticipants();
         man.applied_answers = s.applied_answers || {}; man.answer_states = s.answer_states || {}; man.conflicts = s.conflicts || []; man.places = s.places || {}; man.applied_at = s.applied_at; man.heard_ids = s.heard_ids || []; man.card_conditions = s.card_conditions || {}; man.transcript_mark = s.transcript_mark; man.portion = s.portion; live = pick(Object.values(s.answers || {}));
         const merged = merge(); resolveLost(merged); return merged; },
+      async speakers() { const r = await fetch("api/speakers", {cache: "no-store"}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; },
+      async renameSpeakers(body) { return post("api/speaker-names", body); },
       async answer(a) {
         // код места — из показанной карточки (SV-1); ключ нажатия (2.3); автор — выбранный участник (Р4). Явный выбор
         // («Выбрать ответ …», «Написать свой и решить») на месте с чужим ответом несёт метку места, которую видел
@@ -688,6 +709,101 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
         const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j;
       },
       subscribe() {}
+    };
+  }
+  function renderSpeakerNaming(payload) {
+    const panel = $("speaker-panel"), list = $("speaker-list");
+    const rows = Array.isArray(payload && payload.speakers) ? payload.speakers : [];
+    speakerVersion = payload && payload.version;
+    if (!LOCAL || rows.length <= 1 || typeof speakerVersion !== "string" || !speakerVersion) {
+      panel.hidden = true;
+      return;
+    }
+    const rendered = rows.map((speaker, index) => {
+      const row = document.createElement("article");
+      row.className = "speaker-row";
+      row.dataset.label = speaker.label;
+      const title = document.createElement("h3");
+      title.textContent = speaker.name && speaker.name !== speaker.label ?
+        `${speaker.label} · ${speaker.name}` : speaker.label;
+      row.append(title);
+      const sample = document.createElement("p");
+      sample.textContent = speaker.sample || "Образец реплик недоступен.";
+      row.append(sample);
+      if (typeof speaker.clip === "string" && speaker.clip.startsWith("clips/") &&
+          !speaker.clip.includes("\\") && !speaker.clip.split("/").includes("..")) {
+        const audio = document.createElement("audio");
+        audio.controls = true; audio.preload = "none"; audio.src = speaker.clip;
+        audio.setAttribute("aria-label", `Клип карточки говорящего ${speaker.label}`);
+        row.append(audio);
+      }
+      const field = document.createElement("label");
+      field.textContent = "Имя";
+      const input = document.createElement("input");
+      const listId = `speaker-suggestions-${index}`;
+      input.className = "speaker-name"; input.type = "text"; input.maxLength = 80;
+      input.setAttribute("list", listId);
+      input.value = speaker.name && speaker.name !== speaker.label ? speaker.name : "";
+      input.setAttribute("aria-label", `Имя говорящего ${speaker.label}`);
+      const datalist = document.createElement("datalist");
+      datalist.id = listId;
+      (Array.isArray(speaker.suggestions) ? speaker.suggestions : []).forEach(name => {
+        const option = document.createElement("option"); option.value = name; datalist.append(option);
+      });
+      field.append(input, datalist); row.append(field);
+      const choices = document.createElement("div");
+      choices.className = "speaker-choices";
+      [["confirm", "Подтвердить"], ["other", "Другое имя"], ["unknown", "Не знаю — оставить метку"]]
+        .forEach(([value, text]) => {
+          const label = document.createElement("label"), radio = document.createElement("input");
+          radio.type = "radio"; radio.name = `speaker-choice-${index}`; radio.value = value;
+          if (value === "confirm") radio.disabled = !datalist.options.length;
+          radio.onchange = () => { input.disabled = value === "unknown"; };
+          label.append(radio, document.createTextNode(text)); choices.append(label);
+        });
+      row.append(choices);
+      return row;
+    });
+    list.replaceChildren(...rendered);
+    panel.hidden = false;
+  }
+  function selectedSpeakerNames(rows) {
+    const names = Object.create(null);
+    for (const row of rows) {
+      const choice = row.querySelector('input[type="radio"]:checked');
+      if (!choice) throw new Error("Выберите действие для каждого говорящего.");
+      if (choice.value === "unknown") {
+        names[row.dataset.label] = row.dataset.label;
+        continue;
+      }
+      const input = row.querySelector(".speaker-name");
+      const name = input && input.value.trim();
+      if (!name) throw new Error("Укажите имя или выберите «Не знаю — оставить метку».");
+      if (choice.value === "confirm") {
+        const offered = Array.from(row.querySelectorAll("datalist option"), option => option.value);
+        if (!offered.some(value => value.trim() === name))
+          throw new Error("Для подтверждения выберите имя из подсказок; для своего имени выберите «Другое имя».");
+      }
+      names[row.dataset.label] = name;
+    }
+    return names;
+  }
+  function bindSpeakerNaming() {
+    const button = $("speaker-apply");
+    if (!button) return;
+    button.onclick = async () => {
+      const status = $("speaker-status");
+      let names;
+      try { names = selectedSpeakerNames(Array.from($("speaker-list").querySelectorAll(".speaker-row"))); }
+      catch (e) { status.textContent = e.message; return; }
+      button.disabled = true; status.textContent = "Сохраняю выбранные подписи…";
+      try {
+        await api.renameSpeakers({version: speakerVersion, names, participant: participant()});
+        window.location.reload();
+      } catch (e) {
+        status.textContent = "Не удалось применить имена: " + e.message;
+        button.disabled = false;
+      }
     };
   }
   // Н-А1: запись прошла, а перечитать список не удалось — это не отказ: результат с пометкой reloadFailed
@@ -1743,6 +1859,10 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
 
   function header() {
     $("title").textContent = "Разбор: " + recordName();
+    const speakerSummary = $("speaker-summary");
+    const speakers = Array.isArray(man.speakers) ? [...new Set(man.speakers.filter(x => typeof x === "string" && x))] : [];
+    speakerSummary.textContent = speakers.length ? "Говорящие: " + speakers.join(", ") : "";
+    speakerSummary.hidden = !Object.keys(man.speaker_names || {}).length || !speakers.length;
     const sub = $("sub");
     sub.textContent = [man.recorded_at && man.recorded_at.split("-").reverse().join("."), durationText(man.duration), partLabel(),
                        placesText(man.items.length), man.install_label].filter(Boolean).join(" · ");
@@ -1841,6 +1961,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
   };
 
   async function start() {
+    bindSpeakerNaming();
     try {
       await reloadManifest();
     } catch (e) { $("sub").textContent = "Пакет разбора не найден: " + e.message; return; }
@@ -1852,6 +1973,10 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     try {
       api = LOCAL ? localApi() : await cloudApi();
       answers = await api.load();
+      if (LOCAL && api.speakers) {
+        try { renderSpeakerNaming(await api.speakers()); }
+        catch (e) { $("speaker-status").textContent = "Подсказки имён не загрузились: " + e.message; }
+      }
       $("apply").hidden = !LOCAL;
       api.subscribe();
       $("list").addEventListener("input", persistState);

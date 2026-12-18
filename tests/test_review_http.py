@@ -117,6 +117,24 @@ class ReviewHTTP(unittest.TestCase):
         """Раздел 10: ответ api/answers называет места, уже прослушанные целиком (heard_ids), — список."""
         self.assertIsInstance(json.loads(self.request("api/answers")[1])["heard_ids"], list)
 
+    def test_speaker_names_route_is_local_and_rejects_stale_revision(self):
+        response = self.request("api/speakers")
+        self.assertEqual(response[0], 200)
+        payload = json.loads(response[1])
+        self.assertEqual(payload["speakers"], [])  # для одного кластера экран не нужен
+        self.assertIsInstance(payload["version"], str)
+
+        headers = {"Content-Type": "application/json"}
+        missing = {"version": payload["version"], "names": {"Участник": "Участник"}}
+        status, data, _ = self.post("api/speaker-names", json.dumps(missing).encode(), **headers)
+        from review_page import NO_PARTICIPANT
+        self.assertEqual((status, json.loads(data)["error"]), (400, NO_PARTICIPANT))
+
+        stale = {**missing, "participant": DB.participant_of(self.jp), "version": "old"}
+        status, data, _ = self.post("api/speaker-names", json.dumps(stale).encode(), **headers)
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(data)["error"], "версия стенограммы изменилась")
+
     def test_host_origin_token_and_content_type(self):
         payload = json.dumps(DB.answer_for(self.jp, {"id": "r1", "version": "v1", "option": 0,
                                                      "participant": DB.participant_of(self.jp)})).encode()
@@ -336,7 +354,7 @@ class ReviewHTTP(unittest.TestCase):
 
     def test_new_routes_enforce_origin_and_version(self):
         payload = json.dumps({"id": "r1", "version": "old", "text": "пример"}).encode()
-        for route in ("api/preview", "api/apply", "api/event"):
+        for route in ("api/preview", "api/apply", "api/event", "api/speaker-names"):
             with self.subTest(route=route):
                 self.assertEqual(self.request(route, "POST", payload,
                                  {"Origin": "https://evil.example", "Content-Type": "application/json"})[0], 403)

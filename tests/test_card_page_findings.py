@@ -294,6 +294,47 @@ class PageParts(unittest.TestCase):
           if (answerText({kind: "human", human_note: "сверил"}, {id: "r1"}) !== "оставлено человеку") throw Error("облако");
         ''', host="example.org")
 
+    def test_speaker_names_require_an_explicit_choice_per_cluster(self):
+        """Экран имён не подтверждает молча пропущенные кластеры; «не знаю» сохраняет исходную метку."""
+        html = (PROJECT / "cards.html").read_text(encoding="utf-8")
+        self.assertIn(".speaker-panel[hidden]{display:none}", html)  # в облачной странице нет локальной оболочки
+        start = "  function selectedSpeakerNames(rows) {"
+        function = start + html.split(start, 1)[1].split("  function bindSpeakerNaming()", 1)[0]
+        script = r"""
+          const row = (label, choice, value, offered=[]) => ({
+            dataset: {label},
+            querySelector(selector) {
+              if (selector === 'input[type="radio"]:checked') return choice ? {value: choice} : null;
+              if (selector === ".speaker-name") return {value};
+              return null;
+            },
+            querySelectorAll(selector) {
+              return selector === "datalist option" ? offered.map(value => ({value})) : [];
+            }
+          });
+        """ + function + r"""
+          const names = selectedSpeakerNames([
+            row("Спикер 1", "unknown", ""),
+            row("Спикер 2", "other", "Тест-Б"),
+            row("Спикер 3", "confirm", "Тест-А", ["Тест-А"])
+          ]);
+          if (JSON.stringify(names) !== JSON.stringify({"Спикер 1":"Спикер 1","Спикер 2":"Тест-Б","Спикер 3":"Тест-А"}))
+            throw Error(JSON.stringify(names));
+          const unusual = selectedSpeakerNames([row("__proto__", "other", "Имя")]);
+          if (!Object.hasOwn(unusual, "__proto__") || unusual.__proto__ !== "Имя") throw Error("метка __proto__ потеряна");
+          for (const candidate of [
+            [row("Спикер 1", null, "")],
+            [row("Спикер 1", "confirm", "Чужое имя", ["Тест-А"])]
+          ]) {
+            let refused = false;
+            try { selectedSpeakerNames(candidate); } catch (_) { refused = true; }
+            if (!refused) throw Error("выбор кластера не проверен");
+          }
+        """
+        result = subprocess.run([shutil.which("node")], input="(() => {" + script + "})();",
+                                capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1022,8 +1022,8 @@ def apply_speaker_names(json_path, obj):
 
         current = data.get("speaker_names") or {}
         naming_rows = data.get("speaker_naming") if isinstance(data.get("speaker_naming"), dict) else {}
-        naming_ok = all(not isinstance(item, dict) or item.get("confirmed") is True
-                        for item in naming_rows.values())
+        naming_ok = all(label not in naming_rows or naming_rows[label].get("confirmed") is True
+                        for label in clean)
         same = bool(clean) and data.get("names_source") == "rename" and data.get("names_confirmed") is True \
             and naming_ok and all(current.get(label) == name for label, name in clean.items())
         if obj.get("version") != _speaker_version(data):

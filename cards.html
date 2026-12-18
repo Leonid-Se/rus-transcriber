@@ -1387,6 +1387,7 @@ body::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;backgroun
     const a = answers[it.id];
     const c = document.createElement("article");
     c.className = "card"; c.dataset.id = it.id; c.dataset.rev = String(revOf(it)); c.dataset.done = needsAnswer(it) ? "0" : "1"; c.dataset.applied = appliedCard(it, a) ? "1" : "0";
+    c.dataset.packVersion = man.version;
     const head = document.createElement("div"); head.className = "head";
     head.innerHTML = `<span class="no"></span><span class="tc"></span><span class="who"></span><span class="reasons"></span>`;
     head.querySelector(".no").textContent = `№${cardNo(it.id)}`;

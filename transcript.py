@@ -969,7 +969,7 @@ def _undo_restore(data, aid, snapshot):
 @recording_locked
 def rename(json_path, md_path, mapping, *, expected_versions=None, user_id=None, confirm_naming=False):
     """mapping: {"Спикер 4": "Анна", ...}. Ключом может быть исходная метка или уже данное имя.
-    Исходная метка сохраняется в поле label каждого сегмента, поэтому переименовывать можно повторно."""
+    При confirm_naming ключи — только исходные метки, явно выбранные человеком на странице."""
     data = load(json_path)
     if expected_versions is not None and (
             data.get("source_revision") != expected_versions.get("source_revision") or
@@ -980,11 +980,12 @@ def rename(json_path, md_path, mapping, *, expected_versions=None, user_id=None,
     labels_all = {s.get("label", s["speaker"]) for s in data["segments"]}
     labels_all.update(ins.get("label", ins["speaker"]) for segment in data["segments"]
                       for ins in segment.get("inserts") or [])
-    for label, name in list(current.items()):
-        if name in mapping:                              # переименование уже данного имени
-            current[label] = mapping.pop(name)
+    if not confirm_naming:
+        for label, name in list(current.items()):
+            if name in mapping:                          # переименование уже данного имени
+                current[label] = mapping.pop(name)
     naming = data.get("speaker_naming") or {}
-    if isinstance(naming, dict):
+    if isinstance(naming, dict) and not confirm_naming:
         owners = {}
         for label, item in naming.items():
             if isinstance(item, dict) and isinstance(item.get("name"), str):
@@ -1015,12 +1016,12 @@ def rename(json_path, md_path, mapping, *, expected_versions=None, user_id=None,
     data["speakers"] = [current.get(l, l) for l in labels]
     data["speaker_names"] = current
     naming = data.get("speaker_naming")          # провенанс имён не отстаёт от speaker_names после переименования;
-    if isinstance(naming, dict):                 # source/confirmed/revision не трогаем — меняется только текущее имя
+    if isinstance(naming, dict):
         for label, item in naming.items():
             if isinstance(item, dict) and "name" in item:
                 proposed = item["name"]
                 item["name"] = current.get(label, item["name"])
-                if confirm_naming:
+                if confirm_naming and label in mapping and label in labels_all:
                     item["confirmed"] = True
                     if item["name"] != proposed:
                         item["source"] = "human"

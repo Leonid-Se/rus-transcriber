@@ -146,11 +146,12 @@ class SpeakerConfirmationProvenanceTests(unittest.TestCase):
             record = {
                 "duration": "00:00:05", "speakers": ["Спикер 1", "Спикер 2"],
                 "speaker_labels": ["Спикер 1", "Спикер 2"],
-                "speaker_names": {"Спикер 1": "Анна", "Спикер 2": "Борис"},
+                "speaker_names": {"Спикер 1": "Анна", "Спикер 2": "Борис", "старая метка": "Спикер 1"},
                 "names_source": "voices", "names_confirmed": False,
                 "speaker_naming": {
                     "Спикер 1": {"name": "Анна", "source": "voice", "confirmed": False},
-                    "Спикер 2": {"name": "Борис", "source": "voice", "confirmed": False}},
+                    "Спикер 2": {"name": "Борис", "source": "voice", "confirmed": False},
+                    "старая метка": {"name": "Спикер 1", "source": "voice", "confirmed": False}},
                 "segments": [
                     {"speaker": "Анна", "label": "Спикер 1", "start": 0, "end": 1, "text": "привет",
                      "words": [{"word_id": "w1", "w": "привет", "s": 0, "e": 1}]},
@@ -166,17 +167,18 @@ class SpeakerConfirmationProvenanceTests(unittest.TestCase):
                     "version": payload["version"], "names": names, "participant": DB.participant_of(jp)})
                 self.assertFalse(result.get("unchanged"))
                 data = T.load(jp)
-                self.assertEqual(data["speaker_naming"]["Спикер 1"],
-                                 {"name": "Анна", "source": "voice", "confirmed": True})
-                self.assertEqual(data["speaker_naming"]["Спикер 2"],
-                                 {"name": "Спикер 2", "source": "human", "confirmed": True})
+                naming = data["speaker_naming"]
+                self.assertEqual(naming["Спикер 1"], {"name": "Анна", "source": "voice", "confirmed": True})
+                self.assertEqual(naming["Спикер 2"], {"name": "Спикер 2", "source": "human", "confirmed": True})
+                self.assertEqual(naming["старая метка"], {"name": "Спикер 1", "source": "voice", "confirmed": False})
+                self.assertEqual("Спикер 1", data["speaker_names"]["старая метка"])
                 view = R.transcript_view_payload(data)
                 by_label = {seg["label"]: seg for seg in view["segments"]}
                 self.assertEqual(by_label["Спикер 1"]["name_status"], "confirmed")
                 self.assertEqual((by_label["Спикер 2"]["name"], by_label["Спикер 2"]["name_status"]),
                                  ("Спикер 2", "label"))
                 again = R.apply_speaker_names(jp, {
-                    "version": R.speaker_names_payload(jp)["version"], "names": names,
+                    "version": payload["version"], "names": names,
                     "participant": DB.participant_of(jp)})
                 self.assertTrue(again.get("unchanged"))
 
@@ -347,6 +349,10 @@ assert.deepStrictEqual(q, {card: 'r5', rev: 2, version: 'v1'});
 assert.ok(P.parseQuery('?card=r5&rev=x').rev === null);
 assert.strictEqual(P.returnVersionOk({version: 'v0'}, 'v1'), false);
 assert.strictEqual(P.returnVersionOk({version: 'v1'}, 'v1'), true);
+assert.strictEqual(P.returnVersionOk({version: 'v1'}, null), false);
+assert.ok(P.cardMatches(item, 'v1', {id: 'r1', rev: '2', packVersion: 'v1'}));
+assert.ok(!P.cardMatches(item, 'v1', {id: 'r1', rev: '2', packVersion: 'v0'}));
+assert.ok(!P.cardMatches(item, 'v1', {id: 'r1', rev: '1', packVersion: 'v1'}));
 assert.ok(P.returnNote(item, {rev: 2, version: 'v0'}, 'v1').includes('Ссылка устарела'));
 assert.ok(P.returnNote(item, {rev: 1, version: 'v1'}, 'v1').includes('редакция 1 → 2'));
 assert.strictEqual(P.transcriptKey({transcript_mark: [7, 3, 2], segments: [{}, {}]}), '7|2');
@@ -356,6 +362,71 @@ console.log('OK');
         result = subprocess.run([shutil.which("node")], input=script, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("OK", result.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js нужен для проверки JavaScript")
+    def test_pair_loading_retries_but_never_returns_mismatched_pack(self):
+        html = (PROJECT / "transcript_ui.html").read_text(encoding="utf-8")
+        loader = "function fetchJSON(" + html.split("  function fetchJSON(", 1)[1].split("  function prefersReduced(", 1)[0]
+        script = loader + r"""
+const assert = require('node:assert/strict');
+let replies;
+global.fetch = async (url) => {
+  const [expected, status, payload] = replies.shift();
+  assert.equal(url, expected);
+  return {ok: status === 200, status, json: async () => payload};
+};
+const manifest = rev => ['manifest.json', 200, {version: 'v1', pack_rev: rev}];
+const transcript = (version, rev) => ['api/transcript', 200, {pack_version: version, pack_rev: rev, segments: []}];
+const absent = ['manifest.json', 404, null];
+(async () => {
+  replies = [manifest(1), transcript('v1', 2), manifest(2), transcript('v1', 2)];
+  assert.equal((await fetchPair(false)).manifest.pack_rev, 2);
+  replies = [manifest(1), transcript('v1', 2), manifest(1), transcript('v1', 2)];
+  await assert.rejects(fetchPair(false), /pack changed/);
+  replies = [absent, transcript(null, 0)];
+  assert.deepEqual((await fetchPair(true)).manifest.items, []);
+  replies = [absent, transcript('v1', 2), manifest(2), transcript('v1', 2)];
+  assert.equal((await fetchPair(true)).manifest.version, 'v1');
+  replies = [['manifest.json', 500, null], transcript(null, 0)];
+  await assert.rejects(fetchPair(true), /500/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run([shutil.which("node")], input=script, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js нужен для проверки JavaScript")
+    def test_viewer_refresh_keeps_selection_when_only_clip_availability_changes(self):
+        html = (PROJECT / "transcript_ui.html").read_text(encoding="utf-8")
+        apply_pair = ("function applyPair(pair, initial)" +
+                      html.split("  function applyPair(pair, initial)", 1)[1].split("  async function refresh()", 1)[0])
+        script = apply_pair + r"""
+const assert = require('node:assert/strict');
+const card = {id: 'r1', rev: 1, clip: 'clips/r1.mp3'};
+let manifest = {version: 'v1', items: [card]};
+let api = {}, selectedId = 'r1', activeItem = card;
+const P = {transcriptKey: () => 'same'};
+const controller = {setData() {}};
+const itemById = id => manifest.items.find(item => item.id === id);
+const clipAvailable = item => !!(item && !manifest.clips_removed);
+function populateCards() {}
+function applySelection() {}
+const audioSelections = [];
+function setAudioForSelection() {
+  activeItem = null;
+  audioSelections.push({id: selectedId, available: clipAvailable(itemById(selectedId))});
+}
+applyPair({manifest: {...manifest, pack_rev: 1, clips_removed: true}, api});
+assert.equal(selectedId, 'r1');
+applyPair({manifest: {...manifest, clips_removed: false}, api});
+assert.equal(selectedId, 'r1');
+applyPair({manifest: {...manifest, version: 'v2'}, api});
+assert.equal(selectedId, null);
+assert.deepEqual(audioSelections, [
+  {id: 'r1', available: false}, {id: 'r1', available: true}, {id: null, available: false}
+]);
+"""
+        result = subprocess.run([shutil.which("node")], input=script, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":

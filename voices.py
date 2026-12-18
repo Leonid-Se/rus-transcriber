@@ -19,6 +19,8 @@ from pathlib import Path
 
 import numpy as np
 
+import grouping
+
 SR = 16000
 CAP = 10.0            # от длинных фрагментов берём середину не длиннее
 MIN_EMB = 0.6         # короче — отпечаток слишком шумный
@@ -970,15 +972,8 @@ def match(cents, vecs, allowed=None):
     (pyannote иногда делит голос надвое); отсутствующий в записи участник никому не навязывается.
     -> {label: (имя, сходство)}"""
     names = [n for n in vecs if not allowed or n in allowed]
-    out = {}
-    for lbl, c in cents.items():
-        sims = sorted(((float(c @ vecs[n]), n) for n in names), reverse=True)
-        if not sims:
-            continue
-        best, second = sims[0], (sims[1][0] if len(sims) > 1 else -1.0)
-        if best[0] >= MATCH_MIN and best[0] - second >= MATCH_MARGIN:
-            out[lbl] = (best[1], round(best[0], 3))
-    return out
+    scores = {lbl: {n: float(c @ vecs[n]) for n in names} for lbl, c in cents.items()}
+    return grouping.match_scores(scores, MATCH_MIN, MATCH_MARGIN)
 
 
 def references(cents, turns, mapping):

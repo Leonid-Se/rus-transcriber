@@ -27,6 +27,8 @@ import time
 
 import numpy as np
 
+import grouping
+
 SR = 16000
 CHUNK_MIN, CHUNK_MAX, OVERLAP = 12.0, 20.0, 0.5
 # Whisper всегда считает окно 30 с: куски GigaAM (до 20 с) он дополнял тишиной — для него куски длиннее
@@ -771,22 +773,7 @@ def combine_hypotheses(hypotheses, diagnostics, rule=None, trace=None):
 
 
 # ---------- 4. голос по словам ----------
-class LabelAt:
-    def __init__(self, tracks):
-        self.tr = sorted(tracks)
-        self.starts = [t[0] for t in self.tr]
-
-    def __call__(self, t):
-        i = bisect.bisect_right(self.starts, t) - 1
-        best = None
-        for j in range(max(0, i - 3), min(len(self.tr), i + 2)):
-            s, e, l = self.tr[j]
-            if s <= t < e:
-                return l
-            d = min(abs(t - s), abs(t - e))
-            if best is None or d < best[0]:
-                best = (d, l)
-        return best[1] if best and best[0] < 1.0 else None
+LabelAt = grouping.LabelAt
 
 
 def overlap_regions(annotation):
@@ -858,22 +845,12 @@ def _voice_by_diarization(words, prior, labels=None):
     первая найденная метка, без разметки — «Спикер 1». Отрыв 1,0 с признаком margin_unmeasured (отрыв не
     измерялся, в порог сомнения не идёт), сходства с опорами снимаются: новых пометок сомнения это не добавляет.
     -> сколько слов подписано."""
-    n = 0
     marks = [prior(w["s"] + WORD_OFFSET) if prior else None for w in words]
-    first = next((m for m in marks if m is not None), "Спикер 1")
-    last = None
-    for w, p in zip(words, marks):
-        if labels is None:
-            w["spk"] = p if p is not None else (last or first)
-        elif p is not None and p in labels:
-            w["spk"] = p
-        else:
-            last = w.get("spk") or last
-            continue
-        w["margin"], w["margin_unmeasured"] = 1.0, True     # отрыв не измерялся: в порог сомнения не идёт
-        w.pop("sims", None)                                  # сходства с чужими опорами к этому слову не относятся
-        n += 1
-        last = w.get("spk") or last
+    result, n = grouping.diarization_words(words, marks, labels)
+    for w, updated in zip(words, result):
+        if "sims" not in updated:
+            w.pop("sims", None)
+        w.update(updated)
     return n
 
 
@@ -904,17 +881,9 @@ def assign_voices(audio, words, refs, embedder, prior=None, info=None, progress=
             _log(f"у смен говорящего пересчитано окном {win_near_change} с: {len(near)} слов из {len(words)}")
     # голос, которого почти нет и которого не нашёл pyannote, — скорее ошибка: отдаём второму
     if info is not None and "found" in info:
-        tot = {}
-        for w in words:
-            if w.get("spk"):
-                tot[w["spk"]] = tot.get(w["spk"], 0.0) + w["e"] - w["s"]
-        weak = {n for n, t in tot.items() if t < MIN_VOICE_SEC and n not in info["found"]}
-        for w in words:
-            if w.get("spk") in weak and w.get("sims"):
-                alt = sorted(((v, n) for n, v in w["sims"].items() if n not in weak), reverse=True)
-                if alt:
-                    w["spk"] = alt[0][1]
-                    w["margin"] = 0.0
+        result, weak = grouping.weak_voice_words(words, info["found"], MIN_VOICE_SEC)
+        for w, updated in zip(words, result):
+            w.update(updated)
         if weak:
             _log(f"почти без речи и не найдены pyannote, слова переданы другим: {sorted(weak)}")
     if unreferenced:
@@ -934,40 +903,10 @@ def _is_backchannel(ws, prev=None):
 
 
 def build_replies(words):
-    runs = []
-    for w in words:
-        if w.get("spk") is None:
-            w["spk"] = runs[-1]["spk"] if runs else "?"
-        if runs and runs[-1]["spk"] == w["spk"] and w["s"] - runs[-1]["words"][-1]["e"] < REPLY_GAP:
-            runs[-1]["words"].append(w)
-        else:
-            runs.append({"spk": w["spk"], "words": [w]})
-    # поддакивание поверх чужой речи — вставка; одиночное неуверенное слово между своими — к соседям
-    out = []
-    i = 0
-    while i < len(runs):
-        r = runs[i]
-        if out and i + 1 < len(runs) and out[-1]["spk"] == runs[i + 1]["spk"] != r["spk"] \
-                and r["words"][0]["s"] - out[-1]["words"][-1]["e"] < REPLY_GAP \
-                and runs[i + 1]["words"][0]["s"] - r["words"][-1]["e"] < REPLY_GAP:
-            if _is_backchannel(r["words"], out[-1]["words"][-1]):
-                out[-1].setdefault("inserts", []).append(
-                    {"t": r["words"][0]["s"], "speaker": r["spk"], "text": " ".join(w["w"] for w in r["words"])})
-                out[-1]["words"] += runs[i + 1]["words"]
-                i += 2
-                continue
-            if len(r["words"]) == 1 and r["words"][0].get("margin", 1) < 0.05:
-                r["words"][0]["spk"] = out[-1]["spk"]
-                r["words"][0]["voice_doubt"] = True
-                out[-1]["words"] += r["words"] + runs[i + 1]["words"]
-                i += 2
-                continue
-        if out and out[-1]["spk"] == r["spk"] and r["words"][0]["s"] - out[-1]["words"][-1]["e"] < REPLY_GAP:
-            out[-1]["words"] += r["words"]
-        else:
-            out.append({**r, "words": list(r["words"])})
-        i += 1
-    return out
+    updated, replies = grouping.reply_groups(words, REPLY_GAP, BACKCHANNEL)
+    for word, result in zip(words, updated):
+        word.update(result)
+    return [{**reply, "words": [words[i] for i in reply["words"]]} for reply in replies]
 
 
 def reply_text(ws):

@@ -1941,9 +1941,8 @@ def main():
         if single_speaker_vad_requested(cfg, a):
             diar_args["vad_only"] = True
         raw, diar_info, pipe, full_ann = diarize(audio, a.speakers, token, cfg, st, **diar_args)
-        order = {}
-        for _, _, spk in sorted(raw):
-            order.setdefault(spk, f"Спикер {len(order) + 1}")
+        import grouping
+        order = grouping.cluster_order(raw)
         turns = [{"s": s, "e": e, "label": order[spk]} for s, e, spk in build_turns(raw)]
         t_diar = time.time() - t0
 

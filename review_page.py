@@ -163,6 +163,188 @@ def transcript_mark(json_path):
     return [data.get("source_revision"), data.get("review_revision"), len(data.get("edits") or [])]
 
 
+TRANSCRIPT_UI_MARKER = "<!-- TRANSCRIPT_UI -->"
+
+
+def local_page(name):
+    """Корневая HTML-страница для локального просмотра с общим фрагментом стенограммы.
+
+    Фрагмент подставляется только сервером review_page: облачная карточка (cards.html из репозитория)
+    остаётся без него и без локальных кнопок."""
+    html = (HERE / name).read_text(encoding="utf-8")
+    if TRANSCRIPT_UI_MARKER in html:
+        try:
+            fragment = (HERE / "transcript_ui.html").read_text(encoding="utf-8")
+        except OSError:
+            fragment = ""
+        html = html.replace(TRANSCRIPT_UI_MARKER, fragment)
+    return html
+
+
+def _finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _number_or_none(value):
+    return float(value) if _finite_number(value) else None
+
+
+def _speaker_identity(data, label, fallback=None):
+    """(отображаемое имя, статус): label — оставлена метка; auto — имя без подтверждения; confirmed — подтверждено."""
+    label = label if isinstance(label, str) else ""
+    names = data.get("speaker_names") if isinstance(data.get("speaker_names"), dict) else {}
+    naming = data.get("speaker_naming") if isinstance(data.get("speaker_naming"), dict) else {}
+    saved = names.get(label)
+    shown = saved if isinstance(saved, str) and saved.strip() else fallback if isinstance(fallback, str) and fallback.strip() else None
+    if not shown or shown == label:
+        return label, "label"
+    row = naming.get(label) if isinstance(naming.get(label), dict) else {}
+    confirmed = row.get("confirmed") is True or (data.get("names_confirmed") is True and bool(saved))
+    return shown, "confirmed" if confirmed else "auto"
+
+
+def _overlap_zones(data):
+    """Зоны наложения из слоя признаков разговора; слой мог не считаться или быть повреждён."""
+    quality = data.get("quality") if isinstance(data.get("quality"), dict) else {}
+    layer = quality.get("interaction") if isinstance(quality.get("interaction"), dict) else None
+    overlaps = layer.get("overlaps") if isinstance(layer, dict) else None
+    if not isinstance(overlaps, dict):
+        return {"available": False, "zones": []}
+    starts, ends = overlaps.get("s"), overlaps.get("e")
+    if not isinstance(starts, list) or not isinstance(ends, list) or len(starts) != len(ends):
+        return {"available": False, "zones": []}
+    zones = [{"s": float(s), "e": float(e)} for s, e in zip(starts, ends)
+             if _finite_number(s) and _finite_number(e) and e > s]
+    return {"available": True, "zones": zones}
+
+
+def _anchor_time(card, place):
+    for row in (card, place):
+        if not isinstance(row, dict):
+            continue
+        for key in ("t1", "t", "t2"):
+            if _finite_number(row.get(key)):
+                return float(row[key])
+    return None
+
+
+def _card_binding(data, manifest, card, place, live_ids, current_source):
+    """Привязка карточки к нынешней стенограмме для подсветки: words | gap | anchor | none.
+
+    Точные слова — только у карточки, собранной по нынешней ревизии стенограммы, и по правилам transcript.place_words.
+    Пропуск старых word_ids не читает; нет точной привязки — только время (якорь), без обводки соседних слов."""
+    import transcript as T
+    rev = card.get("rev", 1)
+    if not isinstance(rev, int) or isinstance(rev, bool):
+        rev = 1
+    binding = {"rev": rev}
+    tracks = []
+    zone = place.get("overlap_zone") if isinstance(place, dict) else None
+    if isinstance(zone, dict) and isinstance(zone.get("tracks"), list):
+        for row in zone["tracks"]:
+            if isinstance(row, dict) and isinstance(row.get("label"), str) \
+                    and _finite_number(row.get("start")) and _finite_number(row.get("end")):
+                name, status = _speaker_identity(data, row["label"])
+                tracks.append({"label": row["label"], "name": name, "name_status": status,
+                               "start": float(row["start"]), "end": float(row["end"])})
+    if tracks:
+        binding["tracks"] = tracks
+    source_ok = P.card_source_revision(card, manifest) == current_source
+    gap_place = T.is_gap_place(card) or (isinstance(place, dict) and T.is_gap_place(place))
+    if source_ok and gap_place:
+        interval = T.gap_interval(place) if isinstance(place, dict) else None
+        if interval is None:
+            interval = T.gap_interval(card)
+        if interval is None and _finite_number(card.get("t1")) and _finite_number(card.get("t2")) \
+                and card["t1"] < card["t2"]:
+            interval = (card["t1"], card["t2"])
+        if interval is not None:
+            binding.update(kind="gap", interval=[float(interval[0]), float(interval[1])])
+            return binding
+    elif source_ok and not gap_place:
+        ids = card.get("word_ids")
+        valid_ids = isinstance(ids, list) and bool(ids) and all(isinstance(x, str) and x for x in ids) \
+            and len(ids) == len(set(ids))
+        if valid_ids:
+            result = T.place_words(data, card)
+            if result and result[0] and not result[1] and all(x in live_ids for x in result[0]):
+                binding.update(kind="words", word_ids=list(result[0]))
+                return binding
+    at = _anchor_time(card, place)
+    if at is not None:
+        binding.update(kind="anchor", t=at)
+    else:
+        binding.update(kind="none")
+    return binding
+
+
+def transcript_view_payload(data):
+    """Данные полной стенограммы для локальной страницы разбора (только чтение, без путей и ответов)."""
+    segments = []
+    live_ids = set()
+    for segment in data.get("segments") or []:
+        if not isinstance(segment, dict):
+            continue
+        label = segment.get("label") if isinstance(segment.get("label"), str) else segment.get("speaker")
+        label = label if isinstance(label, str) and label else ""
+        name, name_status = _speaker_identity(data, label, segment.get("speaker"))
+        words = []
+        for word in segment.get("words") or []:
+            if not isinstance(word, dict):
+                continue
+            wid = word.get("word_id")
+            wid = wid if isinstance(wid, str) and wid else None
+            if wid:
+                live_ids.add(wid)
+            words.append({"word_id": wid, "w": word.get("w") if isinstance(word.get("w"), str) else "",
+                          "s": _number_or_none(word.get("s")), "e": _number_or_none(word.get("e"))})
+        inserts = []
+        for ins in segment.get("inserts") or []:
+            if not isinstance(ins, dict):
+                continue
+            ilabel = ins.get("label") if isinstance(ins.get("label"), str) else ins.get("speaker")
+            ilabel = ilabel if isinstance(ilabel, str) and ilabel else ""
+            iname, istatus = _speaker_identity(data, ilabel, ins.get("speaker"))
+            inserts.append({"t": _number_or_none(ins.get("t")), "label": ilabel, "name": iname,
+                            "name_status": istatus, "text": ins.get("text") if isinstance(ins.get("text"), str) else ""})
+        text = segment.get("text") if isinstance(segment.get("text"), str) else " ".join(w["w"] for w in words)
+        segments.append({"start": _number_or_none(segment.get("start")), "end": _number_or_none(segment.get("end")),
+                         "text": text, "label": label, "name": name, "name_status": name_status,
+                         "words": words, "inserts": inserts})
+    manifest = None
+    undo = data.get("undo") if isinstance(data.get("undo"), dict) else {}
+    pack = undo.get("review_pack") if isinstance(undo.get("review_pack"), dict) else {}
+    if isinstance(pack.get("manifest"), dict):
+        manifest = pack["manifest"]
+    bindings = {}
+    if manifest is not None:
+        places = {p.get("id"): p for p in data.get("review") or [] if isinstance(p, dict) and isinstance(p.get("id"), str)}
+        current_source = data.get("source_revision")
+        for card in manifest.get("items") or []:
+            if not isinstance(card, dict) or not isinstance(card.get("id"), str) or not card["id"]:
+                continue
+            bindings[card["id"]] = _card_binding(data, manifest, card, places.get(card["id"]), live_ids, current_source)
+    pack_version = manifest.get("version") if manifest is not None and isinstance(manifest.get("version"), str) else None
+    pack_rev = manifest.get("pack_rev", 0) if manifest is not None else 0
+    if not isinstance(pack_rev, int) or isinstance(pack_rev, bool):
+        pack_rev = 0
+    return {"pack_version": pack_version, "pack_rev": pack_rev,
+            "transcript_mark": [data.get("source_revision"), data.get("review_revision"),
+                                len(data.get("edits") or [])],
+            "segments": segments, "overlaps": _overlap_zones(data), "bindings": bindings}
+
+
+def transcript_payload(json_path):
+    """GET api/transcript: снимок стенограммы и привязки карточек; база открывается только на чтение."""
+    import recordings
+    store, binding = recordings.open_for_document(json_path, readonly=True)
+    try:
+        data = recordings.load_recording(store, binding["recording_id"])
+    finally:
+        store.close()
+    return transcript_view_payload(data)
+
+
 def preview_answer(json_path, markdown, aid, text):
     """Ответ api/preview на свой текст text карточки aid, без записи (вызывать под замком страницы).
     КН-14: сначала те же проверки, что у «Применить» (answer_guard: версия стенограммы, слова вне карточки) —
@@ -971,10 +1153,15 @@ def main():
                     return
                 last[0] = time.time()
                 if u in ("", "index.html"):
-                    html = (HERE / "cards.html").read_text(encoding="utf-8")
+                    html = local_page("cards.html")
+                    return self._send(200, SKELETON.replace("{BODY}", html).encode("utf-8"), "text/html; charset=utf-8")
+                if u == "transcript.html":
+                    html = local_page("transcript.html")
                     return self._send(200, SKELETON.replace("{BODY}", html).encode("utf-8"), "text/html; charset=utf-8")
                 if u == "api/answers":
                     return self._send(200, answers_payload(a.json_path))
+                if u == "api/transcript":
+                    return self._send(200, transcript_payload(a.json_path))
                 if u == "api/speakers":
                     return self._send(200, speaker_names_payload(a.json_path, P.manifest(a.json_path)))
                 if u == "manifest.json":

@@ -781,5 +781,333 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     start();
   }
   if (cardsRoot && cardsList) initCards();
+  // TS_D2_PLACEHOLDER
+  function initViewer() {
+    let manifest = null, api = null, controller = null, selectedId = null;
+    let activeItem = null, tracker = null, rafId = 0, followPaused = false, loadSeq = 0, refreshTimer = 0;
+    let selectEl, prevBtn, nextBtn, followInput, nowBtn, openCardLink, audio, audioCaption, statusEl, noticeEl, scroller;
+    function items() {
+      return manifest && Array.isArray(manifest.items) ? manifest.items.filter(function (it) {
+        return it && typeof it === "object" && typeof it.id === "string";
+      }) : [];
+    }
+    function itemById(id) { return items().find(function (it) { return it.id === id; }) || null; }
+    function cardLabel(item) {
+      const idx = items().findIndex(function (x) { return x.id === (item && item.id); });
+      return idx >= 0 ? "Карточка №" + (idx + 1) : "Карточка";
+    }
+    function fetchBoth() {
+      return Promise.all([fetchJSON("manifest.json"), fetchJSON("api/transcript")]).then(function (res) {
+        return {manifest: res[0], api: res[1]};
+      });
+    }
+    async function loadPair() {
+      const seq = ++loadSeq;
+      let pair = await fetchBoth();
+      if (seq !== loadSeq) return null;
+      if (pair.api && pair.manifest && pair.api.pack_version !== null && pair.api.pack_version !== pair.manifest.version) {
+        pair = await fetchBoth();
+        if (seq !== loadSeq) return null;
+      }
+      return pair;
+    }
+    function buildUi() {
+      viewerRoot.replaceChildren();
+      doc.title = "Стенограмма";
+      const head = make("div");
+      head.appendChild(make("h1", null, "Стенограмма"));
+      const sub = make("p", "ts-viewer-sub", "Чтение стенограммы и прослушивание клипов карточек. Ответы остаются на странице разбора.");
+      head.appendChild(sub);
+      viewerRoot.appendChild(head);
+      const bar = make("div", "ts-bar");
+      const label = make("label");
+      label.appendChild(doc.createTextNode("Карточка: "));
+      selectEl = doc.createElement("select");
+      selectEl.id = "ts-card-select";
+      selectEl.setAttribute("aria-label", "Выбор карточки");
+      label.appendChild(selectEl);
+      bar.appendChild(label);
+      prevBtn = make("button", "ts-btn", "←"); prevBtn.type = "button";
+      prevBtn.title = "Предыдущая карточка"; prevBtn.setAttribute("aria-label", "Предыдущая карточка");
+      bar.appendChild(prevBtn);
+      nextBtn = make("button", "ts-btn", "→"); nextBtn.type = "button";
+      nextBtn.title = "Следующая карточка"; nextBtn.setAttribute("aria-label", "Следующая карточка");
+      bar.appendChild(nextBtn);
+      const followLabel = make("label");
+      followInput = doc.createElement("input");
+      followInput.type = "checkbox"; followInput.checked = true; followInput.id = "ts-viewer-follow";
+      followLabel.appendChild(followInput);
+      followLabel.appendChild(doc.createTextNode(" Следовать за звуком"));
+      bar.appendChild(followLabel);
+      nowBtn = make("button", "ts-btn", "К текущему слову"); nowBtn.type = "button";
+      bar.appendChild(nowBtn);
+      openCardLink = make("a", "ts-link", "Открыть карточку");
+      openCardLink.href = "./";
+      bar.appendChild(openCardLink);
+      viewerRoot.appendChild(bar);
+      const audioRow = make("div", "ts-audio-row");
+      audio = doc.createElement("audio");
+      audio.controls = true; audio.preload = "none"; audio.id = "ts-audio"; audio.hidden = true;
+      audioRow.appendChild(audio);
+      audioCaption = make("span", "ts-audio-caption", "Звук — клип карточки не выбран");
+      audioRow.appendChild(audioCaption);
+      viewerRoot.appendChild(audioRow);
+      noticeEl = make("div", "ts-return-note");
+      noticeEl.hidden = true;
+      viewerRoot.appendChild(noticeEl);
+      statusEl = make("div", "ts-status", "Карточка не выбрана.");
+      statusEl.setAttribute("role", "status");
+      viewerRoot.appendChild(statusEl);
+      scroller = make("div", "ts-scroll ts-transcript");
+      scroller.tabIndex = 0;
+      scroller.setAttribute("aria-label", "Текст стенограммы");
+      viewerRoot.appendChild(scroller);
+      controller = createTranscriptController(scroller);
+      selectEl.addEventListener("change", function () { selectCard(selectEl.value, {scroll: true}); });
+      prevBtn.addEventListener("click", function () { stepCard(-1); });
+      nextBtn.addEventListener("click", function () { stepCard(1); });
+      followInput.addEventListener("change", function () {
+        if (followInput.checked) {
+          followPaused = false;
+          const target = currentTargetEl();
+          if (target) scrollScrollerTo(scroller, target);
+        }
+      });
+      nowBtn.addEventListener("click", function () {
+        followPaused = false;
+        const target = currentTargetEl();
+        if (target) scrollScrollerTo(scroller, target);
+      });
+      ["wheel", "touchstart"].forEach(function (ev) {
+        scroller.addEventListener(ev, function () { followPaused = true; }, {passive: true});
+      });
+      scroller.addEventListener("keydown", function (e) {
+        if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End"].includes(e.key)) followPaused = true;
+      });
+      audio.addEventListener("play", function () {
+        const item = selectedId ? itemById(selectedId) : null;
+        if (!item || !item.clip) return;
+        activeItem = item;
+        tracker = P.buildActiveTracker(api && api.segments || []);
+        syncPlayback(false);
+        startRaf();
+      });
+      audio.addEventListener("pause", function () { cancelRaf(); syncPlayback(false); });
+      audio.addEventListener("ended", function () { cancelRaf(); syncPlayback(false); });
+      audio.addEventListener("seeked", function () {
+        cancelRaf();
+        if (!activeItem) return;
+        tracker = P.buildActiveTracker(api && api.segments || []);
+        syncPlayback(true);
+        if (!audio.paused) startRaf();
+      });
+      audio.addEventListener("timeupdate", function () { if (!rafId) syncPlayback(false); });
+    }
+    function populateCards() {
+      if (!selectEl) return;
+      const keep = selectedId;
+      selectEl.replaceChildren();
+      items().forEach(function (item, idx) {
+        const opt = doc.createElement("option");
+        opt.value = item.id;
+        const parts = ["№" + (idx + 1), item.t || "", item.speaker || ""].filter(Boolean);
+        opt.textContent = parts.join(" · ");
+        selectEl.appendChild(opt);
+      });
+      if (keep && itemById(keep)) selectEl.value = keep;
+    }
+    function bindingTarget(binding) {
+      if (!binding || !controller) return null;
+      if (binding.kind === "words") return controller.placeTarget();
+      if (binding.kind === "gap") return controller.timeTarget(binding.interval[0]);
+      if (binding.kind === "anchor") return controller.timeTarget(binding.t);
+      return null;
+    }
+    function currentTargetEl() {
+      const active = controller && controller.activeTarget();
+      if (active) return active;
+      const item = selectedId ? itemById(selectedId) : null;
+      if (!item || !api || !manifest) return null;
+      return bindingTarget(P.resolveBinding(item, api, manifest.version));
+    }
+    function updateButtons() {
+      if (!prevBtn) return;
+      const all = items();
+      const idx = selectedId ? all.findIndex(function (it) { return it.id === selectedId; }) : -1;
+      prevBtn.disabled = !all.length || idx === 0;
+      nextBtn.disabled = !all.length || (idx >= 0 && idx === all.length - 1);
+      const item = selectedId ? itemById(selectedId) : null;
+      if (item) {
+        openCardLink.href = "./?card=" + encodeURIComponent(item.id) +
+          "&rev=" + encodeURIComponent(Number.isInteger(item.rev) ? item.rev : 1) +
+          "&version=" + encodeURIComponent(manifest && manifest.version ? manifest.version : "");
+        openCardLink.hidden = false;
+      } else {
+        openCardLink.hidden = true;
+      }
+    }
+    function cancelRaf() {
+      if (rafId) { try { win.cancelAnimationFrame(rafId); } catch (_) {} rafId = 0; }
+    }
+    function syncPlayback(reset) {
+      if (!controller) return;
+      const item = activeItem || (selectedId ? itemById(selectedId) : null);
+      if (!item || !item.clip || !audio) { controller.clearActive(); return; }
+      const recordT = P.clipRecordTime(item, audio.currentTime);
+      if (recordT === null) { controller.clearActive(); return; }
+      if (reset) tracker = P.buildActiveTracker(api && api.segments || []);
+      const ids = tracker ? tracker.advance(recordT) : P.activeIdsAt(api && api.segments || [], recordT);
+      controller.setActive(ids);
+      if (followInput && followInput.checked && !followPaused) {
+        const target = controller.activeTarget();
+        if (target && !isVisibleIn(scroller, target)) scrollScrollerTo(scroller, target);
+      }
+    }
+    function startRaf() {
+      cancelRaf();
+      function tick() {
+        if (!audio || audio.paused) { rafId = 0; return; }
+        syncPlayback(false);
+        rafId = win.requestAnimationFrame(tick);
+      }
+      rafId = win.requestAnimationFrame(tick);
+    }
+    function stopAudio(resetSource) {
+      cancelRaf();
+      if (audio) {
+        try { audio.pause(); } catch (_) {}
+        if (resetSource) {
+          audio.removeAttribute("src");
+          try { audio.load(); } catch (_) {}
+        }
+      }
+      tracker = null; activeItem = null;
+      if (controller) controller.clearActive();
+    }
+    function setAudioForSelection() {
+      const item = selectedId ? itemById(selectedId) : null;
+      stopAudio(true);
+      if (!item) { audio.hidden = true; audioCaption.textContent = "Звук — клип карточки не выбран"; return; }
+      activeItem = item;
+      const label = cardLabel(item);
+      if (typeof item.clip === "string" && item.clip) {
+        audio.hidden = false;
+        audio.src = item.clip;
+        audioCaption.textContent = "Звук — клип карточки №" + (items().findIndex(function (x) { return x.id === item.id; }) + 1) + " (только этот фрагмент, не вся запись)";
+      } else {
+        audio.hidden = true;
+        audioCaption.textContent = "Звук — клипа карточки №" + (items().findIndex(function (x) { return x.id === item.id; }) + 1) + " нет";
+      }
+    }
+    function applySelection(options) {
+      const item = selectedId ? itemById(selectedId) : null;
+      if (!item) {
+        if (controller) { controller.setBinding(null); controller.clearActive(); }
+        if (statusEl) statusEl.textContent = "Карточка не выбрана.";
+        updateButtons();
+        return;
+      }
+      const binding = P.resolveBinding(item, api, manifest && manifest.version);
+      controller.setBinding(binding);
+      statusEl.textContent = bindingText(item, binding, cardLabel(item));
+      updateButtons();
+      if (options && options.scroll) {
+        const target = bindingTarget(binding);
+        if (target) scrollScrollerTo(scroller, target);
+      }
+    }
+    function selectCard(id, options) {
+      const item = itemById(id);
+      if (!item) return;
+      const changed = selectedId !== id;
+      selectedId = id;
+      if (selectEl) selectEl.value = id;
+      if (changed || !audio.getAttribute("src")) setAudioForSelection();
+      applySelection({scroll: !options || options.scroll !== false});
+    }
+    function stepCard(delta) {
+      const all = items();
+      if (!all.length) return;
+      let idx = selectedId ? all.findIndex(function (it) { return it.id === selectedId; }) : -1;
+      let nextIdx;
+      if (idx < 0) nextIdx = delta > 0 ? 0 : all.length - 1;
+      else nextIdx = Math.max(0, Math.min(all.length - 1, idx + delta));
+      if (nextIdx === idx && idx >= 0) return;
+      selectCard(all[nextIdx].id, {scroll: true});
+    }
+    function applyPair(pair, initial) {
+      const oldManifest = manifest;
+      const oldItem = selectedId ? itemById(selectedId) : null;
+      const versionChanged = !oldManifest || pair.manifest.version !== oldManifest.version;
+      const revChanged = !oldManifest || (pair.manifest.pack_rev || 0) !== (oldManifest.pack_rev || 0);
+      manifest = pair.manifest; api = pair.api;
+      if (initial) {
+        if (!controller) buildUi();
+        controller.setData(api);
+        populateCards();
+        return;
+      }
+      const nextItem = selectedId ? itemById(selectedId) : null;
+      const clipChanged = !nextItem || !oldItem || nextItem.rev !== oldItem.rev || nextItem.clip !== oldItem.clip ||
+        nextItem.clip_t1 !== oldItem.clip_t1 || nextItem.t1 !== oldItem.t1;
+      if (versionChanged || (revChanged && clipChanged)) {
+        stopAudio(true);
+        selectedId = null;
+      }
+      controller.setData(api);
+      populateCards();
+      if (selectedId) {
+        if (clipChanged) setAudioForSelection();
+        if (activeItem && !audio.paused) tracker = P.buildActiveTracker(api && api.segments || []);
+        applySelection({scroll: false});
+      } else {
+        controller.setBinding(null);
+        updateButtons();
+        statusEl.textContent = "Карточка не выбрана.";
+      }
+    }
+    async function refresh() {
+      try {
+        const pair = await loadPair();
+        if (pair) applyPair(pair, false);
+      } catch (_) {}
+    }
+    function handleQuery() {
+      const params = P.parseQuery(win.location.search);
+      if (!params.card) return false;
+      const item = itemById(params.card);
+      if (!item) {
+        noticeEl.textContent = "Карточка " + params.card + " не найдена в текущем пакете.";
+        noticeEl.hidden = false;
+        return false;
+      }
+      const note = P.returnNote(item, params, manifest && manifest.version);
+      if (note) { noticeEl.textContent = note; noticeEl.hidden = false; }
+      selectCard(item.id, {scroll: true});
+      return true;
+    }
+    async function start() {
+      let pair;
+      try {
+        pair = await loadPair();
+        if (!pair) return;
+      } catch (_) {
+        viewerRoot.replaceChildren(make("div", "ts-status", "Стенограмма не загрузилась. Обновите страницу."));
+        return;
+      }
+      applyPair(pair, true);
+      const shown = handleQuery();
+      if (!shown) {
+        const all = items();
+        if (all.length) selectCard(all[0].id, {scroll: false});
+      }
+      doc.addEventListener("visibilitychange", function () {
+        if (doc.visibilityState === "visible") refresh();
+      });
+      win.addEventListener("focus", function () { refresh(); });
+    }
+    start();
+  }
+  if (viewerRoot) initViewer();
 })();
 </script>

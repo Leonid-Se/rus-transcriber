@@ -137,6 +137,50 @@ class TranscriptPayloadTests(unittest.TestCase):
         self.assertEqual((seg["name"], seg["name_status"]), ("Анна", "auto"))
 
 
+class SpeakerConfirmationProvenanceTests(unittest.TestCase):
+    def test_page_confirmation_marks_individual_naming_confirmed(self):
+        with tempfile.TemporaryDirectory(prefix="speaker-confirm-") as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            record = {
+                "duration": "00:00:05", "speakers": ["Спикер 1", "Спикер 2"],
+                "speaker_labels": ["Спикер 1", "Спикер 2"],
+                "speaker_names": {"Спикер 1": "Анна", "Спикер 2": "Борис"},
+                "names_source": "voices", "names_confirmed": False,
+                "speaker_naming": {
+                    "Спикер 1": {"name": "Анна", "source": "voice", "confirmed": False},
+                    "Спикер 2": {"name": "Борис", "source": "voice", "confirmed": False}},
+                "segments": [
+                    {"speaker": "Анна", "label": "Спикер 1", "start": 0, "end": 1, "text": "привет",
+                     "words": [{"word_id": "w1", "w": "привет", "s": 0, "e": 1}]},
+                    {"speaker": "Борис", "label": "Спикер 2", "start": 1, "end": 2, "text": "да",
+                     "words": [{"word_id": "w2", "w": "да", "s": 1, "e": 2}]}],
+                "review": [], "edits": [],
+            }
+            with mock.patch.object(paths, "STATE_DB", data_dir / "state.sqlite3"):
+                jp, _md, _ = DB.new_record(self, record, root, "names")
+                payload = R.speaker_names_payload(jp)
+                names = {"Спикер 1": "Анна", "Спикер 2": "Спикер 2"}
+                result = R.apply_speaker_names(jp, {
+                    "version": payload["version"], "names": names, "participant": DB.participant_of(jp)})
+                self.assertFalse(result.get("unchanged"))
+                data = T.load(jp)
+                self.assertEqual(data["speaker_naming"]["Спикер 1"],
+                                 {"name": "Анна", "source": "voice", "confirmed": True})
+                self.assertEqual(data["speaker_naming"]["Спикер 2"],
+                                 {"name": "Спикер 2", "source": "human", "confirmed": True})
+                view = R.transcript_view_payload(data)
+                by_label = {seg["label"]: seg for seg in view["segments"]}
+                self.assertEqual(by_label["Спикер 1"]["name_status"], "confirmed")
+                self.assertEqual((by_label["Спикер 2"]["name"], by_label["Спикер 2"]["name_status"]),
+                                 ("Спикер 2", "label"))
+                again = R.apply_speaker_names(jp, {
+                    "version": R.speaker_names_payload(jp)["version"], "names": names,
+                    "participant": DB.participant_of(jp)})
+                self.assertTrue(again.get("unchanged"))
+
+
 class TranscriptHTTPTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -301,8 +345,11 @@ assert.deepStrictEqual(P.resolveBinding({id: 'r9', rev: 1}, api, 'v1'), {kind: '
 const q = P.parseQuery('?card=r5&rev=2&version=v1');
 assert.deepStrictEqual(q, {card: 'r5', rev: 2, version: 'v1'});
 assert.ok(P.parseQuery('?card=r5&rev=x').rev === null);
-assert.ok(P.returnNote(item, {rev: 1, version: 'v0'}, 'v1').includes('Пакет пересобран'));
+assert.strictEqual(P.returnVersionOk({version: 'v0'}, 'v1'), false);
+assert.strictEqual(P.returnVersionOk({version: 'v1'}, 'v1'), true);
+assert.ok(P.returnNote(item, {rev: 2, version: 'v0'}, 'v1').includes('Ссылка устарела'));
 assert.ok(P.returnNote(item, {rev: 1, version: 'v1'}, 'v1').includes('редакция 1 → 2'));
+assert.strictEqual(P.transcriptKey({transcript_mark: [7, 3, 2], segments: [{}, {}]}), '7|2');
 assert.strictEqual(P.formatTime(65.34), '1:05.3');
 console.log('OK');
 """

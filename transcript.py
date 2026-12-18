@@ -967,7 +967,7 @@ def _undo_restore(data, aid, snapshot):
 
 
 @recording_locked
-def rename(json_path, md_path, mapping, *, expected_versions=None, user_id=None):
+def rename(json_path, md_path, mapping, *, expected_versions=None, user_id=None, confirm_naming=False):
     """mapping: {"Спикер 4": "Анна", ...}. Ключом может быть исходная метка или уже данное имя.
     Исходная метка сохраняется в поле label каждого сегмента, поэтому переименовывать можно повторно."""
     data = load(json_path)
@@ -1018,7 +1018,12 @@ def rename(json_path, md_path, mapping, *, expected_versions=None, user_id=None)
     if isinstance(naming, dict):                 # source/confirmed/revision не трогаем — меняется только текущее имя
         for label, item in naming.items():
             if isinstance(item, dict) and "name" in item:
+                proposed = item["name"]
                 item["name"] = current.get(label, item["name"])
+                if confirm_naming:
+                    item["confirmed"] = True
+                    if item["name"] != proposed:
+                        item["source"] = "human"
     data["names_confirmed"] = True          # такие расшифровки пополняют голосовые профили
     data["names_source"] = "rename"
     save(data, json_path)

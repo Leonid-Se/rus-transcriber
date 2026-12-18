@@ -1021,8 +1021,11 @@ def apply_speaker_names(json_path, obj):
             clean[label] = name
 
         current = data.get("speaker_names") or {}
+        naming_rows = data.get("speaker_naming") if isinstance(data.get("speaker_naming"), dict) else {}
+        naming_ok = all(not isinstance(item, dict) or item.get("confirmed") is True
+                        for item in naming_rows.values())
         same = bool(clean) and data.get("names_source") == "rename" and data.get("names_confirmed") is True \
-            and all(current.get(label) == name for label, name in clean.items())
+            and naming_ok and all(current.get(label) == name for label, name in clean.items())
         if obj.get("version") != _speaker_version(data):
             if same:
                 return {"unchanged": True, "mapping": current}
@@ -1032,7 +1035,7 @@ def apply_speaker_names(json_path, obj):
         expected = {"source_revision": data.get("source_revision"),
                     "review_revision": data.get("review_revision")}
         renamed, unknown = T.rename(json_path, data.get("markdown"), clean,
-                                    expected_versions=expected, user_id=participant)
+                                    expected_versions=expected, user_id=participant, confirm_naming=True)
         result = {"unchanged": False, "speakers": renamed.get("speakers"),
                   "mapping": renamed.get("speaker_names")}
         if unknown:

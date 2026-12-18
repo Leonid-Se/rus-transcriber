@@ -1,7 +1,7 @@
 <style id="ts-style">
 .ts-side,.ts-viewer{--ts-surface:var(--surface,#fff);--ts-bg:var(--bg,#f3f5f2);--ts-fg:var(--fg,#1d2420);--ts-muted:var(--muted,#5f6b64);--ts-line:var(--line,#d9dfd9);--ts-accent:var(--accent,#0d6e5b);--ts-mark:var(--mark,#f5d76e);--ts-mark-ink:var(--mark-ink,#1d2420);--ts-overlap:#b23b3b;color:var(--ts-fg);box-sizing:border-box}
 .ts-side *,.ts-viewer *{box-sizing:border-box}
-.ts-side{background:var(--ts-surface);border:1px solid var(--ts-line);border-radius:10px;display:flex;flex-direction:column;min-height:0;overflow:hidden;font:13px/1.45 var(--f-body,system-ui,sans-serif)}
+.ts-side{background:var(--ts-surface);border:1px solid var(--ts-line);border-radius:10px;display:flex;flex-direction:column;min-height:0;overflow:hidden;font:13px/1.45 var(--f-body,system-ui,sans-serif);scroll-margin-top:40px}
 .ts-head{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:10px 12px;border-bottom:1px solid var(--ts-line)}
 .ts-head strong{font-size:1rem}
 .ts-controls{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--ts-line)}
@@ -35,7 +35,7 @@
 .ts-show:hover{border-color:var(--accent,#0d6e5b);color:var(--accent,#0d6e5b)}
 body.ts-d1 .ts-shell{max-width:1280px;margin:0 auto;padding:16px;display:flex;align-items:flex-start;justify-content:center;gap:16px}
 body.ts-d1 .ts-shell>.wrap{flex:0 1 760px;min-width:0;margin:0;padding-block:4px 48px}
-body.ts-d1 .ts-shell>.ts-side{flex:0 1 420px;min-width:300px;position:sticky;top:12px;max-height:calc(100vh - 24px)}
+body.ts-d1 .ts-shell>.ts-side{flex:0 1 420px;min-width:300px;position:sticky;top:44px;max-height:calc(100vh - 56px)}
 body.ts-d1 .ts-shell>.ts-side.ts-collapsed{max-height:none}
 @media (max-width:1039px){
 body.ts-d1 .ts-shell{flex-direction:column;align-items:stretch;gap:12px;padding:12px}
@@ -168,18 +168,26 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     });
     return out;
   }
+  function transcriptKey(api) {
+    const mark = api && Array.isArray(api.transcript_mark) ? api.transcript_mark : null;
+    return (mark ? String(mark[0]) : "") + "|" + (api && Array.isArray(api.segments) ? api.segments.length : 0);
+  }
+  function returnVersionOk(params, manifestVersion) {
+    return !(params && params.version && manifestVersion && params.version !== manifestVersion);
+  }
   function returnNote(item, params, manifestVersion) {
     const notes = [];
-    if (params && params.version && manifestVersion && params.version !== manifestVersion)
-      notes.push("Пакет пересобран — показана актуальная карточка.");
-    if (item && params && Number.isInteger(params.rev) && params.rev !== (Number.isInteger(item.rev) ? item.rev : 1))
+    if (!returnVersionOk(params, manifestVersion)) {
+      notes.push("Ссылка устарела: пакет пересобран (" + params.version + " → " + manifestVersion + "); откройте карточку из списка.");
+    } else if (item && params && Number.isInteger(params.rev) && params.rev !== (Number.isInteger(item.rev) ? item.rev : 1)) {
       notes.push("Вопрос обновлён: редакция " + params.rev + " → " + (Number.isInteger(item.rev) ? item.rev : 1) + "; показана актуальная редакция.");
+    }
     return notes.join(" ");
   }
   global.__tsPure = {
     isNum: isNum, num: num, clipStart: clipStart, clipRecordTime: clipRecordTime, formatTime: formatTime,
     buildActiveTracker: buildActiveTracker, activeIdsAt: activeIdsAt, resolveBinding: resolveBinding,
-    parseQuery: parseQuery, returnNote: returnNote
+    parseQuery: parseQuery, returnVersionOk: returnVersionOk, returnNote: returnNote, transcriptKey: transcriptKey
   };
 })(typeof window !== "undefined" ? window : globalThis);
 </script>
@@ -301,12 +309,12 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     container.replaceChildren(frag);
     return {wordEls: wordEls, wordOrder: wordOrder, wordTimes: wordTimes, timed: timed};
   }
-  function scrollScrollerTo(scroller, target) {
+  function scrollScrollerTo(scroller, target, behaviorOverride) {
     if (!scroller || !target) return;
     const cRect = scroller.getBoundingClientRect();
     const tRect = target.getBoundingClientRect();
     const top = scroller.scrollTop + (tRect.top - cRect.top) - Math.max(16, (scroller.clientHeight - tRect.height) / 2);
-    const behavior = prefersReduced() ? "auto" : "smooth";
+    const behavior = behaviorOverride || (prefersReduced() ? "auto" : "smooth");
     if (typeof scroller.scrollTo === "function") scroller.scrollTo({top: Math.max(0, top), behavior: behavior});
     else scroller.scrollTop = Math.max(0, top);
   }
@@ -368,7 +376,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     }
     function setData(nextApi) {
       api = nextApi || {};
-      const nextKey = JSON.stringify(api.transcript_mark || null) + "|" + (Array.isArray(api.segments) ? api.segments.length : 0);
+      const nextKey = P.transcriptKey(api);
       if (refs && nextKey === textKey) return;
       textKey = nextKey;
       refs = renderTranscript(container, api);
@@ -414,7 +422,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     if (!binding) return prefix + "карточка не выбрана — выберите карточку или запустите её клип.";
     let text;
     if (binding.kind === "words") text = "слова вопроса подсвечены.";
-    else if (binding.kind === "gap") text = "пропуск речи " + P.formatTime(binding.interval[0]) + "–" + P.formatTime(binding.interval[1]) + " — слов для подсветки нет.";
+    else if (binding.kind === "gap") text = "пропуск речи " + P.formatTime(binding.interval[0]) + "–" + P.formatTime(binding.interval[1]) + " — показан интервал пропуска; слова в нём не обводятся как цель вопроса.";
     else if (binding.kind === "anchor") text = "место примерно на " + P.formatTime(binding.t) + " — точная привязка недоступна.";
     else text = "у карточки нет точного времени места.";
     if (binding.tracks && binding.tracks.length) {
@@ -431,6 +439,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
   function initCards() {
     let manifest = null, api = null, controller = null, selectedId = null;
     let activeAudio = null, activeItem = null, tracker = null, rafId = 0, followPaused = false;
+    let lastFollowTarget = null, initAttempts = 0;
     let loadSeq = 0, refreshTimer = 0;
     let panel, scroller, statusEl, returnEl, followInput, nowBtn, prevBtn, nextBtn, viewerLink, toggleBtn;
     function items() {
@@ -451,6 +460,25 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     }
     function visibleCardIds() {
       return Array.from(cardsList.querySelectorAll(".card[data-id]")).map(function (c) { return c.dataset.id; }).filter(Boolean);
+    }
+    function itemRevision(item) { return item && Number.isInteger(item.rev) ? item.rev : 1; }
+    function cardDomRevision(id) {
+      const el = findCardEl(id);
+      if (!el || el.dataset.rev === undefined) return null;
+      const n = Number(el.dataset.rev);
+      return Number.isFinite(n) ? n : null;
+    }
+    function bindingForItem(item) {
+      const domRev = cardDomRevision(item.id);
+      if (domRev !== null && domRev !== itemRevision(item)) {
+        if (P.isNum(item.t1)) return {kind: "anchor", t: item.t1};
+        if (P.isNum(item.t)) return {kind: "anchor", t: item.t};
+        return {kind: "none"};
+      }
+      return P.resolveBinding(item, api, manifest && manifest.version, manifest && (manifest.pack_rev || 0));
+    }
+    function pairIsConsistent() {
+      return !!(api && manifest) && !pairInconsistent({manifest: manifest, api: api});
     }
     function fetchBoth() {
       return Promise.all([fetchJSON("manifest.json"), fetchJSON("api/transcript")]).then(function (res) {
@@ -519,12 +547,14 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       followInput.addEventListener("change", function () {
         if (followInput.checked) {
           followPaused = false;
+          lastFollowTarget = null;
           const target = currentTargetEl();
           if (target) scrollScrollerTo(scroller, target);
         }
       });
       nowBtn.addEventListener("click", function () {
         followPaused = false;
+        lastFollowTarget = null;
         const target = currentTargetEl();
         if (!target) return;
         if (panel.classList.contains("ts-collapsed")) setCollapsed(false);
@@ -546,7 +576,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       if (active) return active;
       const item = selectedId ? itemById(selectedId) : null;
       if (!item || !api || !manifest) return null;
-      return bindingTarget(P.resolveBinding(item, api, manifest.version, manifest.pack_rev || 0));
+      return bindingTarget(bindingForItem(item));
     }
     function updateCurrentCardClass() {
       if (!cardsList) return;
@@ -579,7 +609,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         updateCurrentCardClass(); updateNav();
         return;
       }
-      const binding = P.resolveBinding(item, api, manifest && manifest.version, manifest && (manifest.pack_rev || 0));
+      const binding = bindingForItem(item);
       controller.setBinding(binding);
       statusEl.textContent = bindingText(item, binding, cardLabel(item));
       updateCurrentCardClass(); updateNav();
@@ -588,6 +618,10 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         if (target) {
           if (panel.classList.contains("ts-collapsed")) setCollapsed(false);
           scrollScrollerTo(scroller, target);
+        }
+        if (win.matchMedia && win.matchMedia("(max-width: 1039px)").matches &&
+            typeof panel.scrollIntoView === "function") {
+          panel.scrollIntoView({block: "start", behavior: prefersReduced() ? "auto" : "smooth"});
         }
       }
     }
@@ -604,7 +638,13 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         head.appendChild(btn);
         card.dataset.tsDecorated = "1";
       });
-      if (activeAudio && !cardsList.contains(activeAudio)) stopPlayback(true);
+      if (activeAudio) {
+        const card = activeAudio.closest(".card[data-id]");
+        if (!cardsList.contains(activeAudio) || !card || (activeItem && (card.dataset.id !== activeItem.id ||
+            (card.dataset.rev !== undefined && Number(card.dataset.rev) !== itemRevision(activeItem))))) {
+          stopPlayback(true);
+        }
+      }
       if (selectedId && !findCardEl(selectedId)) {
         stopPlayback(true);
         selectedId = null;
@@ -616,7 +656,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     function stopPlayback(clear) {
       cancelRaf();
       const old = activeAudio;
-      activeAudio = null; activeItem = null; tracker = null;
+      activeAudio = null; activeItem = null; tracker = null; lastFollowTarget = null;
       if (old && !old.paused) { try { old.pause(); } catch (_) {} }
       if (clear && controller) controller.clearActive();
     }
@@ -632,7 +672,12 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       controller.setActive(ids);
       if (followInput && followInput.checked && !followPaused && !panel.classList.contains("ts-collapsed")) {
         const target = controller.activeTarget();
-        if (target && !isVisibleIn(scroller, target)) scrollScrollerTo(scroller, target);
+        if (target && target !== lastFollowTarget) {
+          lastFollowTarget = target;
+          if (!isVisibleIn(scroller, target)) scrollScrollerTo(scroller, target, "auto");
+        } else if (!target) {
+          lastFollowTarget = null;
+        }
       }
     }
     function startRaf() {
@@ -655,7 +700,8 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         if (activeAudio && activeAudio !== audio) stopPlayback(true);
         const item = itemById(id);
         if (!item) return;
-        activeAudio = audio; activeItem = item;
+        if (!pairIsConsistent() || (card.dataset.rev !== undefined && Number(card.dataset.rev) !== itemRevision(item))) return;
+        activeAudio = audio; activeItem = item; lastFollowTarget = null;
         if (selectedId !== id) selectCard(id, {scroll: true, explicit: true, keepAudio: true});
         else applySelection({scroll: true});
         tracker = P.buildActiveTracker(api && api.segments || []);
@@ -679,6 +725,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       const explicit = opts.explicit !== false;
       if (explicit && selectedId && selectedId !== id && activeAudio && !opts.keepAudio) stopPlayback(true);
       selectedId = id;
+      lastFollowTarget = null;
       applySelection({scroll: opts.scroll !== false});
     }
     function stepCard(delta) {
@@ -717,8 +764,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       const oldSelected = selectedId ? itemById(selectedId) : null;
       const versionChanged = !oldManifest || pair.manifest.version !== oldManifest.version;
       const revChanged = !oldManifest || (pair.manifest.pack_rev || 0) !== (oldManifest.pack_rev || 0);
-      const transcriptChanged = JSON.stringify(pair.api && pair.api.transcript_mark || null) !==
-        JSON.stringify(oldApi && oldApi.transcript_mark || null);
+      const transcriptChanged = P.transcriptKey(pair.api) !== P.transcriptKey(oldApi);
       if (versionChanged) {
         if (activeAudio) stopPlayback(true);
         selectedId = null;
@@ -755,6 +801,11 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     async function handleReturnQuery() {
       const params = P.parseQuery(win.location.search);
       if (!params.card) return;
+      if (!P.returnVersionOk(params, manifest && manifest.version)) {
+        returnEl.textContent = P.returnNote(null, params, manifest && manifest.version);
+        returnEl.hidden = false;
+        return;
+      }
       const item = itemById(params.card);
       if (!item) {
         returnEl.textContent = "Карточка " + params.card + " не найдена в текущем пакете.";
@@ -782,11 +833,15 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       }
     }
     async function start() {
+      initAttempts++;
       try {
         const pair = await loadPair();
         if (!pair) return;
         applyPair(pair);
-      } catch (_) { return; }
+      } catch (_) {
+        if (initAttempts < 5) win.setTimeout(start, 1500);
+        return;
+      }
       doc.addEventListener("play", mediaEvent, true);
       doc.addEventListener("pause", mediaEvent, true);
       doc.addEventListener("ended", mediaEvent, true);
@@ -817,7 +872,8 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
   // TS_D2_PLACEHOLDER
   function initViewer() {
     let manifest = null, api = null, controller = null, selectedId = null;
-    let activeItem = null, tracker = null, rafId = 0, followPaused = false, loadSeq = 0, refreshTimer = 0;
+    let activeItem = null, tracker = null, rafId = 0, followPaused = false, lastFollowTarget = null;
+    let loadSeq = 0, refreshTimer = 0;
     let selectEl, prevBtn, nextBtn, followInput, nowBtn, openCardLink, audio, audioCaption, statusEl, noticeEl, scroller;
     function items() {
       return manifest && Array.isArray(manifest.items) ? manifest.items.filter(function (it) {
@@ -905,12 +961,14 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       followInput.addEventListener("change", function () {
         if (followInput.checked) {
           followPaused = false;
+          lastFollowTarget = null;
           const target = currentTargetEl();
           if (target) scrollScrollerTo(scroller, target);
         }
       });
       nowBtn.addEventListener("click", function () {
         followPaused = false;
+        lastFollowTarget = null;
         const target = currentTargetEl();
         if (target) scrollScrollerTo(scroller, target);
       });
@@ -952,6 +1010,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         selectEl.appendChild(opt);
       });
       if (keep && itemById(keep)) selectEl.value = keep;
+      else selectEl.selectedIndex = -1;
     }
     function bindingTarget(binding) {
       if (!binding || !controller) return null;
@@ -997,7 +1056,12 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       controller.setActive(ids);
       if (followInput && followInput.checked && !followPaused) {
         const target = controller.activeTarget();
-        if (target && !isVisibleIn(scroller, target)) scrollScrollerTo(scroller, target);
+        if (target && target !== lastFollowTarget) {
+          lastFollowTarget = target;
+          if (!isVisibleIn(scroller, target)) scrollScrollerTo(scroller, target, "auto");
+        } else if (!target) {
+          lastFollowTarget = null;
+        }
       }
     }
     function startRaf() {
@@ -1018,7 +1082,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
           try { audio.load(); } catch (_) {}
         }
       }
-      tracker = null; activeItem = null;
+      tracker = null; activeItem = null; lastFollowTarget = null;
       if (controller) controller.clearActive();
     }
     function setAudioForSelection() {
@@ -1060,6 +1124,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       if (!item) return;
       const changed = selectedId !== id;
       selectedId = id;
+      lastFollowTarget = null;
       if (selectEl) selectEl.value = id;
       if (changed || !audio.getAttribute("src")) setAudioForSelection();
       applySelection({scroll: !options || options.scroll !== false});
@@ -1077,6 +1142,7 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     function applyPair(pair, initial) {
       const oldManifest = manifest;
       const oldItem = selectedId ? itemById(selectedId) : null;
+      const oldClipOk = oldItem ? clipAvailable(oldItem) : false;
       const versionChanged = !oldManifest || pair.manifest.version !== oldManifest.version;
       const revChanged = !oldManifest || (pair.manifest.pack_rev || 0) !== (oldManifest.pack_rev || 0);
       manifest = pair.manifest; api = pair.api;
@@ -1087,8 +1153,9 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         return;
       }
       const nextItem = selectedId ? itemById(selectedId) : null;
-      const clipChanged = !nextItem || !oldItem || nextItem.rev !== oldItem.rev || nextItem.clip !== oldItem.clip ||
-        nextItem.clip_t1 !== oldItem.clip_t1 || nextItem.t1 !== oldItem.t1;
+      const newClipOk = nextItem ? clipAvailable(nextItem) : false;
+      const clipChanged = oldClipOk !== newClipOk || !nextItem || !oldItem || nextItem.rev !== oldItem.rev ||
+        nextItem.clip !== oldItem.clip || nextItem.clip_t1 !== oldItem.clip_t1 || nextItem.t1 !== oldItem.t1;
       if (versionChanged || (revChanged && clipChanged)) {
         stopAudio(true);
         selectedId = null;
@@ -1096,9 +1163,13 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
       controller.setData(api);
       populateCards();
       if (selectedId) {
+        if (activeItem && nextItem) activeItem = nextItem;
         if (clipChanged) setAudioForSelection();
-        if (activeItem && !audio.paused) tracker = P.buildActiveTracker(api && api.segments || []);
         applySelection({scroll: false});
+        if (activeItem) {
+          tracker = P.buildActiveTracker(api && api.segments || []);
+          syncPlayback(true);
+        }
       } else {
         controller.setBinding(null);
         updateButtons();
@@ -1113,17 +1184,22 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
     }
     function handleQuery() {
       const params = P.parseQuery(win.location.search);
-      if (!params.card) return false;
+      if (!params.card) return "none";
+      if (!P.returnVersionOk(params, manifest && manifest.version)) {
+        noticeEl.textContent = P.returnNote(null, params, manifest && manifest.version);
+        noticeEl.hidden = false;
+        return "blocked";
+      }
       const item = itemById(params.card);
       if (!item) {
         noticeEl.textContent = "Карточка " + params.card + " не найдена в текущем пакете.";
         noticeEl.hidden = false;
-        return false;
+        return "blocked";
       }
       const note = P.returnNote(item, params, manifest && manifest.version);
       if (note) { noticeEl.textContent = note; noticeEl.hidden = false; }
       selectCard(item.id, {scroll: true});
-      return true;
+      return "selected";
     }
     async function start() {
       let pair;
@@ -1131,14 +1207,26 @@ body.ts-d1 .ts-shell>.wrap{flex:none;max-width:760px;width:100%;padding-block:0 
         pair = await loadPair();
         if (!pair) return;
       } catch (_) {
-        viewerRoot.replaceChildren(make("div", "ts-status", "Стенограмма не загрузилась. Обновите страницу."));
-        return;
+        try {
+          const apiOnly = await fetchJSON("api/transcript");
+          if (!apiOnly || !Array.isArray(apiOnly.segments)) throw new Error("no transcript");
+          pair = {manifest: {version: null, pack_rev: 0, items: []}, api: apiOnly, noPack: true};
+        } catch (_) {
+          viewerRoot.replaceChildren(make("div", "ts-status", "Стенограмма не загрузилась. Обновите страницу."));
+          return;
+        }
       }
       applyPair(pair, true);
-      const shown = handleQuery();
-      if (!shown) {
+      if (pair.noPack) {
+        noticeEl.textContent = "Пакет карточек не собран — показана только стенограмма.";
+        noticeEl.hidden = false;
+      }
+      const outcome = handleQuery();
+      if (outcome === "none") {
         const all = items();
         if (all.length) selectCard(all[0].id, {scroll: false});
+      } else if (outcome === "blocked") {
+        applySelection({scroll: false});
       }
       doc.addEventListener("visibilitychange", function () {
         if (doc.visibilityState === "visible") refresh();
